@@ -1,0 +1,26 @@
+// Shared Jest setup for the mobile workspace.
+
+// AsyncStorage: official in-memory mock — preference persistence tests
+// exercise the real API surface without native code.
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
+);
+
+// expo-localization: deterministic device locale (English) for tests;
+// individual suites can override per-test.
+jest.mock('expo-localization', () => ({
+  getLocales: jest.fn(() => [{ languageCode: 'en', languageTag: 'en-US' }]),
+}));
+
+// lucide-react-native: ESM-only package, not transformed by jest-expo.
+// Icons are decorative in tests — stub every icon as a plain View.
+jest.mock('lucide-react-native', () => {
+  const React = require('react');
+  const { View } = require('react-native');
+  const stub = (name) => {
+    const Icon = (props) => React.createElement(View, { ...props, testID: `icon-${name}` });
+    Icon.displayName = name;
+    return Icon;
+  };
+  return new Proxy({}, { get: (_target, prop) => stub(String(prop)) });
+});
