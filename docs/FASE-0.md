@@ -407,8 +407,13 @@ interface ExtractionResult {
 }
 ```
 
-`AI_PROVIDER` env selecciona implementación: `openai`, `anthropic`, `gemini`,
-`fake` (tests/dev sin coste). **[PENDIENTE: proveedor inicial — ver 11]**
+`AI_PROVIDER` env selecciona implementación: `gemini`, `openrouter`, `openai`,
+`anthropic`, `fake` (tests/dev sin coste).
+
+**Decidido (D1):** proveedor principal **Gemini** (API directa, tier gratuito
+generoso) + **OpenRouter** como segundo provider (gateway multi-modelo, permite
+cambiar de modelo y usar tiers gratuitos sin cambiar código). OpenAI/Anthropic
+quedan soportadas por la misma interfaz si se necesitan en el futuro.
 
 ### 7.2 Pipeline
 
@@ -568,8 +573,8 @@ Play Console · 11.5 monitorización básica (Sentry o logs estructurados).
 
 | # | Decisión | Opciones | Recomendación |
 |---|---|---|---|
-| D1 | Proveedor IA inicial | OpenAI / Anthropic / Gemini | **Gemini 2.0 Flash** o **GPT-4o-mini**: JSON mode fiable y barato; fake provider mientras no haya key. **Necesito que indiques cuál y la key se subirá vía gestor de secretos (nunca en repo/chat).** |
-| D2 | Email en commits | `ayozegr05@gmail.com` (brief) vs noreply `130746651+ayozegr05@users.noreply.github.com` (regla global, ya aplicado) | Mantener **noreply**: si el repo se hace público el correo no queda expuesto. |
+| D1 | Proveedor IA inicial | ✅ **Decidido: Gemini + OpenRouter** (multi-proveedor tras la interfaz) | Gemini API directa como principal; OpenRouter como gateway multi-modelo. Keys vía gestor de secretos. |
+| D2 | Email en commits | ✅ **Decidido: `ayozegr05@gmail.com`** | Aplicado como identidad local del repo. Nota: si el repo se hace público, el correo quedará visible en el historial de commits (el commit inicial de docs quedó con noreply; reescribirlo requiere force-push). |
 | D3 | Protección de main | Free: solo disciplina / GitHub Pro | Mantener Free ahora; CI visible en PRs. |
 | D4 | Package manager | npm vs pnpm | **npm workspaces**: mejor soporte con Expo/EAS hoy; pnpm es superior en monorepos pero añade fricción con RN. |
 | D5 | IA: módulo en API vs servicio aparte | — | Módulo aislado (§1.2); extraer si volumen lo requiere. |
