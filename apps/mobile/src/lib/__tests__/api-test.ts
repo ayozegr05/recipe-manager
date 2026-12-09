@@ -108,4 +108,23 @@ describe('fetchHealth', () => {
     caller.abort();
     await expect(pending).rejects.toThrow('aborted');
   });
+
+  it('short-circuits when the caller signal is already aborted', async () => {
+    // Regression: an already-aborted signal never fires 'abort', so the
+    // request must be cancelled before reaching fetch — not left to the
+    // timeout.
+    process.env[ENV_KEY] = 'http://192.168.1.20:3000/api/v1';
+    const caller = new AbortController();
+    caller.abort();
+    const fetchMock = jest.fn((_input: unknown, init?: { signal?: AbortSignal }) => {
+      expect(init?.signal?.aborted).toBe(true);
+      return Promise.reject(new DOMException('The operation was aborted', 'AbortError'));
+    });
+    mockFetch(fetchMock);
+
+    await expect(fetchHealth({ signal: caller.signal, timeoutMs: 60_000 })).rejects.toThrow(
+      'aborted',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

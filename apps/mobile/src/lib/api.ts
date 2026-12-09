@@ -47,7 +47,13 @@ export async function fetchHealth(options: FetchHealthOptions = {}): Promise<Hea
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  signal?.addEventListener('abort', onExternalAbort, { once: true });
+  if (signal?.aborted) {
+    // Already-aborted signals never fire 'abort' — short-circuit now or
+    // the request would only die by timeout.
+    controller.abort();
+  } else {
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+  }
 
   try {
     const res = await fetch(`${apiBaseUrl()}/health`, { signal: controller.signal });
