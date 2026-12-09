@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# Builds
+dist/
+*.tsbuildinfo
+
+# Tests
+coverage/
+
+# Env & secrets — NEVER commit real env files
+.env
+.env.*
+!.env.example
+
+# Expo / React Native
+.expo/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Agent tooling config (per-developer, not project)
+.claude/
