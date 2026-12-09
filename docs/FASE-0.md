@@ -20,9 +20,12 @@ el acceso a captions es limitado**: el flujo principal es texto proporcionado po
 el usuario (share intent o pegado), y los metadatos oficiales (oEmbed) actúan
 como enriquecimiento cuando están disponibles.
 
-Decisiones clave que necesitan aprobación: proveedor de IA inicial, gestor de
-paquetes (npm vs pnpm), confirmación del email de commits (noreply vs gmail),
-y la limitación de protección de `main` en plan GitHub Free. Ver sección 11.
+**Decidido (D1–D4):** proveedores IA Gemini + OpenRouter, email de commits
+`ayozegr05@gmail.com`, repo público con ruleset `protect-main`, npm workspaces.
+
+**Pendientes de aprobación (D5–D10):** IA como módulo vs servicio separado,
+trámite Meta Developers, nombre del producto, hosting de la API, algoritmo de
+hash de contraseñas y política de la biblioteca de ingredientes. Ver §11.
 
 ---
 
@@ -61,8 +64,8 @@ y la limitación de protección de `main` en plan GitHub Free. Ver sección 11.
 Justificación: son 2 apps + 1 paquete. Los workspaces nativos cubren
 instalación, scripts por workspace y versionado compartido. Turborepo añade
 caché y orquestación de pipelines que aún no compensan su superficie de
-configuración. Se reevaluará si los tiempos de CI lo justifican. **[PENDIENTE:
-npm vs pnpm — ver 11]**
+configuración. Se reevaluará si los tiempos de CI lo justifican.
+**Decidido: npm workspaces (D4)** — soporte más probado con Expo/EAS.
 
 **`packages/shared` como fuente de verdad de contratos.**
 Los schemas Zod viven en `shared`: la API los usa para validar entradas y el
@@ -84,7 +87,7 @@ código y contrato** (puerto/adaptador, ver §7), no necesariamente despliegue
 separado. Motivo: operar un solo servicio en beta reduce coste, latencia y
 complejidad (no hay auth entre servicios, ni colas, ni doble despliegue). La
 interfaz permite extraerlo a proceso separado más adelante sin cambiar
-consumidores. **[PENDIENTE de aprobación]**
+consumidores. **[PENDIENTE de aprobación — D5]**
 
 **Estado del servidor en el móvil con TanStack Query.**
 Gestión de caché, revalidación, estados de carga/error y optimistic updates
@@ -179,7 +182,7 @@ MongoDB + Mongoose. Todos los documentos llevan `createdAt`/`updatedAt`
 |---|---|---|
 | `_id` | ObjectId | |
 | `email` | string, unique, lowercase, idx | |
-| `passwordHash` | string | argon2id **[PENDIENTE: argon2 vs bcrypt]** |
+| `passwordHash` | string | argon2id **[PENDIENTE: argon2 vs bcrypt — D9]** |
 | `displayName` | string | |
 | `avatarUrl` | string? | Cloudinary |
 | `locale` | string, default `"es"` | |
@@ -247,7 +250,8 @@ solo las propias).
 Decisión: catálogo **global** (no por usuario). Las recetas guardan
 `ingredientId` cuando hay match y siempre conservan `name` en claro, así una
 receta nunca depende de la existencia del ingrediente. **[PENDIENTE: ¿se
-permite al usuario crear ingredientes de biblioteca o solo mapeo en receta?]**
+permite al usuario crear ingredientes de biblioteca o solo mapeo en receta?
+— D10]**
 
 ### 3.6 `import_jobs` (trazabilidad IA — clave del producto)
 
@@ -361,7 +365,8 @@ que eluda restricciones. Jerarquía de obtención de contenido:
    - **TikTok oEmbed**: endpoint público, devuelve título/autor/thumbnail.
      Viable hoy para vídeos públicos.
    - **Instagram oEmbed**: requiere app de Meta aprobada (Facebook Login +
-     permisos). Devuelve caption. **[PENDIENTE: trámite Meta para Developers]**
+     permisos). Devuelve caption. **[PENDIENTE: trámite Meta para Developers
+     — D6]**
    - **Facebook oEmbed**: idem, más restrictivo.
    - Sin acceso → se guarda lo que haya (p.ej. solo título/thumbnail) y se
      indica claramente qué falta.
@@ -590,6 +595,8 @@ secretos; decidir si reescribir emails a noreply).
 | D6 | Meta Developer (oEmbed IG/FB) | tramitar app ahora / fase 6 | Fase 6; no bloquea nada antes. |
 | D7 | Nombre producto | "Recipme" (carpeta) vs otro | El repo es `recipe-manager`; confirmar nombre de app para Fase 2 (branding). |
 | D8 | Hosting API | Render / Railway / Fly | Decidir en Fase 11. Render free tier como base. |
+| D9 | Hash de contraseñas | argon2id vs bcrypt | **argon2id**: recomendación OWASP actual; bcrypt es el fallback clásico si argon2 diera problemas de binarios en CI. |
+| D10 | Biblioteca de ingredientes | catálogo global cerrado vs usuarios crean entradas | Empezar **global administrable** (seed + curación); usuarios solo referencian o dejan texto libre en su receta. Creación por usuarios en Fase 8 si se justifica. |
 
 ### Riesgos técnicos
 
