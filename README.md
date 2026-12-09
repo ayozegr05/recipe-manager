@@ -1,2 +1,98 @@
-# recipe-manager
-Smart Recipe Manager - app movil de gestion de recetas con importacion mediante IA
+# RecipMe — Smart Recipe Manager
+
+Mobile app to create, organize and import recipes — with AI-powered
+extraction from social media posts.
+
+**Monorepo:** `apps/mobile` (Expo + React Native) · `apps/api` (Express +
+TypeScript) · `packages/shared` (Zod contracts shared by both ends).
+
+> Phase 1 status: infrastructure only. Product features land in later
+> phases — see `docs/phase-0-analysis.md` for the approved architecture
+> and `docs/follow-ups.md` for pending review items.
+
+## Tech stack
+
+| Layer | Choices |
+|---|---|
+| Mobile | Expo SDK 58, React Native 0.88, Expo Router, TypeScript strict |
+| API | Express 5, TypeScript strict, Zod-validated env, pino logger |
+| Contracts | `packages/shared` — Zod schemas compiled to `dist` |
+| Tests | Jest, ts-jest, Supertest, jest-expo, RNTL |
+| Tooling | npm workspaces (single lockfile), ESLint flat config, Prettier |
+
+## Prerequisites (Windows)
+
+- **Node.js ≥ 20** (dev used v24; CI uses v22 LTS) — <https://nodejs.org>
+- **npm ≥ 10** (ships with Node)
+- **Git for Windows**
+- For mobile dev: **Expo Go** on your Android/iOS device, or an emulator.
+
+## Install
+
+```bash
+git clone https://github.com/ayozegr05/recipe-manager.git
+cd recipe-manager
+npm ci
+```
+
+`npm ci` installs every workspace from the single root `package-lock.json`.
+
+## Configure environment
+
+```bash
+# API
+copy apps\api\.env.example apps\api\.env        # cmd
+# or: cp apps/api/.env.example apps/api/.env    # bash
+
+# Mobile — set the LAN IP of your dev machine (Expo Go needs it;
+# localhost on a phone points to the phone itself)
+copy apps\mobile\.env.example apps\mobile\.env
+```
+
+`EXPO_PUBLIC_API_BASE_URL` example: `http://192.168.1.20:3000/api/v1`
+(find your IP with `ipconfig`). Expo inlines `EXPO_PUBLIC_*` at bundle
+time — no dotenv plugin is used. Never put secrets in `EXPO_PUBLIC_*`.
+
+## Run (development)
+
+```bash
+# 1. Build the shared contracts package (required once; --watch optional)
+npm run build -w @recipe-manager/shared
+npm run dev   -w @recipe-manager/shared   # watch mode, optional
+
+# 2. API on http://localhost:3000
+npm run dev -w @recipe-manager/api
+#   → GET http://localhost:3000/health  (and /api/v1/health)
+
+# 3. Mobile app (Expo dev server, scan QR with Expo Go)
+npm run start -w @recipe-manager/mobile
+```
+
+The home screen calls `GET /health` on the API and validates the payload
+with the shared Zod schema — a live demo of the single-contract design.
+
+## Verify
+
+```bash
+npm run lint            # ESLint (flat config) across the repo
+npm run typecheck       # tsc --noEmit in every workspace
+npm run format:check    # Prettier
+npm test                # Jest in shared + api + mobile
+```
+
+## Repository layout
+
+```
+apps/api/          Express API — core/ (config, logger, errors) + modules/
+apps/mobile/       Expo app — src/app/ (Expo Router) + src/features/ + src/lib/
+packages/shared/   Zod schemas + constants → compiled to dist/
+docs/              phase-0-analysis.md, follow-ups.md
+.github/           workflows/ci.yml, PULL_REQUEST_TEMPLATE.md
+```
+
+## Workflow
+
+- Branches: `feature/*`, `fix/*`, `refactor/*`, `docs/*` — never on `main`.
+- Conventional Commits, one scoped PR per feature. See `CONTRIBUTING.md`.
+- `main` is protected: PR-only merges, linear history, CI checks required.
+- Technical language of the repo (code, commits, docs): **English**.
