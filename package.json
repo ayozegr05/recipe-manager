@@ -8,6 +8,7 @@
     "packages/*"
   ],
   "scripts": {
+    "prebuild": "npm run build --workspace @recipe-manager/shared",
     "build": "npm run build --workspaces --if-present",
     "dev": "npm run dev --workspaces --if-present",
     "lint": "eslint .",
@@ -18,7 +19,7 @@
     "test": "npm test --workspaces --if-present"
   },
   "engines": {
-    "node": ">=20"
+    "node": "^22.13.0 || ^24.3.0 || >=26.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

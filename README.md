@@ -22,7 +22,9 @@ TypeScript) · `packages/shared` (Zod contracts shared by both ends).
 
 ## Prerequisites (Windows)
 
-- **Node.js ≥ 20** (dev used v24; CI uses v22 LTS) — <https://nodejs.org>
+- **Node.js 22.13+ or 24.3+** (LTS; `.nvmrc` pins 22 — dev used v24, CI
+  tests on 22). Expo SDK 58 does **not** support Node 20 or earlier —
+  <https://nodejs.org>
 - **npm ≥ 10** (ships with Node)
 - **Git for Windows**
 - For mobile dev: **Expo Go** on your Android/iOS device, or an emulator.
