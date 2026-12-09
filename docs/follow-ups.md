@@ -14,11 +14,19 @@ phase where they apply.
       request, a token version bump, or accepting the window).
 - [ ] Document the limitations of the bounded `previousHashes` history
       (tokens older than the retained 10 rotations are unrecognizable).
-- [ ] Handle **lost responses during rotation**: if the client rotated
-      but never received the new tokens (network drop), its stored token
-      is already in `previousHashes`. Within the grace window it must be
-      able to recover (retry → `409 TOKEN_ROTATED` → re-read stored
-      tokens). Verify the client flow covers this.
+- [ ] Handle **lost responses during rotation** — recovery strategy
+      **pending design**. Scenario: the server rotated but the response
+      with the new tokens never reached the client (network drop). The
+      client's stored token is now in `previousHashes`; within the grace
+      window a retry yields `409 TOKEN_ROTATED`, but **re-reading the
+      locally stored tokens does not recover anything** — the new token
+      only ever existed in the lost response. Open options to decide in
+      Phase 3: (a) within the grace window, let the `409` response carry
+      the currently active refresh token (single-owner, cryptographically
+      bound to `sid`); (b) a dedicated `POST /auth/refresh/recover`
+      endpoint with the same grace-window semantics; (c) accept forced
+      re-login on lost responses. Choose and document before
+      implementing `/auth/refresh`.
 
 ## Phase 4/5 — Recipes, search & pagination
 

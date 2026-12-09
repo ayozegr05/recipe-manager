@@ -177,15 +177,15 @@ MongoDB + Mongoose. All documents carry `createdAt`/`updatedAt`
 
 ### 3.1 `users`
 
-| Field | Type | Notes |
-|---|---|---|
-| `_id` | ObjectId | |
-| `email` | string, unique, lowercase, idx | |
-| `passwordHash` | string | argon2id (D9) |
-| `displayName` | string | |
-| `avatarUrl` | string? | Cloudinary |
-| `locale` | string, default `"es"` | |
-| `deletedAt` | Date? | soft delete (GDPR: scheduled purge) |
+| Field          | Type                           | Notes                               |
+| -------------- | ------------------------------ | ----------------------------------- |
+| `_id`          | ObjectId                       |                                     |
+| `email`        | string, unique, lowercase, idx |                                     |
+| `passwordHash` | string                         | argon2id (D9)                       |
+| `displayName`  | string                         |                                     |
+| `avatarUrl`    | string?                        | Cloudinary                          |
+| `locale`       | string, default `"es"`         |                                     |
+| `deletedAt`    | Date?                          | soft delete (GDPR: scheduled purge) |
 
 ### 3.2 `sessions` (refresh tokens)
 
@@ -194,67 +194,71 @@ document **is a family**: all refresh tokens derived from a single login
 rotate on the same document, so revoking the document revokes the whole
 family.
 
-| Field | Type | Notes |
-|---|---|---|
-| `_id` | ObjectId | = `sid` embedded in the access token |
-| `userId` | ObjectId, idx | |
-| `tokenHash` | string, idx | SHA-256 of the **current** refresh token (never stored in plain text) |
+| Field            | Type                    | Notes                                                                                                       |
+| ---------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `_id`            | ObjectId                | = `sid` embedded in the access token                                                                        |
+| `userId`         | ObjectId, idx           |                                                                                                             |
+| `tokenHash`      | string, idx             | SHA-256 of the **current** refresh token (never stored in plain text)                                       |
 | `previousHashes` | `[{ hash, rotatedAt }]` | **bounded** history (max 10) of already-rotated hashes — recognizes any previous token, not just the latest |
-| `rotatedAt` | Date | last rotation instant → basis for the grace window |
-| `deviceInfo` | string? | user-agent / device name |
-| `expiresAt` | Date, idx TTL | Mongo auto-deletes on expiry |
-| `revokedAt` | Date? | logout / revocation / detected theft |
-| `revokedReason` | enum? | `logout \| user_revoked \| reuse_detected` |
+| `rotatedAt`      | Date                    | last rotation instant → basis for the grace window                                                          |
+| `deviceInfo`     | string?                 | user-agent / device name                                                                                    |
+| `expiresAt`      | Date, idx TTL           | Mongo auto-deletes on expiry                                                                                |
+| `revokedAt`      | Date?                   | logout / revocation / detected theft                                                                        |
+| `revokedReason`  | enum?                   | `logout \| user_revoked \| reuse_detected`                                                                  |
 
 ### 3.3 `recipes`
 
-| Field | Type | Notes |
-|---|---|---|
-| `_id` | ObjectId | |
-| `ownerId` | ObjectId, idx | **every query filters by ownerId** |
-| `name` | string, required | |
-| `description` | string? | |
-| `photo` | `{ url, publicId }?` | Cloudinary (publicId for deletion/transforms) |
-| `categories` | ObjectId[] → categories, idx | |
-| `servings` | number? | |
-| `prepTimeMin` | number? | |
-| `cookTimeMin` | number? | |
-| `difficulty` | enum `easy\|medium\|hard`? | |
-| `ingredients` | subdocs: `{ ingredientId?, name, quantity?, unit?, notes? }` | `ingredientId` null → free text not yet mapped to the library |
-| `steps` | ordered subdocs: `{ order, text, photo? }` | |
-| `personalNotes` | string? | |
-| `isFavorite` | bool, idx | |
-| `source` | `{ type: manual\|instagram\|tiktok\|facebook\|text, url?, importJobId? }` | provenance |
-| `createdAt/updatedAt` | | |
+| Field                 | Type                                                                      | Notes                                                         |
+| --------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `_id`                 | ObjectId                                                                  |                                                               |
+| `ownerId`             | ObjectId, idx                                                             | **every query filters by ownerId**                            |
+| `name`                | string, required                                                          |                                                               |
+| `description`         | string?                                                                   |                                                               |
+| `photo`               | `{ url, publicId }?`                                                      | Cloudinary (publicId for deletion/transforms)                 |
+| `categories`          | ObjectId[] → categories, idx                                              |                                                               |
+| `servings`            | number?                                                                   |                                                               |
+| `prepTimeMin`         | number?                                                                   |                                                               |
+| `cookTimeMin`         | number?                                                                   |                                                               |
+| `difficulty`          | enum `easy\|medium\|hard`?                                                |                                                               |
+| `ingredients`         | subdocs: `{ ingredientId?, name, quantity?, unit?, notes? }`              | `ingredientId` null → free text not yet mapped to the library |
+| `steps`               | ordered subdocs: `{ order, text, photo? }`                                |                                                               |
+| `personalNotes`       | string?                                                                   |                                                               |
+| `isFavorite`          | bool, idx                                                                 |                                                               |
+| `source`              | `{ type: manual\|instagram\|tiktok\|facebook\|text, url?, importJobId? }` | provenance                                                    |
+| `createdAt/updatedAt` |                                                                           |                                                               |
 
-**Indexes:** `{ ownerId:1, updatedAt:-1, _id:-1 }` for **stable cursor
-pagination** (see §4): the cursor encodes `(updatedAt, _id)` of the last
-element; since `_id` breaks ties, pages never overlap even if inserts or
-updates happen mid-scroll. Variants for frequent filters:
+**Indexes:** `{ ownerId:1, updatedAt:-1, _id:-1 }` for **deterministic
+cursor pagination** (see §4): the cursor encodes `(updatedAt, _id)` of
+the last element; since `_id` breaks ties, page boundaries never overlap
+even if inserts or updates happen mid-scroll. Caveat: the view is **not
+an immutable snapshot** — an item whose `updatedAt` changes during a
+scroll moves in the ordering and may reappear on a later page or be
+skipped (registered in `docs/follow-ups.md`). Variants for frequent
+filters:
 `{ ownerId, categories, updatedAt, _id }` and
 `{ ownerId, isFavorite, updatedAt, _id }`.
 Search: `{ ownerId, name: "text", description: "text" }` for `?q=`.
 
 ### 3.4 `categories`
 
-| Field | Type | Notes |
-|---|---|---|
-| `ownerId` | ObjectId\|null, idx | `null` = predefined global category (seed) |
-| `name` | string | compound unique `(ownerId, lowername)` |
-| `color`, `icon` | string? | |
+| Field           | Type                | Notes                                      |
+| --------------- | ------------------- | ------------------------------------------ |
+| `ownerId`       | ObjectId\|null, idx | `null` = predefined global category (seed) |
+| `name`          | string              | compound unique `(ownerId, lowername)`     |
+| `color`, `icon` | string?             |                                            |
 
 Seeded global categories + per-user custom ones (only own are
 editable/deletable).
 
 ### 3.5 `ingredients` (reusable global library)
 
-| Field | Type | Notes |
-|---|---|---|
-| `nameNormalized` | string, unique idx | lowercase, accent-free |
-| `displayName` | string | |
-| `imageUrl`, `icon` | string? | shared image → avoids duplicating photos per recipe |
-| `defaultUnit` | enum? | |
-| `aliases` | string[] | improves AI matching |
+| Field              | Type               | Notes                                               |
+| ------------------ | ------------------ | --------------------------------------------------- |
+| `nameNormalized`   | string, unique idx | lowercase, accent-free                              |
+| `displayName`      | string             |                                                     |
+| `imageUrl`, `icon` | string?            | shared image → avoids duplicating photos per recipe |
+| `defaultUnit`      | enum?              |                                                     |
+| `aliases`          | string[]           | improves AI matching                                |
 
 **Decided (D10):** **globally curated** catalog (seed + administration,
 not per-user). Recipes store `ingredientId` on match and always keep
@@ -263,18 +267,18 @@ existing; if it is not in the catalog it remains free text.
 
 ### 3.6 `import_jobs` (AI traceability — core product feature)
 
-| Field | Type | Notes |
-|---|---|---|
-| `userId` | ObjectId, idx | |
-| `platform` | enum `instagram\|tiktok\|facebook\|text` | |
-| `sourceUrl` | string? | |
-| `rawInput` | string | original text — **never lost** |
-| `metadata` | mixed | whatever the oEmbed/adapter returned |
-| `status` | enum `pending\|processing\|extracted\|failed` | |
-| `draft` | RecipeDraft (Zod schema) | structured result |
-| `missingFields` | string[] | fields the AI could not extract |
-| `provider`, `model`, `tokensUsed` | | cost/traceability |
-| `error` | string? | |
+| Field                             | Type                                          | Notes                                |
+| --------------------------------- | --------------------------------------------- | ------------------------------------ |
+| `userId`                          | ObjectId, idx                                 |                                      |
+| `platform`                        | enum `instagram\|tiktok\|facebook\|text`      |                                      |
+| `sourceUrl`                       | string?                                       |                                      |
+| `rawInput`                        | string                                        | original text — **never lost**       |
+| `metadata`                        | mixed                                         | whatever the oEmbed/adapter returned |
+| `status`                          | enum `pending\|processing\|extracted\|failed` |                                      |
+| `draft`                           | RecipeDraft (Zod schema)                      | structured result                    |
+| `missingFields`                   | string[]                                      | fields the AI could not extract      |
+| `provider`, `model`, `tokensUsed` |                                               | cost/traceability                    |
+| `error`                           | string?                                       |                                      |
 
 When the user confirms the review → a `Recipe` is created with
 `source.importJobId` → full traceability chain: original data → extracted
@@ -294,10 +298,14 @@ users 1───n categories (own)   global categories: ownerId=null
 - **Minimization:** only email, display name and the content the user
   creates or imports are collected. No third-party tracking.
 - **Account deletion (right to erasure):** `deletedAt` marks the account
-  (access blocked immediately) and a job purges after **30 days**: user,
-  recipes, own categories, sessions, `import_jobs` and Cloudinary images
-  (via `publicId`). The window allows recovery from accidental deletion;
-  after the deadline the data is unrecoverable.
+  (sessions revoked → **no new tokens can be issued**) and a job purges
+  after **30 days**: user, recipes, own categories, sessions,
+  `import_jobs` and Cloudinary images (via `publicId`). Consistent with
+  §5, an already-issued access token remains technically valid for its
+  remaining lifetime (≤15 min) unless an explicit session check is added
+  — reconciliation deferred to Phase 3 (see follow-ups). The window
+  allows recovery from accidental deletion; after the deadline the data
+  is unrecoverable.
 - **Portability:** `GET /users/me/export` (JSON with recipes and data) —
   later phase, already contemplated in the API design.
 - **Import retention:** `rawInput` is kept **for as long as the
@@ -317,30 +325,33 @@ Base: `/api/v1` · JSON · Bearer access token · normalized errors:
 { "error": { "code": "RECIPE_NOT_FOUND", "message": "...", "details": {} } }
 ```
 
-Stable cursor pagination: `?limit=&cursor=` where the cursor encodes
-`(updatedAt, _id)` of the last element and ordering is by that same pair
-(index in §3.3). Unlike `offset`, pages do not shift under concurrent
-inserts/updates. Response `{ items, nextCursor }`.
+Deterministic cursor pagination: `?limit=&cursor=` where the cursor
+encodes `(updatedAt, _id)` of the last element and ordering is by that
+same pair (index in §3.3). Unlike `offset`, page boundaries do not shift
+under concurrent inserts/updates — but the collection itself is not
+frozen: items whose `updatedAt` mutates during a scroll may move between
+pages (documented limitation, see follow-ups). Response
+`{ items, nextCursor }`.
 
 ### 4.1 Endpoints (v1)
 
-| Method | Route | Description | Auth |
-|---|---|---|---|
-| POST | `/auth/register` | sign up | public (rate-limited) |
-| POST | `/auth/login` | login → `{ accessToken, refreshToken, user }` | public |
-| POST | `/auth/refresh` | rotates refresh → new tokens | refresh token |
-| POST | `/auth/logout` | revokes current session | access |
-| GET  | `/auth/sessions` | lists active sessions | access |
-| DELETE | `/auth/sessions/:sid` | revokes a specific session | access |
-| GET/PATCH | `/users/me` | profile | access |
-| GET/POST | `/recipes` | list (filters `?q=&category=&favorite=`) / create | access |
-| GET/PATCH/DELETE | `/recipes/:id` | detail/edit/delete | access + owner |
-| POST | `/recipes/:id/photo` | image upload (multipart or signed-url) | access + owner |
-| GET/POST | `/categories` · PATCH/DELETE `/categories/:id` | | access (edit own only) |
-| GET | `/ingredients?q=` | library search | access |
-| POST | `/imports` | `{ platform, url?, text? }` → `{ jobId }` | access + strict rate-limit |
-| GET | `/imports/:id` | status + `draft` + `missingFields` | access + owner |
-| POST | `/recipes/from-import/:jobId` | confirms review → creates recipe | access + owner |
+| Method           | Route                                          | Description                                       | Auth                       |
+| ---------------- | ---------------------------------------------- | ------------------------------------------------- | -------------------------- |
+| POST             | `/auth/register`                               | sign up                                           | public (rate-limited)      |
+| POST             | `/auth/login`                                  | login → `{ accessToken, refreshToken, user }`     | public                     |
+| POST             | `/auth/refresh`                                | rotates refresh → new tokens                      | refresh token              |
+| POST             | `/auth/logout`                                 | revokes current session                           | access                     |
+| GET              | `/auth/sessions`                               | lists active sessions                             | access                     |
+| DELETE           | `/auth/sessions/:sid`                          | revokes a specific session                        | access                     |
+| GET/PATCH        | `/users/me`                                    | profile                                           | access                     |
+| GET/POST         | `/recipes`                                     | list (filters `?q=&category=&favorite=`) / create | access                     |
+| GET/PATCH/DELETE | `/recipes/:id`                                 | detail/edit/delete                                | access + owner             |
+| POST             | `/recipes/:id/photo`                           | image upload (multipart or signed-url)            | access + owner             |
+| GET/POST         | `/categories` · PATCH/DELETE `/categories/:id` |                                                   | access (edit own only)     |
+| GET              | `/ingredients?q=`                              | library search                                    | access                     |
+| POST             | `/imports`                                     | `{ platform, url?, text? }` → `{ jobId }`         | access + strict rate-limit |
+| GET              | `/imports/:id`                                 | status + `draft` + `missingFields`                | access + owner             |
+| POST             | `/recipes/from-import/:jobId`                  | confirms review → creates recipe                  | access + owner             |
 
 ### 4.2 Contract rules
 
@@ -356,35 +367,42 @@ inserts/updates. Response `{ items, nextCursor }`.
 
 ## 5. Authentication strategy
 
-| Element | Decision |
-|---|---|
-| Access token | JWT HS256, **15 min**, payload `{ sub, sid, typ:"access" }` |
-| Refresh token | opaque 256-bit random, **30 days**, rotated on every use |
-| Request verification | **`requireAuth` is stateless**: verifies only JWT signature + `exp` + `typ`. **No Mongo lookup per request.** |
-| Session check | only at `POST /auth/refresh` and on **sensitive operations** (password change, account deletion, session revocation) — defense in depth where it matters |
+| Element              | Decision                                                                                                                                                                               |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Access token         | JWT HS256, **15 min**, payload `{ sub, sid, typ:"access" }`                                                                                                                            |
+| Refresh token        | opaque 256-bit random, **30 days**, rotated on every use                                                                                                                               |
+| Request verification | **`requireAuth` is stateless**: verifies only JWT signature + `exp` + `typ`. **No Mongo lookup per request.**                                                                          |
+| Session check        | only at `POST /auth/refresh` and on **sensitive operations** (password change, account deletion, session revocation) — defense in depth where it matters                               |
 | Documented trade-off | a revocation **does not invalidate** an already-issued access token: it may remain valid for its remaining lifetime (≤15 min). Mitigated by short TTL + session check on sensitive ops |
-| Server storage | only SHA-256 of refresh tokens in `sessions` (never plain) |
-| Mobile storage | `expo-secure-store` (Keychain/Keystore). Never AsyncStorage |
-| Passwords | argon2id (D9) |
-| API hardening | helmet, restricted CORS, `express-rate-limit` (auth: 10/15min/IP; imports: 10/day/user), body-size limits |
-| Password recovery | later phase: opaque token + email (resend/SES) — already contemplated in the model |
+| Server storage       | only SHA-256 of refresh tokens in `sessions` (never plain)                                                                                                                             |
+| Mobile storage       | `expo-secure-store` (Keychain/Keystore). Never AsyncStorage                                                                                                                            |
+| Passwords            | argon2id (D9)                                                                                                                                                                          |
+| API hardening        | helmet, restricted CORS, `express-rate-limit` (auth: 10/15min/IP; imports: 10/day/user), body-size limits                                                                              |
+| Password recovery    | later phase: opaque token + email (resend/SES) — already contemplated in the model                                                                                                     |
 
 ### 5.1 Refresh-token rotation (detail)
 
-Requirements: detect reuse of **any** previous token (not just the last
-rotated one), tolerate legitimate concurrent refreshes without false
-positives, and revoke the family on theft.
+Requirements: detect reuse of any previous token **within the retained
+hash history** (bounded, not any historical token), tolerate legitimate
+concurrent refreshes without false positives, and revoke the family on
+theft.
 
 **1. Atomic rotation** — a single per-document operation:
 
 ```js
 Session.findOneAndUpdate(
   { _id: sid, tokenHash: sha256(presented), revokedAt: null },
-  { $set:  { tokenHash: sha256(newToken), rotatedAt: now },
-    $push: { previousHashes:
-      { $each: [{ hash: sha256(presented), rotatedAt: now }],
-        $slice: -10 } } },
-  { new: true });
+  {
+    $set: { tokenHash: sha256(newToken), rotatedAt: now },
+    $push: {
+      previousHashes: {
+        $each: [{ hash: sha256(presented), rotatedAt: now }],
+        $slice: -10,
+      },
+    },
+  },
+  { new: true },
+);
 ```
 
 MongoDB's document-level atomicity guarantees **a single winner** among
@@ -393,11 +411,11 @@ current `tokenHash` rotates; the rest get `null` and are classified:
 
 **2. Rejected-token classification:**
 
-| Case | Action |
-|---|---|
+| Case                                                             | Action                                                                                                                                                                                                                                       |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `hash` ∈ `previousHashes`, rotated **< 30 s** ago (grace window) | Legitimate concurrent refresh (two parallel mobile requests) → `409 TOKEN_ROTATED`; the client retries with its newest stored token. The mobile app also applies **single-flight** (mutex) on refresh to avoid this case in the first place. |
-| `hash` ∈ `previousHashes`, rotated **≥ 30 s** ago | **Real reuse** → `revokedAt=now`, `revokedReason='reuse_detected'` → family dies → `401`. Both attacker and legitimate user are locked out — re-login is forced. |
-| unknown `hash` | `401` invalid token |
+| `hash` ∈ `previousHashes`, rotated **≥ 30 s** ago                | **Real reuse** → `revokedAt=now`, `revokedReason='reuse_detected'` → family dies → `401`. Both attacker and legitimate user are locked out — re-login is forced.                                                                             |
+| unknown `hash`                                                   | `401` invalid token                                                                                                                                                                                                                          |
 
 **3. Why a history instead of replacing the hash:** if we only stored the
 new hash, a token stolen several rotations ago would be unrecognizable —
@@ -433,7 +451,10 @@ scraping that bypasses restrictions. Content-retrieval hierarchy:
    - **TikTok oEmbed**: public endpoint, returns title/author/thumbnail.
      Viable today for public videos.
    - **Instagram oEmbed**: requires an approved Meta app (Facebook Login +
-     permissions). Returns caption. **Decided (D6): apply in Phase 6.**
+     permissions). May return the caption, but availability is **not
+     guaranteed** (permission scope, API changes, post privacy) — the
+     manual-paste fallback is always kept. **Decided (D6): apply in
+     Phase 6.**
    - **Facebook oEmbed**: same, more restrictive.
    - With no access → whatever exists is stored (e.g. title/thumbnail
      only) and the UI states clearly what is missing.
@@ -444,7 +465,7 @@ scraping that bypasses restrictions. Content-retrieval hierarchy:
 
 ```ts
 interface SocialImportAdapter {
-  platform: 'instagram' | 'tiktok' | 'facebook' | 'text';
+  platform: "instagram" | "tiktok" | "facebook" | "text";
   canHandle(input: ImportInput): boolean;
   fetchMetadata(input: ImportInput): Promise<SourceMetadata>;
   // { caption?, title?, authorName?, thumbnailUrl?, canonicalUrl? }
@@ -472,11 +493,17 @@ information was retrieved → clear UI state + CTA "paste the description".
 interface RecipeExtractor {
   extract(input: ExtractionInput): Promise<ExtractionResult>;
 }
-interface ExtractionInput { rawText: string; sourceUrl?: string; platform?: string; }
+interface ExtractionInput {
+  rawText: string;
+  sourceUrl?: string;
+  platform?: string;
+}
 interface ExtractionResult {
-  draft: RecipeDraft;          // Zod schema shared with mobile
-  missingFields: string[];     // e.g. ["servings","cookTimeMin"]
-  provider: string; model: string; tokensUsed: number;
+  draft: RecipeDraft; // Zod schema shared with mobile
+  missingFields: string[]; // e.g. ["servings","cookTimeMin"]
+  provider: string;
+  model: string;
+  tokensUsed: number;
 }
 ```
 
@@ -501,15 +528,16 @@ rawInput ──▶ prompt with JSON Schema ──▶ response ──▶ Zod pars
 ```
 
 - Provider **structured outputs / JSON mode** + Zod validation as the net.
-- The prompt explicitly instructs: *do not invent quantities or steps;
-  anything absent goes to `missingFields`*; ambiguous amounts ("a pinch")
+- The prompt explicitly instructs: _do not invent quantities or steps;
+  anything absent goes to `missingFields`_; ambiguous amounts ("a pinch")
   are preserved as textual `unit`/`notes`.
 - Limits: `rawText ≤ 12k chars`, 30 s timeout, 1 retry, per-user rate
   limit.
 - Cost: `tokensUsed` recorded per job → per-user consumption metric.
-- Future extensibility without breaking the contract: `ExtractionInput`
-  already admits `audioUrl` (transcription) and `images[]` (multimodal)
-  as optional fields.
+- Future extensibility without breaking the contract: `audioUrl`
+  (transcription) and `images[]` (multimodal) are **candidate future
+  fields** for `ExtractionInput` — they are not part of the current
+  definition in §7.1 and would be added as optional fields when needed.
 
 ### 7.3 Review before saving
 
@@ -521,13 +549,13 @@ The final recipe keeps `source.importJobId`.
 
 ## 8. Testing strategy
 
-| Layer | Tooling | What is tested | When |
-|---|---|---|---|
-| shared | Jest | Zod schemas (valid/invalid cases) | Phase 1+ |
-| api unit | Jest | services, AI extractors (`fake` provider), auth utils (rotation, reuse detection) | per module |
-| api integration | Jest + Supertest + `mongodb-memory-server` | real endpoints: full auth flow, CRUD with ownership (other's recipe → 404), imports | per module |
-| mobile | Jest + RNTL | key UI components, forms, feature hooks, review screen | Phase 2+ |
-| E2E | **Maestro** (proposed over Detox: simpler with Expo) | flows: register→create recipe→edit; import→review→save | Phase 10 |
+| Layer           | Tooling                                              | What is tested                                                                      | When       |
+| --------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------- |
+| shared          | Jest                                                 | Zod schemas (valid/invalid cases)                                                   | Phase 1+   |
+| api unit        | Jest                                                 | services, AI extractors (`fake` provider), auth utils (rotation, reuse detection)   | per module |
+| api integration | Jest + Supertest + `mongodb-memory-server`           | real endpoints: full auth flow, CRUD with ownership (other's recipe → 404), imports | per module |
+| mobile          | Jest + RNTL                                          | key UI components, forms, feature hooks, review screen                              | Phase 2+   |
+| E2E             | **Maestro** (proposed over Detox: simpler with Expo) | flows: register→create recipe→edit; import→review→save                              | Phase 10   |
 
 Coverage target: critical services (auth, recipes, ai) ≥ 80% lines; no
 hard threshold elsewhere but tests are mandatory in every feature PR.
@@ -574,6 +602,7 @@ jobs: changes → affected [shared, api, mobile] workspaces
   api: + jest --coverage (integration with mongodb-memory-server)
   openapi: generate + diff (fails if contract and code diverge)
 ```
+
 Phase 11 adds: `eas build` (preview per PR / production per tag) — with
 prior approval per the builds rule.
 
@@ -584,68 +613,80 @@ prior approval per the builds rule.
 "Done" per task = tests+types+lint green on a merged PR.
 
 ### Phase 1 — Monorepo & infrastructure
-| # | Task | Verification |
-|---|---|---|
-|1.1| npm workspaces + tsconfig.base + root eslint/prettier | `npm run lint` / `typecheck` green at root |
-|1.2| `packages/shared` with 1 example schema | api imports it and compiles |
-|1.3| `apps/api` skeleton: health endpoint + env config + logger | `GET /health` 200 + supertest |
-|1.4| `apps/mobile` skeleton Expo+Router | runs in Expo Go, 1 screen |
-|1.5| CI workflow (§9.4) | test PR with green checks |
-|1.6| README, CONTRIBUTING, .env.example, .editorconfig, PR template | docs review |
+
+| #   | Task                                                           | Verification                               |
+| --- | -------------------------------------------------------------- | ------------------------------------------ |
+| 1.1 | npm workspaces + tsconfig.base + root eslint/prettier          | `npm run lint` / `typecheck` green at root |
+| 1.2 | `packages/shared` with 1 example schema                        | api imports it and compiles                |
+| 1.3 | `apps/api` skeleton: health endpoint + env config + logger     | `GET /health` 200 + supertest              |
+| 1.4 | `apps/mobile` skeleton Expo+Router                             | runs in Expo Go, 1 screen                  |
+| 1.5 | CI workflow (§9.4)                                             | test PR with green checks                  |
+| 1.6 | README, CONTRIBUTING, .env.example, .editorconfig, PR template | docs review                                |
 
 ### Phase 2 — Design system & UI
+
 2.1 theme tokens (color/typography/spacing) · 2.2 base ui/ components
 (Button, Input, Card, Tag, EmptyState, Loading) · 2.3 navigation: tabs +
 stack + session guards · 2.4 skeleton screens of the 11 views ·
-2.5 basic dark mode — *verify: RNTL on components + manual navigation.*
+2.5 basic dark mode — _verify: RNTL on components + manual navigation._
 
 ### Phase 3 — Auth & users
+
 3.1 users+sessions model · 3.2 register/login/refresh/logout + middleware ·
 3.3 rotation + reuse detection (dedicated tests) · 3.4 auth rate-limit + helmet ·
 3.5 mobile: secure-store + auth context + login/register screens ·
-3.6 active sessions in settings — *verify: full login→refresh→logout
-integration.*
+3.6 active sessions in settings — _verify: full login→refresh→logout
+integration._
 
 ### Phase 4 — Recipes CRUD
+
 4.1 model + schemas · 4.2 CRUD endpoints + ownership · 4.3 photo upload
 (Cloudinary signed) · 4.4 list/detail/create/edit on mobile ·
-4.5 loading/error/empty states — *verify: CRUD E2E app vs local API.*
+4.5 loading/error/empty states — _verify: CRUD E2E app vs local API._
 
 ### Phase 5 — Categories, favorites, search
+
 5.1 category seed + custom CRUD · 5.2 favorite toggle · 5.3 filters +
 text search · 5.4 cookbook/search/categories UI.
 
 ### Phase 6 — Social import
+
 6.1 `import_jobs` + adapters + platform detector · 6.2 TikTok oEmbed ·
 6.3 Android Share Intent (+ paste) · 6.4 import UI with honest fallbacks
-(§6.3) — *verify: sharing a TikTok URL → real metadata; IG without
-access → asks for text.*
+(§6.3) — _verify: sharing a TikTok URL → real metadata; IG without
+access → asks for text._
 
 ### Phase 7 — AI extraction
+
 7.1 port + fake provider + prompt/JSON schema · 7.2 real providers +
 Zod validation + retry · 7.3 limits/cost/`missingFields` · 7.4 review
-screen → save — *verify: real text → validated draft → recipe with
-traceability.*
+screen → save — _verify: real text → validated draft → recipe with
+traceability._
 
 ### Phase 8 — Ingredients & images
+
 8.1 catalog + matching/normalization · 8.2 ingredient images/icons ·
 8.3 recipe ingredient editor.
 
 ### Phase 9 — Shopping list & extras
+
 9.1 list model · 9.2 add-from-recipe (serving scaling) · 9.3 list
 screen · 9.4 password recovery + email.
 
 ### Phase 10 — Quality
+
 10.1 critical coverage ≥80% · 10.2 security audit (deps, secrets,
 rate-limits) · 10.3 accessibility (labels, contrast, sizes) ·
 10.4 performance (pagination, images, cold start) · 10.5 Maestro E2E.
 
 ### Phase 11 — Deployment & beta
+
 11.1 API deploy (Render — D8) + Mongo Atlas · 11.2 envs & CI secrets ·
 11.3 EAS build → APK/AAB (with approval) · 11.4 internal Play Console
 beta · 11.5 basic monitoring (Sentry or structured logs).
 
 ### Phase 12 — Docs & portfolio
+
 12.1 final README + demo · 12.2 consolidated ADRs · 12.3 final diagrams ·
 12.4 public-repo security review (audit history for secrets; decide
 whether to rewrite emails to noreply).
@@ -656,41 +697,47 @@ whether to rewrite emails to noreply).
 
 ### Decisions (all resolved)
 
-| # | Decision | Resolution | Notes |
-|---|---|---|---|
-| D1 | Initial AI provider | ✅ **Gemini + OpenRouter** (multi-provider behind the interface) | Gemini direct API as primary; OpenRouter as multi-model gateway. Keys via secrets manager. |
-| D2 | Commit email | ✅ **`ayozegr05@gmail.com`** | Applied as repo-local identity. Note: the email is visible in the public commit history (owner informed). |
-| D3 | `main` protection | ✅ **public repo + free ruleset** | `protect-main` ruleset active (§9.2). The brief required private; the owner chose to open it. |
-| D4 | Package manager | ✅ **npm workspaces** | Most stable support with Expo/EAS/RN. |
-| D5 | AI: module in API vs separate service | ✅ **isolated module (ports & adapters)** | No independent microservices; extractable if volume requires. |
-| D6 | Meta Developer (oEmbed IG/FB) | ✅ **postpone to Phase 6** | Blocks nothing before; TikTok works without it. |
-| D7 | Product name | ✅ **"RecipMe"** (provisional) | Repository stays `recipe-manager`. |
-| D8 | API hosting | ✅ **Render as first option** | Costs to be reviewed in Phase 11. |
-| D9 | Password hashing | ✅ **argon2id** | Current OWASP recommendation; bcrypt only as fallback if binaries cause CI issues. |
-| D10 | Ingredient library | ✅ **globally curated catalog** | Users reference existing ingredients or leave free text in their recipe. |
+| #   | Decision                              | Resolution                                                       | Notes                                                                                                     |
+| --- | ------------------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| D1  | Initial AI provider                   | ✅ **Gemini + OpenRouter** (multi-provider behind the interface) | Gemini direct API as primary; OpenRouter as multi-model gateway. Keys via secrets manager.                |
+| D2  | Commit email                          | ✅ **`ayozegr05@gmail.com`**                                     | Applied as repo-local identity. Note: the email is visible in the public commit history (owner informed). |
+| D3  | `main` protection                     | ✅ **public repo + free ruleset**                                | `protect-main` ruleset active (§9.2). The brief required private; the owner chose to open it.             |
+| D4  | Package manager                       | ✅ **npm workspaces**                                            | Most stable support with Expo/EAS/RN.                                                                     |
+| D5  | AI: module in API vs separate service | ✅ **isolated module (ports & adapters)**                        | No independent microservices; extractable if volume requires.                                             |
+| D6  | Meta Developer (oEmbed IG/FB)         | ✅ **postpone to Phase 6**                                       | Blocks nothing before; TikTok works without it.                                                           |
+| D7  | Product name                          | ✅ **"RecipMe"** (provisional)                                   | Repository stays `recipe-manager`.                                                                        |
+| D8  | API hosting                           | ✅ **Render as first option**                                    | Costs to be reviewed in Phase 11.                                                                         |
+| D9  | Password hashing                      | ✅ **argon2id**                                                  | Current OWASP recommendation; bcrypt only as fallback if binaries cause CI issues.                        |
+| D10 | Ingredient library                    | ✅ **globally curated catalog**                                  | Users reference existing ingredients or leave free text in their recipe.                                  |
 
 ### Technical risks
 
-1. **Social caption access (high, already mitigated):** IG/FB will likely
-   not provide captions without an approved app; even with it,
-   permissions are limited. Mitigation: design centered on user-provided
-   text + honest states. Residual risk: the expectation of "paste a URL
-   and it works" — manage in UX and marketing.
-2. **AI cost/limits (medium):** abuse of the imports endpoint. Mitigated
-   with per-user rate limit, token logging and input cap. Beta: review
-   real consumption.
-3. **Secrets on mobile (medium):** never ship AI keys or Cloudinary
-   secrets in the bundle — every AI call/signed upload goes through the
-   API. `EXPO_PUBLIC_*` only for public URLs.
+1. **Social caption access (high):** IG/FB will likely not provide
+   captions without an approved app; even with it, caption availability
+   is not guaranteed. **Designed mitigation** (not yet implemented):
+   flows centered on user-provided text + honest states. Residual risk:
+   the expectation of "paste a URL and it works" — manage in UX and
+   marketing.
+2. **AI cost/limits (medium):** abuse of the imports endpoint.
+   **Designed mitigation:** per-user rate limit, token logging and input
+   cap — effective only once implemented (Phase 7). Beta: review real
+   consumption.
+3. **Secrets on mobile (medium):** AI keys and Cloudinary secrets must
+   never ship in the bundle — design routes every AI call/signed upload
+   through the API; `EXPO_PUBLIC_*` only for public URLs. Verified at
+   review time per phase.
 4. **Expo/RN versioning in monorepo (low-medium):** npm workspaces
-   hoisting may conflict with Metro. Mitigation: `nohoist`/
+   hoisting may conflict with Metro. **Contingency designed:** `nohoist`/
    `expo-yarn-workspaces` equivalent documented in Phase 1 if the problem
-   appears.
-5. **mongodb-memory-server on Windows/CI Linux:** integration tests are
-   fine in CI; on local Windows it may download binaries — document the
-   fallback (docker compose with real mongo).
+   appears. _(Phase 1 note: no conflict observed; Metro resolved the
+   workspace without nohoist.)_
+5. **mongodb-memory-server on Windows/CI Linux:** designed for CI
+   integration tests; on local Windows it may download binaries —
+   documented fallback: docker compose with real mongo. _(Phase 1 note:
+   not yet in use — current tests are pure unit/HTTP, no Mongo yet.)_
 6. **GDPR:** minimal data, soft-delete with scheduled purge, data export
-   in a later phase; to be recorded in an ADR.
+   in a later phase; to be recorded in an ADR. **Designed, not yet
+   implemented.**
 7. **iOS Share Intent:** share extension requires native config; with
    Expo it is solved via `expo-share-intent` + config plugin — verify
    current SDK support in Phase 6.
