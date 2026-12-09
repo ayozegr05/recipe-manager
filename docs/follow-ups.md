@@ -2,9 +2,28 @@
 
 Items registered by the owner to revisit when the corresponding phase is
 implemented. Do not drop silently; check them off (or escalate) in the
-phase where they apply.
+phase where they apply. **Nothing below is resolved until implemented
+and verified** — ticking a box requires code + tests, not intent.
 
-## Phase 3 — Auth & users
+## Phase 2 — Design system
+
+- [ ] **Accessibility.** Contrast ratios, scalable typography (respect
+      OS font scaling), and accessible interactive components (labels,
+      focus order, minimum hit targets).
+      *Acceptance:* tokens and base components meet WCAG AA contrast and
+      remain usable at maximum font scale; verified on a real device.
+- [ ] **Internationalization infrastructure** for English and Spanish:
+      framework choice, message catalog layout, locale negotiation and
+      fallback.
+      *Acceptance:* all user-facing strings externalized; EN/ES
+      selectable at runtime with a documented pattern for adding locales.
+- [ ] **Request cancellation on unmount.** `fetchHealth` already accepts
+      an AbortSignal (Phase 1); wire it to screen lifecycle so leaving a
+      screen aborts in-flight requests.
+      *Acceptance:* unmounting during a fetch produces no state updates
+      and no unhandled rejections; covered by a test.
+
+## Phase 3 — Auth, users & HTTP client
 
 - [ ] Check `expiresAt` explicitly during refresh — do not rely solely on
       the MongoDB TTL index (TTL deletion is lazy, ~60 s granularity).
@@ -27,6 +46,34 @@ phase where they apply.
       endpoint with the same grace-window semantics; (c) accept forced
       re-login on lost responses. Choose and document before
       implementing `/auth/refresh`.
+- [ ] **Handle already-aborted external AbortSignals** in `fetchHealth`:
+      the current composition forwards the signal but does not short-
+      circuit when it arrives already aborted.
+      *Acceptance:* an aborted-in signal rejects immediately without
+      issuing a network request; regression test included.
+- [ ] **Review cancellation and timeout semantics** when implementing the
+      shared authenticated HTTP client: per-endpoint-class timeouts,
+      AbortController composition, and interaction with the token
+      refresh flow (a cancelled refresh must not strand callers).
+- [ ] **Extend log-redaction tests to real traffic**: the existing test
+      only exercises incoming `Cookie`/`authorization`. Add cases for
+      response `Set-Cookie` and request `x-api-key`.
+      *Acceptance:* a logged request/response pair proves `[Redacted]`
+      on every path configured in `logger.ts`.
+- [ ] **Sanitize unexpected-error serialization**: prevent sensitive data
+      exposure through error messages, custom properties, request bodies
+      and nested `cause` chains.
+      *Acceptance:* tests assert a controlled log shape for non-Error
+      throws, Errors with extra properties, and nested causes.
+- [ ] **Regression tests for unexpected HTTP 500**: cover the
+      non-`AppError` path end to end — no internal leak in the response,
+      stable error contract, exactly-once logging.
+- [ ] **Rate limiting and HTTP security headers**: per-route limits on
+      auth endpoints at minimum; helmet-style headers (CSP is
+      API-appropriate subset).
+- [ ] **Graceful shutdown** for Express and MongoDB: SIGTERM/SIGINT drain,
+      in-flight request completion, connection close, bounded shutdown
+      timeout.
 
 ## Phase 4/5 — Recipes, search & pagination
 
@@ -54,9 +101,40 @@ phase where they apply.
       (§3.8); reassess whether a shorter window or user-controlled purge
       is needed once traceability value is measured.
 
+## CI & dependency hardening
+
+- [ ] **Least-privilege GitHub Actions permissions**: explicit
+      `permissions:` blocks at workflow/job level — `ci.yml` currently
+      relies on the default token scope.
+- [ ] **Action version review**: pin third-party actions to immutable
+      SHAs (with version comments) instead of mutable tags.
+- [ ] **Reevaluate the residual `glob@7.2.3` advisory**
+      (GHSA-c6wh-w8c3-cv3g) and the parent-scoped `overrides`
+      (`glob→14.0.6`, `minimatch→11.0.12`) at every Expo SDK / Jest
+      upgrade and at the Phase 10 dependency audit. Removal conditions
+      are documented in `SECURITY.md` — drop each override when its
+      parent ships a range that already resolves patched.
+- Standing constraint (not a checkbox): **the required `ci` status check
+  in `protect-main` must remain enabled** — do not remove it when
+  editing branch protections or CI job names (a rename would orphan the
+  required context).
+
 ## Cross-cutting
 
 - [ ] When collaborators join, raise required PR reviews in `protect-main`
       from 0 to 1.
-- [ ] Phase 12: audit the full commit history for accidentally committed
-      secrets before final publicization (repo is already public).
+
+## Pre-release
+
+- [ ] **End-to-end tests for critical user journeys** (device-level:
+      auth, recipe CRUD, import, offline behavior) — Phase 1 verified
+      connectivity only.
+- [ ] **Full commit-history and secret audit** (target: Phase 12 /
+      pre-release) — the repo has been public since Phase 1, so history
+      must be scrubbed-verified, not just the tree. Consolidates the
+      previously registered Phase 12 audit item.
+- [ ] **Review dependency risks and all outstanding security
+      follow-ups**: npm audit state, Dependabot backlog, residual
+      advisories, and override debt.
+- [ ] **Gate:** no unresolved critical or high-severity issues may remain
+      before public distribution.

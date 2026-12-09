@@ -6,9 +6,10 @@ extraction from social media posts.
 **Monorepo:** `apps/mobile` (Expo + React Native) · `apps/api` (Express +
 TypeScript) · `packages/shared` (Zod contracts shared by both ends).
 
-> Phase 1 status: infrastructure only. Product features land in later
-> phases — see `docs/phase-0-analysis.md` for the approved architecture
-> and `docs/follow-ups.md` for pending review items.
+> Phase 1 complete: infrastructure merged and verified on Windows 11 +
+> Android (Expo Go). Product features land in later phases — see
+> `docs/phase-0-analysis.md` for the approved architecture and
+> `docs/follow-ups.md` for pending review items.
 
 ## Tech stack
 
@@ -101,7 +102,7 @@ npm test                # Jest in shared + api + mobile
 apps/api/          Express API — core/ (config, logger, errors) + modules/
 apps/mobile/       Expo app — src/app/ (Expo Router) + src/features/ + src/lib/
 packages/shared/   Zod schemas + constants → compiled to dist/
-docs/              phase-0-analysis.md, follow-ups.md
+docs/              phase-0-analysis.md, phase-1-notes.md, follow-ups.md
 .github/           workflows/ci.yml, PULL_REQUEST_TEMPLATE.md
 ```
 
