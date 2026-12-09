@@ -576,7 +576,7 @@ Play Console · 11.5 monitorización básica (Sentry o logs estructurados).
 | D1 | Proveedor IA inicial | ✅ **Decidido: Gemini + OpenRouter** (multi-proveedor tras la interfaz) | Gemini API directa como principal; OpenRouter como gateway multi-modelo. Keys vía gestor de secretos. |
 | D2 | Email en commits | ✅ **Decidido: `ayozegr05@gmail.com`** | Aplicado como identidad local del repo. Nota: si el repo se hace público, el correo quedará visible en el historial de commits (el commit inicial de docs quedó con noreply; reescribirlo requiere force-push). |
 | D3 | Protección de main | Free: solo disciplina / GitHub Pro | Mantener Free ahora; CI visible en PRs. |
-| D4 | Package manager | npm vs pnpm | **npm workspaces**: mejor soporte con Expo/EAS hoy; pnpm es superior en monorepos pero añade fricción con RN. |
+| D4 | Package manager | ✅ **Decidido: npm workspaces** | Soporte más estable con Expo/EAS/RN. |
 | D5 | IA: módulo en API vs servicio aparte | — | Módulo aislado (§1.2); extraer si volumen lo requiere. |
 | D6 | Meta Developer (oEmbed IG/FB) | tramitar app ahora / fase 6 | Fase 6; no bloquea nada antes. |
 | D7 | Nombre producto | "Recipme" (carpeta) vs otro | El repo es `recipe-manager`; confirmar nombre de app para Fase 2 (branding). |
