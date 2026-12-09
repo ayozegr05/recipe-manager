@@ -23,3 +23,11 @@ not part of the Phase 0 architecture record (kept as-is, historical).
   the payload with the shared Zod schema (contract demo).
 - No `nohoist`/custom Metro config needed — workspaces resolution worked
   out of the box for bundling (`expo export` verified).
+
+## Closeout
+
+Merged via PR #3 (squash, `871e48f`) after review. Manual acceptance on
+Windows 11 + Android (Vivo X300 Pro, Expo Go over LAN) passed: API
+reachable, correct unreachable/recovery states on backend stop/start,
+both `/health` endpoints verified. Deferred items live in
+`follow-ups.md` under their target phases.
