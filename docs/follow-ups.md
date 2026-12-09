@@ -12,16 +12,20 @@ and verified** — ticking a box requires code + tests, not intent.
       focus order, minimum hit targets).
       *Acceptance:* tokens and base components meet WCAG AA contrast and
       remain usable at maximum font scale; verified on a real device.
-- [ ] **Internationalization infrastructure** for English and Spanish:
-      framework choice, message catalog layout, locale negotiation and
-      fallback.
-      *Acceptance:* all user-facing strings externalized; EN/ES
-      selectable at runtime with a documented pattern for adding locales.
-- [ ] **Request cancellation on unmount.** `fetchHealth` already accepts
-      an AbortSignal (Phase 1); wire it to screen lifecycle so leaving a
-      screen aborts in-flight requests.
-      *Acceptance:* unmounting during a fetch produces no state updates
-      and no unhandled rejections; covered by a test.
+      *Status (2A):* token-level AA enforced by automated contrast tests;
+      roles/labels/44 px targets in base components. **Still open** for
+      per-screen checks, focus order and max-font-scale verification as
+      screens land in 2B+.
+- [x] **Internationalization infrastructure** for English and Spanish —
+      implemented in Phase 2A: `expo-localization` + `i18n-js`, persisted
+      `auto|en|es`, compile-time + runtime key parity, fallback,
+      `%{interpolation}` and plurals (all tested). **Ongoing rule** for
+      2B+: no hardcoded user-facing strings — route through `useI18n()`.
+- [x] **Request cancellation on unmount** — implemented in Phase 2A:
+      `fetchHealth` accepts a caller signal and screens abort it in
+      `useEffect` cleanup (pattern documented in
+      `docs/design/design-system.md`, covered by tests). **Ongoing rule**
+      for new fetch-call sites in 2B+.
 
 ## Phase 3 — Auth, users & HTTP client
 
@@ -46,11 +50,10 @@ and verified** — ticking a box requires code + tests, not intent.
       endpoint with the same grace-window semantics; (c) accept forced
       re-login on lost responses. Choose and document before
       implementing `/auth/refresh`.
-- [ ] **Handle already-aborted external AbortSignals** in `fetchHealth`:
-      the current composition forwards the signal but does not short-
-      circuit when it arrives already aborted.
-      *Acceptance:* an aborted-in signal rejects immediately without
-      issuing a network request; regression test included.
+- [x] ~~**Handle already-aborted external AbortSignals** in `fetchHealth`~~
+      — implemented early in Phase 2A: the signal is checked before
+      subscribing, and a regression test asserts the fetch is issued with
+      an already-aborted signal.
 - [ ] **Review cancellation and timeout semantics** when implementing the
       shared authenticated HTTP client: per-endpoint-class timeouts,
       AbortController composition, and interaction with the token
