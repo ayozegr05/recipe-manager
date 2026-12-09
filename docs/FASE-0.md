@@ -4,7 +4,7 @@
 > definitivo hasta que el propietario apruebe este documento.
 > Las decisiones marcadas con **[PENDIENTE]** requieren aprobación explícita.
 
-**Repositorio:** https://github.com/ayozegr05/recipe-manager (privado)
+**Repositorio:** https://github.com/ayozegr05/recipe-manager (público — decisión del propietario, ver D3)
 **Fecha:** 2026-12-09
 
 ---
@@ -463,18 +463,26 @@ Fixtures de respuestas de IA en `tests/fixtures/` para tests deterministas.
 
 ### 9.1 Estado actual (ya aplicado)
 
-- Repo **privado** `ayozegr05/recipe-manager` creado.
-- Identidad commits: `Ayoze Gómez Rosa <130746651+ayozegr05@users.noreply.github.com>`.
+- Repo `ayozegr05/recipe-manager` creado y **público** (decisión D3 del
+  propietario: el brief original pedía privado, se abrió para activar la
+  protección de ramas gratuita).
+- Identidad commits locales: `Ayoze Gómez Rosa <ayozegr05@gmail.com>`
+  (decisión D2; el propietario fue avisado de que el email queda visible en
+  el historial público).
 
-### 9.2 Limitación detectada — protección de `main`
+### 9.2 Protección de `main` — ✅ aplicada
 
-El plan **GitHub Free no permite rulesets ni branch protection en repos
-privados** (verificado contra la API: HTTP 403). Opciones:
-a) Mantener privado + disciplina de flujo (los checks de CI **sí** corren y se
-   ven en PRs, solo no bloquean técnicamente el merge). ← recomendada ahora.
-b) GitHub Pro (~4 €/mes) → activar rulesets reales.
-c) Hacerlo público antes de tiempo (descartada: el brief dice privado).
-**[PENDIENTE: el propietario elige a/b]**
+El plan GitHub Free no permite rulesets en repos privados; al hacerse público
+se activó el ruleset **`protect-main`** (id 29124947):
+
+- ❌ Borrado de `main` prohibido.
+- ❌ Force-push / reescritura de historial prohibida.
+- ✅ Todo cambio a `main` debe llegar **vía Pull Request** (pushes directos rechazados).
+- ✅ Historial lineal requerido (merge por squash/rebase, sin merge commits).
+- Reviews obligatorias: **0** (proyecto unipersonal; el propietario mergea sus
+  propias PRs). Cuando haya colaboradores, subir a 1.
+- Cuando exista el workflow de CI (Fase 1) se añadirá regla
+  `required_status_checks` → merge bloqueado si fallan tests/lint/types.
 
 ### 9.3 Flujo de trabajo
 
@@ -563,7 +571,8 @@ Play Console · 11.5 monitorización básica (Sentry o logs estructurados).
 
 ### Fase 12 — Documentación y portfolio
 12.1 README final + demo · 12.2 ADRs consolidados · 12.3 diagramas finales ·
-12.4 decisión publicación repo (avisar exposición de emails en commits).
+12.4 revisión final de seguridad del repo público (auditar historial por
+secretos; decidir si reescribir emails a noreply).
 
 ---
 
@@ -575,7 +584,7 @@ Play Console · 11.5 monitorización básica (Sentry o logs estructurados).
 |---|---|---|---|
 | D1 | Proveedor IA inicial | ✅ **Decidido: Gemini + OpenRouter** (multi-proveedor tras la interfaz) | Gemini API directa como principal; OpenRouter como gateway multi-modelo. Keys vía gestor de secretos. |
 | D2 | Email en commits | ✅ **Decidido: `ayozegr05@gmail.com`** | Aplicado como identidad local del repo. Nota: si el repo se hace público, el correo quedará visible en el historial de commits (el commit inicial de docs quedó con noreply; reescribirlo requiere force-push). |
-| D3 | Protección de main | Free: solo disciplina / GitHub Pro | Mantener Free ahora; CI visible en PRs. |
+| D3 | Protección de main | ✅ **Decidido: repo público + ruleset gratis** | Ruleset `protect-main` activo (§9.2). El brief pedía privado inicialmente; el propietario decidió abrirlo. Email `gmail` queda expuesto en commits (avisado). |
 | D4 | Package manager | ✅ **Decidido: npm workspaces** | Soporte más estable con Expo/EAS/RN. |
 | D5 | IA: módulo en API vs servicio aparte | — | Módulo aislado (§1.2); extraer si volumen lo requiere. |
 | D6 | Meta Developer (oEmbed IG/FB) | tramitar app ahora / fase 6 | Fase 6; no bloquea nada antes. |
