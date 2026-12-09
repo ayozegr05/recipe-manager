@@ -129,10 +129,10 @@ and verified** — ticking a box requires code + tests, not intent.
 - [ ] **End-to-end tests for critical user journeys** (device-level:
       auth, recipe CRUD, import, offline behavior) — Phase 1 verified
       connectivity only.
-- [ ] **Full commit-history and secret audit** before public
-      distribution — the repo has been public since Phase 1, so history
-      must be scrubbed-verified, not just the tree. (Carries forward the
-      previously registered "Phase 12 history audit" item.)
+- [ ] **Full commit-history and secret audit** (target: Phase 12 /
+      pre-release) — the repo has been public since Phase 1, so history
+      must be scrubbed-verified, not just the tree. Consolidates the
+      previously registered Phase 12 audit item.
 - [ ] **Review dependency risks and all outstanding security
       follow-ups**: npm audit state, Dependabot backlog, residual
       advisories, and override debt.
