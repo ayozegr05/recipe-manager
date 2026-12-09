@@ -1,6 +1,6 @@
 import express, { Router } from 'express';
 import pinoHttp from 'pino-http';
-import { errorHandler } from './core/errors';
+import { errorHandler, notFoundHandler } from './core/errors';
 import { logger } from './core/logger';
 import { healthRouter } from './modules/health/health.routes';
 
@@ -21,4 +21,5 @@ app.use('/api/v1', apiV1);
 // Unversioned infra alias for uptime checks.
 app.use('/health', healthRouter);
 
+app.use(notFoundHandler);
 app.use(errorHandler);
