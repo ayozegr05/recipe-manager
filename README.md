@@ -39,19 +39,21 @@ npm ci
 
 ## Configure environment
 
-```bash
-# API
-copy apps\api\.env.example apps\api\.env        # cmd
-# or: cp apps/api/.env.example apps/api/.env    # bash
+```powershell
+# API — PowerShell
+Copy-Item apps\api\.env.example apps\api\.env
+# cmd:  copy apps\api\.env.example apps\api\.env
+# bash: cp apps/api/.env.example apps/api/.env
 
 # Mobile — set the LAN IP of your dev machine (Expo Go needs it;
 # localhost on a phone points to the phone itself)
-copy apps\mobile\.env.example apps\mobile\.env
+Copy-Item apps\mobile\.env.example apps\mobile\.env
 ```
 
 `EXPO_PUBLIC_API_BASE_URL` example: `http://192.168.1.20:3000/api/v1`
-(find your IP with `ipconfig`). Expo inlines `EXPO_PUBLIC_*` at bundle
-time — no dotenv plugin is used. Never put secrets in `EXPO_PUBLIC_*`.
+(find your IPv4 address with `ipconfig`). Expo inlines `EXPO_PUBLIC_*`
+at bundle time — no dotenv plugin is used. Never put secrets in
+`EXPO_PUBLIC_*`.
 
 ## Run (development)
 
@@ -70,6 +72,17 @@ npm run start -w @recipe-manager/mobile
 
 The home screen calls `GET /health` on the API and validates the payload
 with the shared Zod schema — a live demo of the single-contract design.
+
+### Expo Go against a local API (Windows)
+
+- The phone and the PC must be on the **same Wi-Fi network**, and
+  `EXPO_PUBLIC_API_BASE_URL` must use the PC's LAN IPv4 (never
+  `localhost` — that resolves inside the phone).
+- The API listens on all interfaces (`0.0.0.0`), but **Windows Defender
+  Firewall may block inbound connections to `node.exe`**. The first run
+  usually shows an allow-access prompt — accept it on private networks.
+  If the app cannot reach `/health`, check *Windows Defender Firewall →
+  Allow an app* and enable Node.js on private networks.
 
 ## Verify
 
