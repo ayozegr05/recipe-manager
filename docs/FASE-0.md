@@ -1,8 +1,7 @@
 # Fase 0 — Análisis técnico y planificación
 
-> Estado: **propuesta pendiente de revisión**. Nada de lo aquí descrito se considera
-> definitivo hasta que el propietario apruebe este documento.
-> Las decisiones marcadas con **[PENDIENTE]** requieren aprobación explícita.
+> Estado: **arquitectura aprobada por el propietario** (pendiente solo el
+> merge de la PR). Todas las decisiones D1–D10 están resueltas (§11).
 
 **Repositorio:** https://github.com/ayozegr05/recipe-manager (público — decisión del propietario, ver D3)
 **Fecha:** 2026-12-09
@@ -20,12 +19,11 @@ el acceso a captions es limitado**: el flujo principal es texto proporcionado po
 el usuario (share intent o pegado), y los metadatos oficiales (oEmbed) actúan
 como enriquecimiento cuando están disponibles.
 
-**Decidido (D1–D4):** proveedores IA Gemini + OpenRouter, email de commits
-`ayozegr05@gmail.com`, repo público con ruleset `protect-main`, npm workspaces.
-
-**Pendientes de aprobación (D5–D10):** IA como módulo vs servicio separado,
-trámite Meta Developers, nombre del producto, hosting de la API, algoritmo de
-hash de contraseñas y política de la biblioteca de ingredientes. Ver §11.
+**Todas las decisiones D1–D10 están aprobadas** (ver §11): Gemini+OpenRouter,
+email `ayozegr05@gmail.com`, repo público con ruleset `protect-main`,
+npm workspaces, IA como módulo aislado (puertos/adaptadores), Meta Developers
+en Fase 6, producto "RecipMe", hosting Render, argon2id y biblioteca de
+ingredientes global curada.
 
 ---
 
@@ -87,7 +85,7 @@ código y contrato** (puerto/adaptador, ver §7), no necesariamente despliegue
 separado. Motivo: operar un solo servicio en beta reduce coste, latencia y
 complejidad (no hay auth entre servicios, ni colas, ni doble despliegue). La
 interfaz permite extraerlo a proceso separado más adelante sin cambiar
-consumidores. **[PENDIENTE de aprobación — D5]**
+consumidores. **Decidido (D5): módulo aislado dentro de la API.**
 
 **Estado del servidor en el móvil con TanStack Query.**
 Gestión de caché, revalidación, estados de carga/error y optimistic updates
@@ -182,7 +180,7 @@ MongoDB + Mongoose. Todos los documentos llevan `createdAt`/`updatedAt`
 |---|---|---|
 | `_id` | ObjectId | |
 | `email` | string, unique, lowercase, idx | |
-| `passwordHash` | string | argon2id **[PENDIENTE: argon2 vs bcrypt — D9]** |
+| `passwordHash` | string | argon2id (D9) |
 | `displayName` | string | |
 | `avatarUrl` | string? | Cloudinary |
 | `locale` | string, default `"es"` | |
@@ -190,17 +188,22 @@ MongoDB + Mongoose. Todos los documentos llevan `createdAt`/`updatedAt`
 
 ### 3.2 `sessions` (refresh tokens)
 
-Rotación con detección de reutilización (patrón "token family").
+Rotación con detección de reutilización (patrón "token family"). Cada
+documento `sessions` **es una familia**: todos los refresh tokens derivados
+de un mismo login rotan sobre el mismo documento, de modo que revocar el
+documento = revocar la familia completa.
 
 | Campo | Tipo | Notas |
 |---|---|---|
 | `_id` | ObjectId | = `sid` incluido en el access token |
 | `userId` | ObjectId, idx | |
-| `tokenHash` | string, idx | SHA-256 del refresh token actual (nunca en claro) |
+| `tokenHash` | string, idx | SHA-256 del refresh **actual** (nunca en claro) |
+| `previousHashes` | `[{ hash, rotatedAt }]` | historial **acotado** (máx. 10) de hashes ya rotados — permite reconocer cualquier token anterior, no solo el inmediato |
+| `rotatedAt` | Date | instante de la última rotación → base de la ventana de gracia |
 | `deviceInfo` | string? | user-agent / nombre del dispositivo |
-| `expiresAt` | Date, idx TTL | |
-| `revokedAt` | Date? | logout / revocación |
-| `replacedByHash` | string? | hash del token que lo rotó (reuse detection) |
+| `expiresAt` | Date, idx TTL | Mongo auto-elimina al expirar |
+| `revokedAt` | Date? | logout / revocación / robo detectado |
+| `revokedReason` | enum? | `logout \| user_revoked \| reuse_detected` |
 
 ### 3.3 `recipes`
 
@@ -223,8 +226,13 @@ Rotación con detección de reutilización (patrón "token family").
 | `source` | `{ type: manual\|instagram\|tiktok\|facebook\|text, url?, importJobId? }` | procedencia |
 | `createdAt/updatedAt` | | |
 
-**Índices:** `{ ownerId, name: "text", description: "text" }` para búsqueda;
-`{ ownerId, categories }`; `{ ownerId, isFavorite }`; `{ ownerId, updatedAt }`.
+**Índices:** `{ ownerId:1, updatedAt:-1, _id:-1 }` para **paginación estable
+por cursor** (ver §4): el cursor codifica `(updatedAt, _id)` del último
+elemento; como `_id` desempata, las páginas no se solapan aunque haya
+inserciones o ediciones durante el scroll. Variantes por filtro frecuente:
+`{ ownerId, categories, updatedAt, _id }` y
+`{ ownerId, isFavorite, updatedAt, _id }`.
+Búsqueda: `{ ownerId, name: "text", description: "text" }` para `?q=`.
 
 ### 3.4 `categories`
 
@@ -247,11 +255,10 @@ solo las propias).
 | `defaultUnit` | enum? | |
 | `aliases` | string[] | mejora el matching de la IA |
 
-Decisión: catálogo **global** (no por usuario). Las recetas guardan
-`ingredientId` cuando hay match y siempre conservan `name` en claro, así una
-receta nunca depende de la existencia del ingrediente. **[PENDIENTE: ¿se
-permite al usuario crear ingredientes de biblioteca o solo mapeo en receta?
-— D10]**
+**Decidido (D10):** catálogo **global curado** (seed + administración, no
+por usuario). Las recetas guardan `ingredientId` cuando hay match y siempre
+conservan `name` en claro, así una receta nunca depende de la existencia del
+ingrediente; si no existe en catálogo, queda como texto libre.
 
 ### 3.6 `import_jobs` (trazabilidad IA — clave del producto)
 
@@ -281,7 +288,23 @@ users 1───n import_jobs 1───0..1 recipes
 users 1───n categories (propias)   categories globales: ownerId=null
 ```
 
----
+### 3.8 Política de datos, retención y RGPD
+
+- **Minimización:** solo se pide email, nombre visible y el contenido que el
+  usuario crea o importa. Sin tracking de terceros.
+- **Baja de cuenta (derecho de supresión):** `deletedAt` marca la baja
+  (acceso bloqueado de inmediato) y un job purga a los **30 días**: usuario,
+  recetas, categorías propias, sesiones, `import_jobs` e imágenes en
+  Cloudinary (vía `publicId`). La ventana permite recuperación ante borrado
+  accidental; pasado el plazo los datos son irrecuperables.
+- **Portabilidad:** `GET /users/me/export` (JSON con recetas y datos) —
+  fase posterior, ya contemplado en diseño de API.
+- **Retención de importaciones:** `rawInput` se conserva **mientras exista
+  la receta asociada** (trazabilidad del origen). Los `import_jobs` sin
+  receta (fallidos, abandonados, drafts no confirmados) se purgan a los
+  **30 días**. Borrar una receta borra también su `import_job` asociado.
+- **Logs:** sin passwords, tokens ni cuerpos de petición; solo ids, códigos
+  de error y metadatos no sensibles.
 
 ## 4. Diseño de los contratos API
 
@@ -291,8 +314,10 @@ Base: `/api/v1` · JSON · Bearer access token · errores normalizados:
 { "error": { "code": "RECIPE_NOT_FOUND", "message": "...", "details": {} } }
 ```
 
-Paginación: `?limit=&cursor=` (cursor = `updatedAt+id`), respuesta
-`{ items: [], nextCursor: string|null }`.
+Paginación por cursor estable: `?limit=&cursor=` donde el cursor codifica
+`(updatedAt, _id)` del último elemento y el orden es por ese mismo par
+(índice en §3.3). A diferencia de `offset`, no se desplazan páginas ante
+inserciones/ediciones concurrentes. Respuesta `{ items, nextCursor }`.
 
 ### 4.1 Endpoints (v1)
 
@@ -330,18 +355,57 @@ Paginación: `?limit=&cursor=` (cursor = `updatedAt+id`), respuesta
 |---|---|
 | Access token | JWT HS256, **15 min**, payload `{ sub, sid, typ:"access" }` |
 | Refresh token | opaco 256-bit aleatorio, **30 días**, rotación en cada uso |
-| Almacenamiento servidor | solo SHA-256 del refresh en `sessions` |
-| Reuse detection | si llega un refresh ya rotado/revocado → **revocar toda la sesión** (posible robo) |
+| Verificación de requests | **`requireAuth` es stateless**: valida solo firma + `exp` + `typ` del JWT. **Sin consulta a Mongo por petición.** |
+| Comprobación de sesión | solo en `POST /auth/refresh` y en **operaciones sensibles** (cambio de contraseña, baja de cuenta, revocar sesiones) — defensa en profundidad donde importa |
+| Compromiso documentado | una revocación **no invalida** un access token ya emitido: puede seguir siendo válido durante su vida restante (≤15 min). Mitigado con TTL corto + verificación de sesión en operaciones sensibles |
+| Almacenamiento servidor | solo SHA-256 de refresh tokens en `sessions` (nunca en claro) |
 | Almacenamiento móvil | `expo-secure-store` (Keychain/Keystore). Nunca AsyncStorage |
-| Passwords | argon2id |
-| Middleware | `requireAuth` verifica JWT + que `sid` siga activa |
+| Passwords | argon2id (D9) |
 | Endurecimiento API | helmet, CORS restringido, `express-rate-limit` (auth: 10/15min/IP; imports: 10/día/user), body-size limits |
 | Recuperación contraseña | fase posterior: token opaco + email (resend/SES) — ya contemplado en modelo |
 
+### 5.1 Rotación de refresh tokens (detalle)
+
+Requisitos: detectar reutilización de **cualquier** token anterior (no solo
+el último rotado), soportar refreshes concurrentes legítimos sin falsos
+positivos, y revocar la familia ante robo.
+
+**1. Rotación atómica** — una sola operación por documento:
+
+```js
+Session.findOneAndUpdate(
+  { _id: sid, tokenHash: sha256(presented), revokedAt: null },
+  { $set:  { tokenHash: sha256(newToken), rotatedAt: now },
+    $push: { previousHashes:
+      { $each: [{ hash: sha256(presented), rotatedAt: now }],
+        $slice: -10 } } },
+  { new: true });
+```
+
+La atomicidad a nivel de documento de MongoDB garantiza **un solo ganador**
+entre peticiones concurrentes: solo la primera actualización cuyo filtro
+matchea el `tokenHash` actual rota; las demás reciben `null` y pasan a
+clasificarse:
+
+**2. Clasificación del token rechazado:**
+
+| Caso | Acción |
+|---|---|
+| `hash` ∈ `previousHashes`, rotado hace **< 30 s** (ventana de gracia) | Refresh concurrente legítimo (dos requests paralelos del móvil) → `409 TOKEN_ROTATED`; el cliente reintenta con su token almacenado más reciente. El móvil además aplica **single-flight** (mutex) sobre el refresh para no provocar este caso en primer lugar. |
+| `hash` ∈ `previousHashes`, rotado hace **≥ 30 s** | **Reutilización real** → `revokedAt=now`, `revokedReason='reuse_detected'` → muere la familia → `401`. Tanto atacante como usuario legítimo quedan fuera — se fuerza re-login. |
+| `hash` desconocido | `401` token inválido |
+
+**3. Por qué historial y no sustituir el hash:** si solo guardáramos el hash
+nuevo, un token robado hace varias rotaciones sería irreconocible — el
+atacante podría presentarlo y el servidor ni siquiera podría detectarlo.
+El historial acotado (`$slice: -10`) equilibra capacidad de detección y
+tamaño de documento; un token anterior al historial es un caso residual
+aceptado (la ventana de robo útil es reciente).
+
 **Por qué JWT de corta duración + refresh rotatorio y no sesiones opacas
-puras:** el access JWT evita lookup a BD en cada request; la rotación con
-reuse-detection mitiga el robo del refresh. Coste: logout invalida la sesión
-pero el access vive ≤15 min — aceptable y estándar.
+puras:** el access JWT mantiene la verificación stateless (escalabilidad);
+la rotación con historial + reuse-detection mitiga el robo del refresh. El
+compromiso asumido: revocación no inmediata (ventana ≤15 min).
 
 Alternativa documentada: RS256 solo si la extracción IA se separa a otro
 servicio que deba verificar tokens sin compartir el secreto.
@@ -365,8 +429,7 @@ que eluda restricciones. Jerarquía de obtención de contenido:
    - **TikTok oEmbed**: endpoint público, devuelve título/autor/thumbnail.
      Viable hoy para vídeos públicos.
    - **Instagram oEmbed**: requiere app de Meta aprobada (Facebook Login +
-     permisos). Devuelve caption. **[PENDIENTE: trámite Meta para Developers
-     — D6]**
+     permisos). Devuelve caption. **Decidido (D6): tramitar en Fase 6.**
    - **Facebook oEmbed**: idem, más restrictivo.
    - Sin acceso → se guarda lo que haya (p.ej. solo título/thumbnail) y se
      indica claramente qué falta.
@@ -591,12 +654,12 @@ secretos; decidir si reescribir emails a noreply).
 | D2 | Email en commits | ✅ **Decidido: `ayozegr05@gmail.com`** | Aplicado como identidad local del repo. Nota: si el repo se hace público, el correo quedará visible en el historial de commits (el commit inicial de docs quedó con noreply; reescribirlo requiere force-push). |
 | D3 | Protección de main | ✅ **Decidido: repo público + ruleset gratis** | Ruleset `protect-main` activo (§9.2). El brief pedía privado inicialmente; el propietario decidió abrirlo. Email `gmail` queda expuesto en commits (avisado). |
 | D4 | Package manager | ✅ **Decidido: npm workspaces** | Soporte más estable con Expo/EAS/RN. |
-| D5 | IA: módulo en API vs servicio aparte | — | Módulo aislado (§1.2); extraer si volumen lo requiere. |
-| D6 | Meta Developer (oEmbed IG/FB) | tramitar app ahora / fase 6 | Fase 6; no bloquea nada antes. |
-| D7 | Nombre producto | "Recipme" (carpeta) vs otro | El repo es `recipe-manager`; confirmar nombre de app para Fase 2 (branding). |
-| D8 | Hosting API | Render / Railway / Fly | Decidir en Fase 11. Render free tier como base. |
-| D9 | Hash de contraseñas | argon2id vs bcrypt | **argon2id**: recomendación OWASP actual; bcrypt es el fallback clásico si argon2 diera problemas de binarios en CI. |
-| D10 | Biblioteca de ingredientes | catálogo global cerrado vs usuarios crean entradas | Empezar **global administrable** (seed + curación); usuarios solo referencian o dejan texto libre en su receta. Creación por usuarios en Fase 8 si se justifica. |
+| D5 | IA: módulo en API vs servicio aparte | ✅ **Decidido: módulo aislado (puertos y adaptadores)** | Sin microservicios independientes; extraíble si el volumen lo requiere. |
+| D6 | Meta Developer (oEmbed IG/FB) | ✅ **Decidido: posponer a Fase 6** | No bloquea nada antes; TikTok funciona sin ello. |
+| D7 | Nombre producto | ✅ **Decidido: "RecipMe"** (provisional) | El repositorio se queda como `recipe-manager`. |
+| D8 | Hosting API | ✅ **Decidido: Render como primera opción** | Pendiente de revisar costes en Fase 11. |
+| D9 | Hash de contraseñas | ✅ **Decidido: argon2id** | Recomendación OWASP actual; bcrypt solo como fallback si hubiera problemas de binarios en CI. |
+| D10 | Biblioteca de ingredientes | ✅ **Decidido: catálogo global curado** | El usuario referencia ingredientes existentes o deja texto libre en su receta si no existe. |
 
 ### Riesgos técnicos
 
@@ -627,5 +690,5 @@ secretos; decidir si reescribir emails a noreply).
 
 ## 12. Próximo paso
 
-Tras aprobar este documento (merge de la PR) y resolver D1–D4, comienza
+Tras el merge de esta PR (a realizar por el propietario en GitHub), comienza
 **Fase 1** con la tarea 1.1 en rama `feature/monorepo-setup`.
