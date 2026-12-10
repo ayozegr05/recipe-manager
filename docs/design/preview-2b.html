@@ -1,0 +1,862 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>RecipMe — Phase 2B screen previews</title>
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Lora:wght@500;600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      * {
+        margin: 0;
+        box-sizing: border-box;
+        font-family: Inter, system-ui, sans-serif;
+      }
+      body {
+        padding: 24px;
+        background: #e8e6dd;
+      }
+      .note {
+        font-size: 13px;
+        color: #66705f;
+        margin-bottom: 20px;
+        max-width: 900px;
+      }
+      .themes {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 32px;
+      }
+      .theme h2 {
+        font-family: Lora, serif;
+        font-size: 22px;
+        margin-bottom: 16px;
+      }
+      .light h2 {
+        color: #253025;
+      }
+      .dark h2 {
+        color: #f1f2ea;
+      }
+      .dark {
+        background: #101410;
+        border-radius: 16px;
+        padding: 20px;
+      }
+      /* phone frame */
+      .phone {
+        width: 375px;
+        border-radius: 24px;
+        overflow: hidden;
+        margin-bottom: 24px;
+        border: 1px solid;
+        display: flex;
+        flex-direction: column;
+        height: 720px;
+      }
+      .light .phone {
+        background: #f7f5ef;
+        border-color: #e4e0d2;
+      }
+      .dark .phone {
+        background: #171b17;
+        border-color: #333b33;
+      }
+      .screen {
+        flex: 1;
+        padding: 20px 16px;
+        overflow: hidden;
+      }
+      .screen-title {
+        font-family: Lora, serif;
+        font-weight: 600;
+        font-size: 30px;
+        line-height: 38px;
+      }
+      .light .screen-title,
+      .light .body-t {
+        color: #253025;
+      }
+      .dark .screen-title,
+      .dark .body-t {
+        color: #f1f2ea;
+      }
+      .light .muted {
+        color: #66705f;
+      }
+      .dark .muted {
+        color: #adb5a9;
+      }
+      .tagline {
+        font-size: 12px;
+        margin-top: -2px;
+        margin-bottom: 12px;
+      }
+      .search {
+        border-radius: 12px;
+        border: 1px solid;
+        padding: 11px 12px 11px 38px;
+        font-size: 15px;
+        margin-bottom: 12px;
+        position: relative;
+      }
+      .search::before {
+        content: '⌕';
+        position: absolute;
+        left: 12px;
+        top: 8px;
+        font-size: 20px;
+      }
+      .light .search {
+        background: #ffffff;
+        border-color: #7e8875;
+      }
+      .dark .search {
+        background: #242a24;
+        border-color: #6b7a68;
+      }
+      .light .search {
+        color: #66705f;
+      }
+      .dark .search {
+        color: #adb5a9;
+      }
+      .card {
+        border-radius: 16px;
+        border: 1px solid;
+        padding: 16px;
+      }
+      .light .card {
+        background: #ffffff;
+        border-color: #e4e0d2;
+      }
+      .dark .card {
+        background: #242a24;
+        border-color: #333b33;
+      }
+      .cta {
+        display: flex;
+        gap: 12px;
+        margin-bottom: 12px;
+      }
+      .cta-icon {
+        font-size: 20px;
+        line-height: 1;
+      }
+      .light .cta-icon {
+        color: #405638;
+      }
+      .dark .cta-icon {
+        color: #afc59a;
+      }
+      .cta-title {
+        font-size: 14px;
+        font-weight: 500;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }
+      .cta-body {
+        font-size: 12px;
+        margin-top: 2px;
+      }
+      .badge {
+        font-size: 12px;
+        border-radius: 999px;
+        padding: 2px 10px;
+        white-space: nowrap;
+      }
+      .light .badge-accent {
+        background: #c58b60;
+        color: #253025;
+      }
+      .dark .badge-accent {
+        background: #d8a782;
+        color: #171b17;
+      }
+      .light .badge-neutral {
+        background: #dde5d2;
+        color: #253025;
+      }
+      .dark .badge-neutral {
+        background: #354331;
+        color: #f1f2ea;
+      }
+      .light .badge-error {
+        background: #9c4a3c;
+        color: #ffffff;
+      }
+      .dark .badge-error {
+        background: #e09a8b;
+        color: #171b17;
+      }
+      .chips {
+        display: flex;
+        gap: 8px;
+        margin: 4px 0 8px;
+        overflow: hidden;
+        flex-wrap: nowrap;
+      }
+      .chip {
+        border-radius: 999px;
+        border: 1px solid;
+        font-size: 14px;
+        font-weight: 500;
+        padding: 10px 16px;
+        white-space: nowrap;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .light .chip {
+        background: #ffffff;
+        border-color: #7e8875;
+        color: #253025;
+      }
+      .dark .chip {
+        background: #242a24;
+        border-color: #6b7a68;
+        color: #f1f2ea;
+      }
+      .light .chip.on {
+        background: #dde5d2;
+        border-color: #405638;
+        color: #405638;
+      }
+      .dark .chip.on {
+        background: #354331;
+        border-color: #afc59a;
+        color: #afc59a;
+      }
+      .count {
+        font-size: 12px;
+        margin-bottom: 10px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+      }
+      .rcard {
+        border-radius: 16px;
+        border: 1px solid;
+        overflow: hidden;
+      }
+      .light .rcard {
+        background: #ffffff;
+        border-color: #e4e0d2;
+      }
+      .dark .rcard {
+        background: #242a24;
+        border-color: #333b33;
+      }
+      .rcard img {
+        width: 100%;
+        aspect-ratio: 4/3;
+        object-fit: cover;
+        display: block;
+      }
+      .rbody {
+        padding: 12px;
+      }
+      .rtitle {
+        font-size: 14px;
+        font-weight: 500;
+        line-height: 20px;
+        min-height: 40px;
+      }
+      .rmeta {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-top: 4px;
+      }
+      .rmeta .time {
+        font-size: 12px;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .heart {
+        font-size: 18px;
+      }
+      .light .heart.off {
+        color: #66705f;
+      }
+      .dark .heart.off {
+        color: #adb5a9;
+      }
+      .light .heart.on {
+        color: #405638;
+      }
+      .dark .heart.on {
+        color: #afc59a;
+      }
+      .section-title {
+        font-family: Lora, serif;
+        font-weight: 500;
+        font-size: 22px;
+        margin: 16px 0 8px;
+      }
+      .cat-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .cat-row .name {
+        font-weight: 600;
+        font-size: 17px;
+      }
+      /* tab bar */
+      .tabbar {
+        display: flex;
+        border-top: 1px solid;
+        padding: 8px 0 14px;
+      }
+      .light .tabbar {
+        background: #ffffff;
+        border-color: #e4e0d2;
+      }
+      .dark .tabbar {
+        background: #242a24;
+        border-color: #333b33;
+      }
+      .tab {
+        flex: 1;
+        text-align: center;
+        font-size: 10px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 3px;
+      }
+      .tab .ic {
+        font-size: 18px;
+      }
+      .light .tab {
+        color: #66705f;
+      }
+      .dark .tab {
+        color: #adb5a9;
+      }
+      .light .tab.on {
+        color: #405638;
+      }
+      .dark .tab.on {
+        color: #afc59a;
+      }
+      .tab .fab {
+        width: 40px;
+        height: 40px;
+        border-radius: 999px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 22px;
+        margin-top: -8px;
+      }
+      .light .fab {
+        background: #405638;
+        color: #ffffff;
+      }
+      .dark .fab {
+        background: #afc59a;
+        color: #171b17;
+      }
+      .empty {
+        text-align: center;
+        padding: 48px 24px;
+      }
+      .empty .eicon {
+        font-size: 32px;
+        margin-bottom: 8px;
+      }
+      .empty .etitle {
+        font-weight: 600;
+        font-size: 17px;
+        margin-bottom: 4px;
+      }
+      .empty .ebody {
+        font-size: 15px;
+      }
+      .caption-label {
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.4px;
+        margin: 0 0 8px;
+        text-transform: uppercase;
+      }
+      .placeholder-wrap {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+      }
+      .chiprow {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .kv {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 15px;
+      }
+      .devlink {
+        font-size: 14px;
+        font-weight: 500;
+        margin-top: 12px;
+      }
+      .light .devlink {
+        color: #405638;
+      }
+      .dark .devlink {
+        color: #afc59a;
+      }
+    </style>
+  </head>
+  <body>
+    <p class="note">
+      Static approximation of the Phase 2B screens built from the real design tokens and bundled
+      photos — for visual review only. Interactive behavior (search, filters, favorites, tab
+      navigation) is verified in the running app.
+    </p>
+    <div class="themes">
+      <!-- ======================== LIGHT ======================== -->
+      <div class="theme light">
+        <h2>Light theme</h2>
+
+        <!-- Recipes / collection -->
+        <div class="phone">
+          <div class="screen">
+            <div class="screen-title">RecipMe</div>
+            <div class="tagline muted">Smart recipe manager</div>
+            <div class="search">Search</div>
+            <div class="card cta">
+              <div class="cta-icon">↗</div>
+              <div style="flex: 1">
+                <div class="cta-title body-t">
+                  Import from social media <span class="badge badge-accent">Coming soon</span>
+                </div>
+                <div class="cta-body muted">
+                  Paste a link from Instagram, Facebook or TikTok to bring a recipe straight in.
+                </div>
+              </div>
+            </div>
+            <div class="chips">
+              <div class="chip on">✓ All</div>
+              <div class="chip">Mains</div>
+              <div class="chip">Tapas &amp; dips</div>
+              <div class="chip">Soups &amp; salads</div>
+              <div class="chip">Desserts</div>
+            </div>
+            <div class="count muted">10 recipes</div>
+            <div class="grid">
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/paella-valenciana.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Paella valenciana</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 60 min</span><span class="heart off">♡</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/pad-thai.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Pad thai</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 30 min</span><span class="heart off">♡</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/hummus.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Hummus</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 15 min</span><span class="heart on">♥</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/gazpacho.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Gazpacho andaluz</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 20 min</span><span class="heart off">♡</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <div class="tab on"><span class="ic">📖</span>Recipes</div>
+            <div class="tab"><span class="ic">🗂</span>Categories</div>
+            <div class="tab"><span class="fab">+</span>Add</div>
+            <div class="tab"><span class="ic">♡</span>Favorites</div>
+            <div class="tab"><span class="ic">⚙</span>Settings</div>
+          </div>
+        </div>
+
+        <!-- Categories -->
+        <div class="phone">
+          <div class="screen">
+            <div class="screen-title">Categories</div>
+            <div class="section-title" style="visibility: hidden">.</div>
+            <div class="card" style="margin-bottom: 12px">
+              <div class="cat-row">
+                <span class="name body-t">Mains</span>
+                <span class="badge badge-neutral">3 recipes</span>
+              </div>
+            </div>
+            <div class="card" style="margin-bottom: 12px">
+              <div class="cat-row">
+                <span class="name body-t">Tapas &amp; dips</span>
+                <span class="badge badge-neutral">3 recipes</span>
+              </div>
+            </div>
+            <div class="card" style="margin-bottom: 12px">
+              <div class="cat-row">
+                <span class="name body-t">Soups &amp; salads</span>
+                <span class="badge badge-neutral">2 recipes</span>
+              </div>
+            </div>
+            <div class="card">
+              <div class="cat-row">
+                <span class="name body-t">Desserts</span>
+                <span class="badge badge-neutral">2 recipes</span>
+              </div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <div class="tab"><span class="ic">📖</span>Recipes</div>
+            <div class="tab on"><span class="ic">🗂</span>Categories</div>
+            <div class="tab"><span class="fab">+</span>Add</div>
+            <div class="tab"><span class="ic">♡</span>Favorites</div>
+            <div class="tab"><span class="ic">⚙</span>Settings</div>
+          </div>
+        </div>
+
+        <!-- Favorites -->
+        <div class="phone">
+          <div class="screen">
+            <div class="screen-title">Favorites</div>
+            <div class="section-title" style="visibility: hidden">.</div>
+            <div class="grid">
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/hummus.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Hummus</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 15 min</span><span class="heart on">♥</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/tiramisu.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Tiramisú</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 30 min</span><span class="heart on">♥</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <div class="tab"><span class="ic">📖</span>Recipes</div>
+            <div class="tab"><span class="ic">🗂</span>Categories</div>
+            <div class="tab"><span class="fab">+</span>Add</div>
+            <div class="tab on"><span class="ic">♡</span>Favorites</div>
+            <div class="tab"><span class="ic">⚙</span>Settings</div>
+          </div>
+        </div>
+
+        <!-- Settings -->
+        <div class="phone">
+          <div class="screen">
+            <div class="screen-title">Settings</div>
+            <div
+              class="section-title body-t"
+              style="font-family: Inter; font-weight: 600; font-size: 17px"
+            >
+              Appearance
+            </div>
+            <div class="card" style="margin-bottom: 4px">
+              <div class="chiprow">
+                <div class="chip on">✓ System</div>
+                <div class="chip">Light</div>
+                <div class="chip">Dark</div>
+              </div>
+            </div>
+            <div
+              class="section-title body-t"
+              style="font-family: Inter; font-weight: 600; font-size: 17px"
+            >
+              Language
+            </div>
+            <div class="card" style="margin-bottom: 4px">
+              <div class="chiprow">
+                <div class="chip on">✓ System language</div>
+                <div class="chip">Español</div>
+                <div class="chip">English</div>
+              </div>
+            </div>
+            <div
+              class="section-title body-t"
+              style="font-family: Inter; font-weight: 600; font-size: 17px"
+            >
+              About
+            </div>
+            <div class="card" style="margin-bottom: 4px">
+              <div class="kv">
+                <span class="body-t">RecipMe</span><span class="muted">Version 1.0.0</span>
+              </div>
+            </div>
+            <div
+              class="section-title body-t"
+              style="font-family: Inter; font-weight: 600; font-size: 17px"
+            >
+              Developer
+            </div>
+            <div class="card">
+              <div class="kv">
+                <span class="body-t" style="font-weight: 500">API</span>
+                <span class="badge badge-error">API: unreachable</span>
+              </div>
+              <div class="devlink">Design system showcase →</div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <div class="tab"><span class="ic">📖</span>Recipes</div>
+            <div class="tab"><span class="ic">🗂</span>Categories</div>
+            <div class="tab"><span class="fab">+</span>Add</div>
+            <div class="tab"><span class="ic">♡</span>Favorites</div>
+            <div class="tab on"><span class="ic">⚙</span>Settings</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ======================== DARK ======================== -->
+      <div class="theme dark">
+        <h2>Dark theme</h2>
+
+        <!-- Recipes / collection -->
+        <div class="phone">
+          <div class="screen">
+            <div class="screen-title">RecipMe</div>
+            <div class="tagline muted">Smart recipe manager</div>
+            <div class="search">Search</div>
+            <div class="card cta">
+              <div class="cta-icon">↗</div>
+              <div style="flex: 1">
+                <div class="cta-title body-t">
+                  Import from social media <span class="badge badge-accent">Coming soon</span>
+                </div>
+                <div class="cta-body muted">
+                  Paste a link from Instagram, Facebook or TikTok to bring a recipe straight in.
+                </div>
+              </div>
+            </div>
+            <div class="chips">
+              <div class="chip on">✓ All</div>
+              <div class="chip">Mains</div>
+              <div class="chip">Tapas &amp; dips</div>
+              <div class="chip">Soups &amp; salads</div>
+              <div class="chip">Desserts</div>
+            </div>
+            <div class="count muted">10 recipes</div>
+            <div class="grid">
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/paella-valenciana.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Paella valenciana</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 60 min</span><span class="heart off">♡</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/pad-thai.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Pad thai</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 30 min</span><span class="heart off">♡</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/hummus.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Hummus</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 15 min</span><span class="heart on">♥</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/gazpacho.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Gazpacho andaluz</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 20 min</span><span class="heart off">♡</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <div class="tab on"><span class="ic">📖</span>Recipes</div>
+            <div class="tab"><span class="ic">🗂</span>Categories</div>
+            <div class="tab"><span class="fab">+</span>Add</div>
+            <div class="tab"><span class="ic">♡</span>Favorites</div>
+            <div class="tab"><span class="ic">⚙</span>Settings</div>
+          </div>
+        </div>
+
+        <!-- Categories -->
+        <div class="phone">
+          <div class="screen">
+            <div class="screen-title">Categories</div>
+            <div class="section-title" style="visibility: hidden">.</div>
+            <div class="card" style="margin-bottom: 12px">
+              <div class="cat-row">
+                <span class="name body-t">Mains</span>
+                <span class="badge badge-neutral">3 recipes</span>
+              </div>
+            </div>
+            <div class="card" style="margin-bottom: 12px">
+              <div class="cat-row">
+                <span class="name body-t">Tapas &amp; dips</span>
+                <span class="badge badge-neutral">3 recipes</span>
+              </div>
+            </div>
+            <div class="card" style="margin-bottom: 12px">
+              <div class="cat-row">
+                <span class="name body-t">Soups &amp; salads</span>
+                <span class="badge badge-neutral">2 recipes</span>
+              </div>
+            </div>
+            <div class="card">
+              <div class="cat-row">
+                <span class="name body-t">Desserts</span>
+                <span class="badge badge-neutral">2 recipes</span>
+              </div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <div class="tab"><span class="ic">📖</span>Recipes</div>
+            <div class="tab on"><span class="ic">🗂</span>Categories</div>
+            <div class="tab"><span class="fab">+</span>Add</div>
+            <div class="tab"><span class="ic">♡</span>Favorites</div>
+            <div class="tab"><span class="ic">⚙</span>Settings</div>
+          </div>
+        </div>
+
+        <!-- Favorites -->
+        <div class="phone">
+          <div class="screen">
+            <div class="screen-title">Favorites</div>
+            <div class="section-title" style="visibility: hidden">.</div>
+            <div class="grid">
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/hummus.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Hummus</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 15 min</span><span class="heart on">♥</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rcard">
+                <img src="../../apps/mobile/assets/demo/recipes/tiramisu.jpg" alt="" />
+                <div class="rbody">
+                  <div class="rtitle body-t">Tiramisú</div>
+                  <div class="rmeta">
+                    <span class="time muted">◷ 30 min</span><span class="heart on">♥</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <div class="tab"><span class="ic">📖</span>Recipes</div>
+            <div class="tab"><span class="ic">🗂</span>Categories</div>
+            <div class="tab"><span class="fab">+</span>Add</div>
+            <div class="tab on"><span class="ic">♡</span>Favorites</div>
+            <div class="tab"><span class="ic">⚙</span>Settings</div>
+          </div>
+        </div>
+
+        <!-- Settings -->
+        <div class="phone">
+          <div class="screen">
+            <div class="screen-title">Settings</div>
+            <div
+              class="section-title body-t"
+              style="font-family: Inter; font-weight: 600; font-size: 17px"
+            >
+              Appearance
+            </div>
+            <div class="card" style="margin-bottom: 4px">
+              <div class="chiprow">
+                <div class="chip on">✓ System</div>
+                <div class="chip">Light</div>
+                <div class="chip">Dark</div>
+              </div>
+            </div>
+            <div
+              class="section-title body-t"
+              style="font-family: Inter; font-weight: 600; font-size: 17px"
+            >
+              Language
+            </div>
+            <div class="card" style="margin-bottom: 4px">
+              <div class="chiprow">
+                <div class="chip on">✓ System language</div>
+                <div class="chip">Español</div>
+                <div class="chip">English</div>
+              </div>
+            </div>
+            <div
+              class="section-title body-t"
+              style="font-family: Inter; font-weight: 600; font-size: 17px"
+            >
+              About
+            </div>
+            <div class="card" style="margin-bottom: 4px">
+              <div class="kv">
+                <span class="body-t">RecipMe</span><span class="muted">Version 1.0.0</span>
+              </div>
+            </div>
+            <div
+              class="section-title body-t"
+              style="font-family: Inter; font-weight: 600; font-size: 17px"
+            >
+              Developer
+            </div>
+            <div class="card">
+              <div class="kv">
+                <span class="body-t" style="font-weight: 500">API</span>
+                <span class="badge badge-error">API: unreachable</span>
+              </div>
+              <div class="devlink">Design system showcase →</div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <div class="tab"><span class="ic">📖</span>Recipes</div>
+            <div class="tab"><span class="ic">🗂</span>Categories</div>
+            <div class="tab"><span class="fab">+</span>Add</div>
+            <div class="tab"><span class="ic">♡</span>Favorites</div>
+            <div class="tab on"><span class="ic">⚙</span>Settings</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
