@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { Share2 } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
@@ -32,10 +32,19 @@ export default function RecipesScreen() {
   const [categoryId, setCategoryId] = useState<CategoryId | undefined>();
 
   // The categories screen deep-links here with ?category=<id> — apply it
-  // when the param actually changes; chip taps clear it again.
+  // when the param actually changes.
   useEffect(() => {
     if (isCategoryId(params.category)) setCategoryId(params.category);
   }, [params.category]);
+
+  // Chip taps keep the route param in sync with local state. Without
+  // this, picking "All" leaves ?category=desserts in the route — and a
+  // repeated deep-link to desserts never re-runs the effect above
+  // (the dep is unchanged), silently dropping the filter.
+  const handleCategorySelect = (id: CategoryId | undefined) => {
+    setCategoryId(id);
+    router.setParams({ category: id });
+  };
 
   const results = useMemo(
     () => filterRecipes(DEMO_RECIPES, { query, categoryId }),
@@ -74,7 +83,7 @@ export default function RecipesScreen() {
         </View>
       </Card>
 
-      <CategoryChips selected={categoryId} onSelect={setCategoryId} />
+      <CategoryChips selected={categoryId} onSelect={handleCategorySelect} />
 
       <View style={styles.sectionHeader}>
         <AppText variant="heading" numberOfLines={1} style={styles.sectionTitle}>

@@ -4,14 +4,23 @@ import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
 import RecipesScreen from '../(tabs)/index';
 
-// expo-router: the screen reads ?category= and the grid navigates via router.push.
+// expo-router: the screen reads ?category=, the grid navigates via
+// router.push, and chip taps sync the route param via router.setParams.
 const mockPush = jest.fn();
 const mockNavigate = jest.fn();
+const mockSetParams = jest.fn((params: Record<string, string | undefined>) => {
+  // Mirror the router: set keys, drop undefined ones.
+  for (const key of Object.keys(params)) {
+    if (params[key] === undefined) delete mockRouteParams[key];
+    else mockRouteParams[key] = params[key]!;
+  }
+});
 let mockRouteParams: Record<string, string> = {};
 jest.mock('expo-router', () => ({
   router: {
     push: (...args: unknown[]) => mockPush(...args),
     navigate: (...args: unknown[]) => mockNavigate(...args),
+    setParams: (params: Record<string, string | undefined>) => mockSetParams(params),
   },
   useLocalSearchParams: () => mockRouteParams,
 }));
@@ -20,6 +29,7 @@ describe('RecipesScreen (collection)', () => {
   beforeEach(() => {
     mockPush.mockClear();
     mockNavigate.mockClear();
+    mockSetParams.mockClear();
     mockRouteParams = {};
   });
 
@@ -116,5 +126,34 @@ describe('RecipesScreen (collection)', () => {
     expect(screen.getByText('2 recipes')).toBeTruthy();
     expect(screen.getByText('Tiramisú')).toBeTruthy();
     expect(screen.queryByText('Hummus')).toBeNull();
+  });
+
+  it('re-applies the SAME category after the user cleared it via All', async () => {
+    // Flow: Categories → Desserts → Recipes taps All → Categories →
+    // Desserts again. The deep link only re-triggers because the chip
+    // handler synced (cleared) the route param via setParams.
+    mockRouteParams = { category: 'desserts' };
+    const { rerender } = await renderWithProviders(<RecipesScreen />);
+    expect(screen.getByText('2 recipes')).toBeTruthy();
+
+    await fireEvent.press(screen.getByText('All'));
+    expect(screen.getByText(`${DEMO_RECIPES.length} recipes`)).toBeTruthy();
+    expect(mockSetParams).toHaveBeenCalledWith({ category: undefined });
+    expect(mockRouteParams.category).toBeUndefined(); // param consumed
+
+    // Second identical deep link: the param changes undefined → desserts,
+    // so the effect applies the filter again.
+    mockRouteParams = { category: 'desserts' };
+    await act(async () => {
+      rerender(<RecipesScreen />);
+    });
+    expect(screen.getByText('2 recipes')).toBeTruthy();
+    expect(screen.getByText('Tiramisú')).toBeTruthy();
+  });
+
+  it('syncs the route param when a chip is picked manually', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    await fireEvent.press(screen.getByText('Mains'));
+    expect(mockSetParams).toHaveBeenCalledWith({ category: 'mains' });
   });
 });
