@@ -1,5 +1,5 @@
 import { Redirect } from 'expo-router';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { Heart, Plus, Settings } from 'lucide-react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
@@ -44,6 +44,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 function Showcase() {
   const { preference, setPreference } = useTheme();
   const { preference: lang, setPreference: setLang, t } = useI18n();
+  const [searchQuery, setSearchQuery] = useState('');
 
   const appearances: AppearancePreference[] = ['system', 'light', 'dark'];
   const languages: { pref: LanguagePreference; label: string }[] = [
@@ -121,7 +122,11 @@ function Showcase() {
           <TextInput label="Recipe name" placeholder="Paella valenciana" />
           <TextInput label="With error" placeholder="Required" error="This field is required" />
           <TextInput label="Disabled" placeholder="Not editable" editable={false} />
-          <SearchInput value="" onClear={() => {}} />
+          <SearchInput
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            onClear={() => setSearchQuery('')}
+          />
         </Section>
 
         <Section title={t('dev.showcase.section.cards')}>
