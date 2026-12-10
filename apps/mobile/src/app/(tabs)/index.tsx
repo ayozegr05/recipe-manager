@@ -1,0 +1,130 @@
+import { useEffect, useMemo, useState } from 'react';
+import { StyleSheet, View } from 'react-native';
+import { router, useLocalSearchParams } from 'expo-router';
+import { Share2 } from 'lucide-react-native';
+import { useI18n } from '@/i18n';
+import { useTheme } from '@/design-system/theme/ThemeProvider';
+import { iconSizes, iconStrokeWidth, spacing } from '@/design-system/tokens';
+import { AppText, Badge, Card, Screen, SearchInput } from '@/design-system/components';
+import {
+  DEMO_RECIPES,
+  RECIPE_CATEGORIES,
+  type CategoryId,
+} from '@/features/recipes/data/demo-recipes';
+import { filterRecipes } from '@/features/recipes/lib/filter';
+import { CategoryChips } from '@/features/recipes/components/CategoryChips';
+import { RecipeGrid } from '@/features/recipes/components/RecipeGrid';
+
+function isCategoryId(value: unknown): value is CategoryId {
+  return typeof value === 'string' && (RECIPE_CATEGORIES as readonly string[]).includes(value);
+}
+
+/**
+ * Main recipe collection: branding header, search, social-import CTA
+ * (announcement only — the flow lands in a later phase), horizontal
+ * category filters and the two-column grid.
+ */
+export default function RecipesScreen() {
+  const { t } = useI18n();
+  const { colors } = useTheme();
+  const params = useLocalSearchParams<{ category?: string }>();
+  const [query, setQuery] = useState('');
+  const [categoryId, setCategoryId] = useState<CategoryId | undefined>();
+
+  // The categories screen deep-links here with ?category=<id> — apply it
+  // when the param actually changes.
+  useEffect(() => {
+    if (isCategoryId(params.category)) setCategoryId(params.category);
+  }, [params.category]);
+
+  // Chip taps keep the route param in sync with local state. Without
+  // this, picking "All" leaves ?category=desserts in the route — and a
+  // repeated deep-link to desserts never re-runs the effect above
+  // (the dep is unchanged), silently dropping the filter.
+  const handleCategorySelect = (id: CategoryId | undefined) => {
+    setCategoryId(id);
+    router.setParams({ category: id });
+  };
+
+  const results = useMemo(
+    () => filterRecipes(DEMO_RECIPES, { query, categoryId }),
+    [query, categoryId],
+  );
+  const hasActiveFilter = query.trim() !== '' || categoryId !== undefined;
+
+  return (
+    <Screen>
+      <View style={styles.header}>
+        <AppText variant="display">{t('app.name')}</AppText>
+        <AppText variant="caption" color="textSecondary" style={styles.tagline}>
+          {t('app.tagline')}
+        </AppText>
+      </View>
+
+      <SearchInput
+        value={query}
+        onChangeText={setQuery}
+        onClear={() => setQuery('')}
+        placeholder={t('common.search.placeholder')}
+      />
+
+      <Card style={styles.importCta}>
+        <View style={styles.importRow}>
+          <Share2 size={iconSizes.lg} strokeWidth={iconStrokeWidth} color={colors.primary} />
+          <View style={styles.importText}>
+            <View style={styles.importTitleRow}>
+              <AppText variant="label">{t('recipes.importCta.title')}</AppText>
+              <Badge label={t('common.comingSoon')} variant="neutral" />
+            </View>
+            <AppText variant="caption" color="textSecondary">
+              {t('recipes.importCta.body')}
+            </AppText>
+          </View>
+        </View>
+      </Card>
+
+      <CategoryChips selected={categoryId} onSelect={handleCategorySelect} />
+
+      <View style={styles.sectionHeader}>
+        <AppText variant="heading" numberOfLines={1} style={styles.sectionTitle}>
+          {t('recipes.collection.title')}
+        </AppText>
+        <AppText variant="caption" color="textSecondary" numberOfLines={1}>
+          {t('recipes.count', { count: results.length })}
+        </AppText>
+      </View>
+
+      <RecipeGrid
+        recipes={results}
+        emptyTitle={hasActiveFilter ? t('recipes.noResults.title') : t('recipes.empty.title')}
+        emptyMessage={hasActiveFilter ? t('recipes.noResults.body') : t('recipes.empty.body')}
+        listResetKey={`${categoryId ?? 'all'}|${query}`}
+      />
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  header: { marginBottom: spacing.sm },
+  tagline: { marginTop: -spacing.xs },
+  importCta: { marginTop: spacing.md },
+  importRow: { flexDirection: 'row', gap: spacing.md, alignItems: 'flex-start' },
+  importText: { flex: 1, gap: spacing.xxs },
+  importTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  // Section header: 16 dp below the chips, 12 dp above the grid — fixed
+  // spacing regardless of the result count.
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: spacing.lg,
+    marginBottom: spacing.md,
+  },
+  // Let the title shrink before the count wraps under font scaling.
+  sectionTitle: { flexShrink: 1, marginRight: spacing.sm },
+});

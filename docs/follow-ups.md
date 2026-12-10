@@ -16,6 +16,21 @@ and verified** — ticking a box requires code + tests, not intent.
       roles/labels/44 px targets in base components. **Still open** for
       per-screen checks, focus order and max-font-scale verification as
       screens land in 2B+.
+- [ ] **Real-device accessibility verification (Phase 2E)** — exercise the
+      shipped screens with TalkBack, maximum system font scaling, focus
+      order and real touch interaction. Simulator checks and prop-level
+      tests do not cover gesture navigation, screen-reader traversal or
+      clipped text at 200 % font scale.
+- [ ] **Extend the custom-font fallback beyond `AppText`** — `FontsProvider`
+      currently degrades `AppText` to system fonts when Inter/Lora fail to
+      load, but `TextInput` (and any future typography consumer) still
+      names the custom family unconditionally. Apply the same conditional
+      fontFamily everywhere typography is rendered.
+- [ ] **Bound font-loading startup** — `useFonts()` has no internal
+      timeout: if the operation never settles (no resolve, no error) the
+      root layout gate (`fontsLoaded || fontError`) stays false and the
+      app never paints. Add a bounded settle (e.g. `withTimeout` like the
+      preference loads) or document the accepted limitation.
 - [x] **Internationalization infrastructure** for English and Spanish —
       implemented in Phase 2A: `expo-localization` + `i18n-js`, persisted
       `auto|en|es`, compile-time + runtime key parity, fallback,
@@ -51,9 +66,16 @@ and verified** — ticking a box requires code + tests, not intent.
       re-login on lost responses. Choose and document before
       implementing `/auth/refresh`.
 - [x] ~~**Handle already-aborted external AbortSignals** in `fetchHealth`~~
-      — implemented early in Phase 2A: the signal is checked before
-      subscribing, and a regression test asserts the fetch is issued with
-      an already-aborted signal.
+      — implemented in Phase 2A (final review): the signal is checked
+      before the request is issued, `fetch` is never invoked with an
+      already-aborted signal, and a regression test asserts zero
+      invocations.
+- [ ] **Bound the complete HTTP request lifecycle** — the `fetchHealth`
+      timeout currently covers the awaited `fetch()` promise (headers),
+      but a slow or stalled asynchronous response-body read
+      (`res.json()`/`res.text()`) is not bounded. When the shared
+      authenticated client lands, ensure the timeout covers the whole
+      request lifecycle including body consumption.
 - [ ] **Review cancellation and timeout semantics** when implementing the
       shared authenticated HTTP client: per-endpoint-class timeouts,
       AbortController composition, and interaction with the token
@@ -85,6 +107,14 @@ and verified** — ticking a box requires code + tests, not intent.
       inherent to cursor-by-updatedAt ordering; document it in the API
       contract and consider `createdAt`-based ordering for stable feeds
       if it becomes a UX problem.
+- [ ] **Evaluate broader search coverage (Phase 5)** — the demo search
+      matches titles and tags only. Consider searching by category
+      names, actual ingredients and multilingual aliases once real
+      recipe data exists.
+- [ ] **Keep recipe content independent from the UI locale (Phase 5)** —
+      user-authored and imported recipe content must not be tied to the
+      application's display language; store content language separately
+      so a Spanish user can keep recipes in English and vice versa.
 
 ## Phase 6 — Social import
 
@@ -123,6 +153,10 @@ and verified** — ticking a box requires code + tests, not intent.
       `SECURITY.md` §known residual risk. Re-check when
       `react-native-svg` bumps `css-select` to ≥7, and **before any
       feature parses externally supplied SVG/CSS**.
+- [x] ~~**Normalize Windows line endings**~~ — implemented in Phase 2A
+      (final review): `.gitattributes` pins `text=auto eol=lf` with
+      explicit binary rules for images/fonts/bundles; `npm run
+      format:check` verified green from a normalized Windows worktree.
 - Standing constraint (not a checkbox): **the required `ci` status check
   in `protect-main` must remain enabled** — do not remove it when
   editing branch protections or CI job names (a rename would orphan the
@@ -145,5 +179,12 @@ and verified** — ticking a box requires code + tests, not intent.
 - [ ] **Review dependency risks and all outstanding security
       follow-ups**: npm audit state, Dependabot backlog, residual
       advisories, and override debt.
+- [ ] **Surface demo photo attribution in-app before public
+      distribution** — `assets/demo/recipes/CREDITS.json` records
+      author, source, license + link and modifications per photo. CC BY /
+      CC BY-SA assets require visible attribution (author, license,
+      license link) — e.g. a credits entry under Settings — and BY-SA
+      derivatives (the resized bundles) remain under their same license.
+      Remove or replace if the demo dataset is dropped before release.
 - [ ] **Gate:** no unresolved critical or high-severity issues may remain
       before public distribution.
