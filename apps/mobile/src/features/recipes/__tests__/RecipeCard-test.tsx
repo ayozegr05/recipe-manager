@@ -1,0 +1,44 @@
+import { fireEvent, screen } from '@testing-library/react-native';
+import { renderWithProviders } from '@/test-utils/renderWithProviders';
+import { DEMO_RECIPES } from '../data/demo-recipes';
+import { RecipeCard } from '../components/RecipeCard';
+
+const recipe = DEMO_RECIPES[0]; // Paella valenciana
+
+describe('RecipeCard', () => {
+  it('renders title and preparation time', async () => {
+    await renderWithProviders(<RecipeCard recipe={recipe} onPress={jest.fn()} />);
+    expect(screen.getByText('Paella valenciana')).toBeTruthy();
+    expect(screen.getByText('60 min')).toBeTruthy();
+  });
+
+  it('exposes the card as a button labelled by the recipe title', async () => {
+    await renderWithProviders(<RecipeCard recipe={recipe} onPress={jest.fn()} />);
+    const card = screen.getByRole('button', { name: 'Paella valenciana' });
+    await fireEvent.press(card);
+    // Card press is the navigation action — tested via onPress spy below.
+  });
+
+  it('fires onPress (navigation) when the card is pressed', async () => {
+    const onPress = jest.fn();
+    await renderWithProviders(<RecipeCard recipe={recipe} onPress={onPress} />);
+    await fireEvent.press(screen.getByRole('button', { name: 'Paella valenciana' }));
+    expect(onPress).toHaveBeenCalledTimes(1);
+  });
+
+  it('favorite action is a separate button with add/remove labels', async () => {
+    await renderWithProviders(<RecipeCard recipe={recipe} onPress={jest.fn()} />);
+
+    const add = await screen.findByRole('button', {
+      name: 'Save to favorites: Paella valenciana',
+    });
+    expect(add.props.accessibilityState.selected).toBe(false);
+
+    await fireEvent.press(add);
+
+    const remove = await screen.findByRole('button', {
+      name: 'Remove from favorites: Paella valenciana',
+    });
+    expect(remove.props.accessibilityState.selected).toBe(true);
+  });
+});
