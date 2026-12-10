@@ -1,5 +1,12 @@
-import { useEffect, useRef, type ComponentRef } from 'react';
-import { ScrollView, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
+import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react';
+import {
+  ScrollView,
+  StyleSheet,
+  View,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+} from 'react-native';
 import { Chip } from '@/design-system/components';
 import { spacing } from '@/design-system/tokens';
 import { useI18n } from '@/i18n';
@@ -9,6 +16,11 @@ import { CATEGORY_LABEL_KEYS, RECIPE_CATEGORIES, type CategoryId } from '../data
 export interface CategoryChipsProps {
   selected: CategoryId | undefined;
   onSelect: (id: CategoryId | undefined) => void;
+}
+
+interface ChipLayout {
+  x: number;
+  width: number;
 }
 
 /**
@@ -23,31 +35,63 @@ export interface CategoryChipsProps {
  * leftover space always lands below the last result. Vertical spacing
  * lives on the ScrollView's own margin, not on container padding.
  *
- * Chip x-offsets are captured per layout so a selection arriving from a
- * deep link (categories screen) scrolls the selected chip into view;
- * clearing the filter scrolls back to "All".
+ * Auto-scroll contract: chip boxes are measured on layout and compared
+ * against the live scroll offset + viewport. The selected chip scrolls
+ * into view ONLY when it isn't already fully visible — never a
+ * gratuitous jump. Clearing the filter returns to the start.
  */
 export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
   const { t } = useI18n();
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  const offsets = useRef<Partial<Record<CategoryId, number>>>({});
+  const layouts = useRef<Partial<Record<CategoryId, ChipLayout>>>({});
+  const scrollX = useRef(0);
+  const [viewWidth, setViewWidth] = useState(0);
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
 
-  useEffect(() => {
-    const x = selected === undefined ? 0 : offsets.current[selected];
-    if (x != null) {
-      scrollRef.current?.scrollTo({ x: Math.max(x - spacing.lg, 0), animated: true });
-    }
-  }, [selected]);
+  const ensureVisible = useCallback(
+    (id: CategoryId) => {
+      const chip = layouts.current[id];
+      if (!chip || viewWidth <= 0) return;
+      const left = chip.x;
+      const right = chip.x + chip.width;
+      if (left < scrollX.current + spacing.sm) {
+        // Cut off on the left — reveal with a small leading gutter.
+        scrollRef.current?.scrollTo({ x: Math.max(left - spacing.lg, 0), animated: true });
+      } else if (right > scrollX.current + viewWidth - spacing.sm) {
+        // Cut off on the right — reveal flush with a small trailing gutter.
+        scrollRef.current?.scrollTo({
+          x: right - viewWidth + spacing.lg,
+          animated: true,
+        });
+      }
+      // Fully visible — do nothing.
+    },
+    [viewWidth],
+  );
 
-  const recordOffset = (id: CategoryId) => (event: LayoutChangeEvent) => {
-    const x = event.nativeEvent.layout.x;
-    offsets.current[id] = x;
-    // Deep-link case: selection arrived before this chip's first layout.
-    if (selectedRef.current === id) {
-      scrollRef.current?.scrollTo({ x: Math.max(x - spacing.lg, 0), animated: true });
+  useEffect(() => {
+    if (selected === undefined) {
+      if (scrollX.current > 0) scrollRef.current?.scrollTo({ x: 0, animated: true });
+    } else {
+      ensureVisible(selected);
     }
+  }, [selected, ensureVisible]);
+
+  const recordLayout = (id: CategoryId) => (event: LayoutChangeEvent) => {
+    const { x, width } = event.nativeEvent.layout;
+    layouts.current[id] = { x, width };
+    // Deep-link case: selection may arrive before this chip's layout.
+    if (selectedRef.current === id) ensureVisible(id);
+  };
+
+  const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    scrollX.current = event.nativeEvent.contentOffset.x;
+  };
+
+  const handleViewLayout = (event: LayoutChangeEvent) => {
+    const width = event.nativeEvent.layout.width;
+    if (width > 0 && width !== viewWidth) setViewWidth(width);
   };
 
   return (
@@ -57,6 +101,9 @@ export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
       showsHorizontalScrollIndicator={false}
       style={styles.scroll}
       contentContainerStyle={styles.row}
+      onScroll={handleScroll}
+      scrollEventThrottle={16}
+      onLayout={handleViewLayout}
       testID="category-chips"
     >
       <Chip
@@ -65,7 +112,7 @@ export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
         onPress={() => onSelect(undefined)}
       />
       {RECIPE_CATEGORIES.map((id) => (
-        <View key={id} onLayout={recordOffset(id)} testID={`category-chip-${id}`}>
+        <View key={id} onLayout={recordLayout(id)} testID={`category-chip-${id}`}>
           <Chip
             label={t(CATEGORY_LABEL_KEYS[id] as MessageKey)}
             selected={selected === id}
