@@ -1,26 +1,64 @@
 import { useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
+import { Link } from 'expo-router';
 import { fetchHealth } from '@/lib/api';
+import { useI18n } from '@/i18n';
+import type { MessageKey } from '@/i18n/locales/en';
+import { AppText, Badge, Card, Screen } from '@/design-system/components';
+import { spacing } from '@/design-system/tokens';
 
 type HealthState = 'loading' | 'ok' | 'error';
 
 export function HomeScreen() {
+  const { t } = useI18n();
   const [health, setHealth] = useState<HealthState>('loading');
 
   useEffect(() => {
-    fetchHealth()
-      .then(() => setHealth('ok'))
-      .catch(() => setHealth('error'));
+    // Abort in-flight health checks when the screen unmounts — the
+    // pattern screens reuse for fetch calls (see docs/design-system).
+    // Lifecycle cancels are detected via our own signal, NOT by error
+    // name: a request timeout (FetchTimeoutError) is a real failure and
+    // must surface the error state, while an unmount abort stays silent.
+    const controller = new AbortController();
+    fetchHealth({ signal: controller.signal })
+      .then(() => {
+        if (!controller.signal.aborted) setHealth('ok');
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setHealth('error');
+      });
+    return () => controller.abort();
   }, []);
 
+  const statusKeys: Record<HealthState, MessageKey> = {
+    loading: 'home.status.connecting',
+    ok: 'home.status.connected',
+    error: 'home.status.unreachable',
+  };
+  const statusKey = statusKeys[health];
+
   return (
-    <View style={styles.container}>
-      <Text style={styles.title}>RecipMe</Text>
-      <Text style={styles.subtitle}>Smart recipe manager</Text>
-      <Text style={styles.status} accessibilityLabel="API status">
-        API: {health === 'loading' ? 'connecting…' : health === 'ok' ? 'connected' : 'unreachable'}
-      </Text>
-    </View>
+    <Screen>
+      <View style={styles.container}>
+        <AppText variant="display">RecipMe</AppText>
+        <AppText variant="body" color="textSecondary" style={styles.subtitle}>
+          {t('app.tagline')}
+        </AppText>
+        <Badge
+          label={t('home.apiStatus', { status: t(statusKey) })}
+          variant={health === 'error' ? 'error' : 'accent'}
+        />
+        {__DEV__ ? (
+          <Card style={styles.devCard}>
+            <Link href="/dev/design-system">
+              <AppText variant="label" color="primary">
+                {t('dev.showcase.open')} →
+              </AppText>
+            </Link>
+          </Card>
+        ) : null}
+      </View>
+    </Screen>
   );
 }
 
@@ -29,10 +67,8 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#fff',
-    padding: 24,
+    gap: spacing.md,
   },
-  title: { fontSize: 28, fontWeight: '700' },
-  subtitle: { fontSize: 16, color: '#555', marginTop: 8 },
-  status: { fontSize: 14, color: '#888', marginTop: 24 },
+  subtitle: { marginTop: -spacing.sm },
+  devCard: { marginTop: spacing.xl },
 });

@@ -1,5 +1,7 @@
-import { render, screen } from '@testing-library/react-native';
+import { screen } from '@testing-library/react-native';
 import { HomeScreen } from '@/features/home/HomeScreen';
+import { FetchTimeoutError } from '@/lib/api';
+import { renderWithProviders } from '@/test-utils/renderWithProviders';
 
 const VALID_HEALTH = {
   status: 'ok',
@@ -35,19 +37,49 @@ afterEach(() => {
 describe('HomeScreen', () => {
   it('shows connected when the API returns a valid health payload', async () => {
     mockFetch(VALID_HEALTH);
-    await render(<HomeScreen />);
+    await renderWithProviders(<HomeScreen />);
     expect(await screen.findByText('API: connected')).toBeTruthy();
   });
 
   it('shows unreachable when the API fails', async () => {
     mockFetch({}, false);
-    await render(<HomeScreen />);
+    await renderWithProviders(<HomeScreen />);
     expect(await screen.findByText('API: unreachable')).toBeTruthy();
   });
 
   it('shows unreachable when the payload violates the shared contract', async () => {
     mockFetch({ unexpected: 'shape' });
-    await render(<HomeScreen />);
+    await renderWithProviders(<HomeScreen />);
     expect(await screen.findByText('API: unreachable')).toBeTruthy();
+  });
+
+  it('shows unreachable on request timeout — not stuck loading', async () => {
+    // Regression: a timeout surfaces as FetchTimeoutError (not AbortError),
+    // and the screen must treat it as a real failure — only lifecycle
+    // aborts (unmount) are silently ignored.
+    globalThis.fetch = jest.fn(() =>
+      Promise.reject(new FetchTimeoutError(10_000)),
+    ) as unknown as typeof fetch;
+    await renderWithProviders(<HomeScreen />);
+    expect(await screen.findByText('API: unreachable')).toBeTruthy();
+    expect(screen.queryByText('API: connecting')).toBeNull();
+  });
+
+  it('aborts the in-flight health request on unmount', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    globalThis.fetch = jest.fn((_input: unknown, init?: { signal?: AbortSignal }) => {
+      capturedSignal = init?.signal;
+      // Pending until aborted — then rejects so fetchHealth cleans its timer.
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () =>
+          reject(new DOMException('The operation was aborted', 'AbortError')),
+        );
+      });
+    }) as unknown as typeof fetch;
+
+    const { unmount } = await renderWithProviders(<HomeScreen />);
+    expect(capturedSignal?.aborted).toBe(false);
+    await unmount();
+    expect(capturedSignal?.aborted).toBe(true);
   });
 });

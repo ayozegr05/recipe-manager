@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>RecipMe Design System — token preview</title>
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Lora:wght@500;600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      * {
+        margin: 0;
+        box-sizing: border-box;
+        font-family: Inter, system-ui, sans-serif;
+      }
+      body {
+        padding: 24px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 24px;
+      }
+      .theme {
+        border-radius: 16px;
+        padding: 24px;
+      }
+      .light {
+        background: #f7f5ef;
+        color: #253025;
+      }
+      .dark {
+        background: #171b17;
+        color: #f1f2ea;
+      }
+      h1 {
+        font-family: Lora, serif;
+        font-size: 26px;
+        margin-bottom: 4px;
+      }
+      .sub {
+        font-size: 14px;
+        margin-bottom: 20px;
+      }
+      .light .sub {
+        color: #66705f;
+      }
+      .dark .sub {
+        color: #adb5a9;
+      }
+      .row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 16px;
+      }
+      .btn {
+        border-radius: 12px;
+        padding: 10px 18px;
+        font-size: 14px;
+        font-weight: 500;
+        border: 1px solid transparent;
+      }
+      .light .b-pri {
+        background: #405638;
+        color: #fff;
+      }
+      .light .b-sec {
+        background: #dde5d2;
+        color: #253025;
+      }
+      .light .b-ghost {
+        background: transparent;
+        color: #405638;
+        border-color: #7e8875;
+      }
+      .light .b-err {
+        background: #9c4a3c;
+        color: #fff;
+      }
+      .dark .b-pri {
+        background: #afc59a;
+        color: #171b17;
+      }
+      .dark .b-sec {
+        background: #354331;
+        color: #f1f2ea;
+      }
+      .dark .b-ghost {
+        background: transparent;
+        color: #afc59a;
+        border-color: #6b7a68;
+      }
+      .dark .b-err {
+        background: #e09a8b;
+        color: #171b17;
+      }
+      .card {
+        border-radius: 16px;
+        padding: 16px;
+        margin-bottom: 16px;
+      }
+      .light .card {
+        background: #fff;
+        border: 1px solid #e4e0d2;
+      }
+      .dark .card {
+        background: #242a24;
+        border: 1px solid #333b33;
+      }
+      .chip {
+        border-radius: 999px;
+        padding: 6px 14px;
+        font-size: 13px;
+        font-weight: 500;
+        border: 1px solid;
+      }
+      .light .c-sel {
+        background: #dde5d2;
+        color: #405638;
+        border-color: #405638;
+      }
+      .light .c-norm {
+        background: #fff;
+        color: #253025;
+        border-color: #7e8875;
+      }
+      .dark .c-sel {
+        background: #354331;
+        color: #afc59a;
+        border-color: #afc59a;
+      }
+      .dark .c-norm {
+        background: #242a24;
+        color: #f1f2ea;
+        border-color: #6b7a68;
+      }
+      .badge {
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 12px;
+      }
+      .light .bd-acc {
+        background: #c58b60;
+        color: #253025;
+      }
+      .light .bd-err {
+        background: #9c4a3c;
+        color: #fff;
+      }
+      .dark .bd-acc {
+        background: #d8a782;
+        color: #171b17;
+      }
+      .dark .bd-err {
+        background: #e09a8b;
+        color: #171b17;
+      }
+      .input {
+        border-radius: 12px;
+        border: 1px solid;
+        padding: 10px 12px;
+        font-size: 15px;
+        width: 100%;
+        margin-bottom: 8px;
+      }
+      .light .input {
+        background: #fff;
+        border-color: #7e8875;
+        color: #253025;
+      }
+      .dark .input {
+        background: #242a24;
+        border-color: #6b7a68;
+        color: #f1f2ea;
+      }
+      .err {
+        font-size: 12px;
+        margin-bottom: 12px;
+      }
+      .light .err {
+        color: #9c4a3c;
+      }
+      .dark .err {
+        color: #e09a8b;
+      }
+      .type div {
+        margin-bottom: 6px;
+      }
+      .d1 {
+        font-family: Lora, serif;
+        font-size: 30px;
+      }
+      .d2 {
+        font-family: Lora, serif;
+        font-size: 22px;
+      }
+      .d3 {
+        font-weight: 600;
+        font-size: 17px;
+      }
+      .d4 {
+        font-size: 15px;
+      }
+      .d5 {
+        font-size: 12px;
+      }
+      .light .d5 {
+        color: #66705f;
+      }
+      .dark .d5 {
+        color: #adb5a9;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="theme light">
+      <h1>RecipMe — Light</h1>
+      <p class="sub">background #F7F5EF · primary #405638 · text #253025</p>
+      <div class="row">
+        <button class="btn b-pri">Primary</button>
+        <button class="btn b-sec">Secondary</button>
+        <button class="btn b-ghost">Ghost</button>
+        <button class="btn b-err">Danger</button>
+      </div>
+      <div class="card">
+        <div class="type">
+          <div class="d1">Paella valenciana</div>
+          <div class="d4">45 min · 4 servings</div>
+          <div class="d5">Imported from Instagram</div>
+        </div>
+      </div>
+      <div class="row">
+        <span class="chip c-sel">All</span><span class="chip c-norm">Mains</span
+        ><span class="chip c-norm">Desserts</span> <span class="badge bd-acc">New</span
+        ><span class="badge bd-err">Missing fields</span>
+      </div>
+      <input class="input" placeholder="Recipe name" />
+      <div class="err">This field is required</div>
+    </div>
+    <div class="theme dark">
+      <h1>RecipMe — Dark</h1>
+      <p class="sub">background #171B17 · primary #AFC59A · text #F1F2EA</p>
+      <div class="row">
+        <button class="btn b-pri">Primary</button>
+        <button class="btn b-sec">Secondary</button>
+        <button class="btn b-ghost">Ghost</button>
+        <button class="btn b-err">Danger</button>
+      </div>
+      <div class="card">
+        <div class="type">
+          <div class="d1">Paella valenciana</div>
+          <div class="d4">45 min · 4 servings</div>
+          <div class="d5">Importado de Instagram</div>
+        </div>
+      </div>
+      <div class="row">
+        <span class="chip c-sel">All</span><span class="chip c-norm">Mains</span
+        ><span class="chip c-norm">Desserts</span> <span class="badge bd-acc">New</span
+        ><span class="badge bd-err">Missing fields</span>
+      </div>
+      <input class="input" placeholder="Recipe name" />
+      <div class="err">This field is required</div>
+    </div>
+  </body>
+</html>
