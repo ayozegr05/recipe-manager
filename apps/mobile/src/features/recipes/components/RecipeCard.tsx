@@ -1,5 +1,12 @@
 import { useState, type ComponentType } from 'react';
-import { Image, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import {
+  Image,
+  StyleSheet,
+  View,
+  type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 import { Clock, Heart, UtensilsCrossed } from 'lucide-react-native';
 import type { SvgProps } from 'react-native-svg';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
@@ -16,18 +23,27 @@ export interface RecipeCardProps {
   style?: StyleProp<ViewStyle>;
 }
 
+/** Fixed photo aspect (4:3) — derived from the measured card width. */
+const IMAGE_ASPECT = 4 / 3;
+
 /**
  * Photography-led recipe card for the collection grid.
- * Fixed 4:3 image with a graceful missing-image fallback, two-line
- * title clamp, and a favorite toggle sitting in the body (not overlaid
- * on the photo) with its own accessible label and selected state.
+ *
+ * Image sizing is computed from the measured card width (onLayout), not
+ * from the asset's intrinsic dimensions: `aspectRatio` on <Image> proved
+ * unreliable in this tree (photos fell back to intrinsic height, making
+ * portrait assets blow the row apart). An explicit pixel height keeps
+ * every cell at a consistent 4:3 regardless of source orientation, with
+ * `cover` centering the crop. The wrap clips to the card radius.
  */
 export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
   const { colors } = useTheme();
   const { t } = useI18n();
   const { isFavorite, toggleFavorite } = useFavorites();
   const [imageFailed, setImageFailed] = useState(false);
+  const [wrapWidth, setWrapWidth] = useState(0);
   const favorite = isFavorite(recipe.id);
+  const imageHeight = wrapWidth / IMAGE_ASPECT;
 
   // Filled vs outline heart — the shape change itself signals state;
   // the tone switch is secondary (not the sole cue).
@@ -35,11 +51,23 @@ export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
     <Heart {...props} fill={favorite ? colors.primary : 'none'} />
   );
 
+  const handleWrapLayout = (event: LayoutChangeEvent) => {
+    const width = event.nativeEvent.layout.width;
+    if (width > 0 && width !== wrapWidth) setWrapWidth(width);
+  };
+
   return (
     <Card onPress={onPress} accessibilityLabel={recipe.title} style={[styles.card, style]}>
-      <View style={styles.imageWrap}>
+      <View style={styles.imageWrap} onLayout={handleWrapLayout} testID="card-image-wrap">
         {imageFailed ? (
-          <View style={[styles.imageFallback, { backgroundColor: colors.surfaceSecondary }]}>
+          <View
+            testID="card-image-fallback"
+            style={[
+              styles.imageFallback,
+              { backgroundColor: colors.surfaceSecondary },
+              wrapWidth > 0 && { height: imageHeight },
+            ]}
+          >
             <UtensilsCrossed
               size={iconSizes.xl}
               strokeWidth={iconStrokeWidth}
@@ -48,8 +76,9 @@ export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
           </View>
         ) : (
           <Image
+            testID="card-image"
             source={recipe.image}
-            style={styles.image}
+            style={[styles.image, wrapWidth > 0 && { height: imageHeight }]}
             resizeMode="cover"
             accessibilityIgnoresInvertColors
             onError={() => setImageFailed(true)}
@@ -84,11 +113,14 @@ export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
 
 const styles = StyleSheet.create({
   card: { padding: 0, overflow: 'hidden' },
-  imageWrap: { width: '100%' },
-  image: { width: '100%', aspectRatio: 4 / 3 },
+  imageWrap: { width: '100%', overflow: 'hidden' },
+  // aspectRatio provides the correct box on first layout pass; the
+  // measured explicit height overrides it afterwards, guaranteeing the
+  // same 4:3 across devices where aspectRatio support may differ.
+  image: { width: '100%', aspectRatio: IMAGE_ASPECT },
   imageFallback: {
     width: '100%',
-    aspectRatio: 4 / 3,
+    aspectRatio: IMAGE_ASPECT,
     alignItems: 'center',
     justifyContent: 'center',
   },

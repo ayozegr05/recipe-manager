@@ -1,4 +1,5 @@
 import { fireEvent, screen } from '@testing-library/react-native';
+import { StyleSheet } from 'react-native';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { DEMO_RECIPES } from '../data/demo-recipes';
 import { RecipeCard } from '../components/RecipeCard';
@@ -40,5 +41,25 @@ describe('RecipeCard', () => {
       name: 'Remove from favorites: Paella valenciana',
     });
     expect(remove.props.accessibilityState.selected).toBe(true);
+  });
+
+  it('sizes the photo at 4:3 from the measured card width', async () => {
+    await renderWithProviders(<RecipeCard recipe={recipe} onPress={jest.fn()} />);
+    await fireEvent(screen.getByTestId('card-image-wrap'), 'layout', {
+      nativeEvent: { layout: { width: 168, height: 0 } },
+    });
+    const style = StyleSheet.flatten(screen.getByTestId('card-image').props.style);
+    expect(style.height).toBeCloseTo(126); // 168 * 3/4
+    expect(style.width).toBe('100%');
+  });
+
+  it('image fallback keeps the same measured 4:3 box', async () => {
+    await renderWithProviders(<RecipeCard recipe={recipe} onPress={jest.fn()} />);
+    await fireEvent(screen.getByTestId('card-image-wrap'), 'layout', {
+      nativeEvent: { layout: { width: 168, height: 0 } },
+    });
+    await fireEvent(screen.getByTestId('card-image'), 'error');
+    const fallback = await screen.findByTestId('card-image-fallback');
+    expect(StyleSheet.flatten(fallback.props.style).height).toBeCloseTo(126);
   });
 });
