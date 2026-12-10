@@ -55,7 +55,7 @@ function Showcase() {
   return (
     <Screen scroll>
       <View style={styles.body}>
-        <Section title={t('common.appearance')}>
+        <Section title={t('common.appearance.title')}>
           <View style={styles.row}>
             {appearances.map((a) => (
               <Chip
@@ -68,7 +68,7 @@ function Showcase() {
           </View>
         </Section>
 
-        <Section title={t('common.language')}>
+        <Section title={t('common.language.title')}>
           <View style={styles.row}>
             {languages.map(({ pref, label }) => (
               <Chip

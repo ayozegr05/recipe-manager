@@ -15,14 +15,20 @@ import { en, type MessageKey } from './locales/en';
 import { es } from './locales/es';
 
 /** i18n-js scopes by dotted paths — expand flat 'a.b' keys into nested objects. */
-type CatalogLeaf = string | { one: string; other: string };
-function nest(flat: Record<string, CatalogLeaf>): Record<string, unknown> {
+export type CatalogLeaf = string | { one: string; other: string };
+export function nest(flat: Record<string, CatalogLeaf>): Record<string, unknown> {
   const root: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(flat)) {
     const parts = key.split('.');
     let node = root;
     for (const part of parts.slice(0, -1)) {
-      node = (node[part] ??= {}) as Record<string, unknown>;
+      const next = (node[part] ??= {});
+      if (typeof next !== 'object') {
+        // Leaf key reused as a scope prefix — a catalog authoring error
+        // that must fail loudly (Hermes runs strict and throws anyway).
+        throw new Error(`i18n key collision: "${key}" descends into leaf "${part}"`);
+      }
+      node = next as Record<string, unknown>;
     }
     node[parts[parts.length - 1]] = value;
   }

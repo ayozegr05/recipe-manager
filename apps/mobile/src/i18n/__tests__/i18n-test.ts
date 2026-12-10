@@ -1,7 +1,7 @@
 import { I18n } from 'i18n-js';
 import { en, type Messages } from '@/i18n/locales/en';
 import { es } from '@/i18n/locales/es';
-import { resolveLocale } from '@/i18n';
+import { nest, resolveLocale } from '@/i18n';
 
 /**
  * Catalog guarantees required by the i18n contract: EN/ES key parity
@@ -23,25 +23,24 @@ function flatten(catalog: Catalog, prefix = ''): Record<string, unknown> {
   }, {});
 }
 
-/** i18n-js resolves dotted keys as scopes — build the same nested shape the app uses. */
-function nest(flat: Catalog): Catalog {
-  const root: Catalog = {};
-  for (const [key, value] of Object.entries(flat)) {
-    const parts = key.split('.');
-    let node = root;
-    for (const part of parts.slice(0, -1)) {
-      node = (node[part] ??= {}) as Catalog;
-    }
-    node[parts[parts.length - 1]] = value;
-  }
-  return root;
-}
+/** i18n-js resolves dotted keys as scopes — `nest` (imported) builds that shape. */
 
 describe('translation catalogs', () => {
   it('en and es have identical key sets', () => {
     const enKeys = Object.keys(flatten(en as Catalog)).sort();
     const esKeys = Object.keys(flatten(es as Catalog)).sort();
     expect(esKeys).toEqual(enKeys);
+  });
+
+  it('nesting loses no keys — no leaf/prefix collisions', () => {
+    // Regression: a leaf like 'common.language' used as a scope prefix
+    // ('common.language.auto') silently dropped keys in sloppy mode and
+    // crashed Hermes in strict mode.
+    for (const catalog of [en, es]) {
+      expect(Object.keys(flatten(nest(catalog))).sort()).toEqual(
+        Object.keys(flatten(catalog)).sort(),
+      );
+    }
   });
 
   it('every message is a non-empty string', () => {
