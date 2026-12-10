@@ -1,4 +1,5 @@
 import { Text, type TextProps, type TextStyle } from 'react-native';
+import { useFontsLoaded } from '@/design-system/fonts';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { textVariants, type ColorScheme, type TextVariantName } from '@/design-system/tokens';
 
@@ -19,6 +20,7 @@ export interface AppTextProps extends TextProps {
  */
 export function AppText({ variant = 'body', color = 'text', style, ...rest }: AppTextProps) {
   const { colors } = useTheme();
+  const fontsLoaded = useFontsLoaded();
   const v: TextStyle = textVariants[variant];
   return (
     <Text
@@ -26,7 +28,10 @@ export function AppText({ variant = 'body', color = 'text', style, ...rest }: Ap
       style={[
         {
           color: colors[color],
-          fontFamily: v.fontFamily,
+          // Custom families are only named when actually loaded — after a
+          // font-load failure we fall back to system fonts explicitly
+          // instead of requesting faces that do not exist.
+          fontFamily: fontsLoaded ? v.fontFamily : undefined,
           fontSize: v.fontSize,
           lineHeight: v.lineHeight,
           letterSpacing: v.letterSpacing,

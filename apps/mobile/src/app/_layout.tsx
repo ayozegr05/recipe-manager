@@ -14,6 +14,7 @@ import {
   Inter_700Bold,
 } from '@expo-google-fonts/inter';
 import { Lora_500Medium, Lora_600SemiBold } from '@expo-google-fonts/lora';
+import { FontsProvider } from '@/design-system/fonts';
 import { ThemeProvider, useTheme } from '@/design-system/theme/ThemeProvider';
 import { I18nProvider, useI18n } from '@/i18n';
 
@@ -48,23 +49,25 @@ function RootShell() {
   };
 
   return (
-    <NavigationThemeProvider value={navigationTheme}>
-      <StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
-      <Stack
-        screenOptions={{
-          headerStyle: { backgroundColor: colors.background },
-          headerTintColor: colors.text,
-          headerTitleStyle: { fontFamily: 'Lora_600SemiBold' },
-          contentStyle: { backgroundColor: colors.background },
-        }}
-      >
+    <FontsProvider loaded={fontsLoaded}>
+      <NavigationThemeProvider value={navigationTheme}>
+        <StatusBar style={mode === 'dark' ? 'light' : 'dark'} />
+        <Stack
+          screenOptions={{
+            headerStyle: { backgroundColor: colors.background },
+            headerTintColor: colors.text,
+            headerTitleStyle: { fontFamily: fontsLoaded ? 'Lora_600SemiBold' : undefined },
+            contentStyle: { backgroundColor: colors.background },
+          }}
+        >
         <Stack.Screen name="index" options={{ title: t('app.name') }} />
         <Stack.Screen
           name="dev/design-system"
           options={{ title: t('dev.showcase.title'), presentation: 'modal' }}
         />
-      </Stack>
-    </NavigationThemeProvider>
+        </Stack>
+      </NavigationThemeProvider>
+    </FontsProvider>
   );
 }
 

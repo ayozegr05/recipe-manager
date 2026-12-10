@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { AppearancePreference } from '@/design-system/tokens';
+import { withTimeout } from '@/lib/withTimeout';
 
 /**
  * Appearance-preference persistence. Stores ONLY the user's theme
@@ -9,10 +10,21 @@ const APPEARANCE_KEY = '@recipme/appearance-preference';
 
 const VALID: readonly string[] = ['light', 'dark', 'system'];
 
-/** Resolves to 'system' on storage errors or corrupt values — never throws. */
-export async function loadAppearancePreference(): Promise<AppearancePreference> {
+/**
+ * Bounds the startup wait: a hung storage read falls back to the
+ * default rather than blocking the app's first paint forever.
+ */
+const LOAD_TIMEOUT_MS = 2_000;
+
+/**
+ * Resolves to 'system' on storage errors, corrupt values or an
+ * over-long pending read — never throws, always settles.
+ */
+export async function loadAppearancePreference(
+  timeoutMs: number = LOAD_TIMEOUT_MS,
+): Promise<AppearancePreference> {
   try {
-    const raw = await AsyncStorage.getItem(APPEARANCE_KEY);
+    const raw = await withTimeout(AsyncStorage.getItem(APPEARANCE_KEY), timeoutMs, null);
     return VALID.includes(raw ?? '') ? (raw as AppearancePreference) : 'system';
   } catch {
     return 'system';

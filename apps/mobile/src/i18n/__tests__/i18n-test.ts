@@ -1,7 +1,8 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { I18n } from 'i18n-js';
 import { en, type Messages } from '@/i18n/locales/en';
 import { es } from '@/i18n/locales/es';
-import { nest, resolveLocale } from '@/i18n';
+import { loadLanguagePreference, nest, resolveLocale } from '@/i18n';
 
 /**
  * Catalog guarantees required by the i18n contract: EN/ES key parity
@@ -103,5 +104,17 @@ describe('resolveLocale', () => {
     [undefined, 'en'],
   ])('maps %s → %s', (input, expected) => {
     expect(resolveLocale(input)).toBe(expected);
+  });
+});
+
+describe('loadLanguagePreference', () => {
+  it('falls back to auto when the storage read stays pending', async () => {
+    // A hung getItem must not freeze the startup gate — the bounded wait
+    // resolves to 'auto' instead of loading forever.
+    const spy = jest
+      .spyOn(AsyncStorage, 'getItem')
+      .mockImplementationOnce(() => new Promise(() => {}));
+    await expect(loadLanguagePreference(10)).resolves.toBe('auto');
+    spy.mockRestore();
   });
 });

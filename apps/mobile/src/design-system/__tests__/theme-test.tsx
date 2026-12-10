@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { render, screen, waitFor, act } from '@testing-library/react-native';
 import { Text } from 'react-native';
 import { ThemeProvider, useTheme } from '@/design-system/theme/ThemeProvider';
+import { loadAppearancePreference } from '@/design-system/theme/storage';
 
 const KEY = '@recipme/appearance-preference';
 
@@ -69,6 +70,16 @@ describe('ThemeProvider', () => {
       </ThemeProvider>,
     );
     await waitFor(() => expect(screen.getByTestId('probe')).toHaveTextContent('system/light'));
+    spy.mockRestore();
+  });
+
+  it('falls back to the default when the storage read stays pending', async () => {
+    // A hung getItem must not freeze the startup gate — the bounded wait
+    // resolves to 'system' instead of loading forever.
+    const spy = jest
+      .spyOn(AsyncStorage, 'getItem')
+      .mockImplementationOnce(() => new Promise(() => {}));
+    await expect(loadAppearancePreference(10)).resolves.toBe('system');
     spy.mockRestore();
   });
 });

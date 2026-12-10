@@ -11,6 +11,7 @@ import {
   type PropsWithChildren,
 } from 'react';
 import { AppState } from 'react-native';
+import { withTimeout } from '@/lib/withTimeout';
 import { en, type MessageKey } from './locales/en';
 import { es } from './locales/es';
 
@@ -56,10 +57,21 @@ function deviceLocale(): Locale {
   return resolveLocale(getLocales()[0]?.languageCode);
 }
 
-/** Non-sensitive preference only. Never throws: resolves to 'auto'. */
-async function loadLanguagePreference(): Promise<LanguagePreference> {
+/**
+ * Bounds the startup wait: a hung storage read falls back to 'auto'
+ * rather than blocking the app's first paint forever.
+ */
+const LOAD_TIMEOUT_MS = 2_000;
+
+/**
+ * Non-sensitive preference only. Never throws, always settles:
+ * resolves to 'auto' on errors, corrupt values or a hung read.
+ */
+export async function loadLanguagePreference(
+  timeoutMs: number = LOAD_TIMEOUT_MS,
+): Promise<LanguagePreference> {
   try {
-    const raw = await AsyncStorage.getItem(LANGUAGE_KEY);
+    const raw = await withTimeout(AsyncStorage.getItem(LANGUAGE_KEY), timeoutMs, null);
     return ['auto', 'en', 'es'].includes(raw ?? '') ? (raw as LanguagePreference) : 'auto';
   } catch {
     return 'auto';
