@@ -31,6 +31,7 @@ export function IconButton({
   size = 'lg',
   tone = 'primary',
   disabled,
+  accessibilityState,
   style,
   ...rest
 }: IconButtonProps) {
@@ -40,7 +41,7 @@ export function IconButton({
       {...rest}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled, ...accessibilityState }}
       disabled={disabled}
       style={({ pressed }) => [
         styles.base,

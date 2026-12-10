@@ -19,10 +19,59 @@ export const es: Messages = {
   'common.search.placeholder': 'Buscar',
   'common.language.title': 'Idioma',
   'common.language.auto': 'Idioma del sistema',
+  'common.language.es': 'Español',
+  'common.language.en': 'English',
   'common.appearance.title': 'Apariencia',
   'common.appearance.light': 'Claro',
   'common.appearance.dark': 'Oscuro',
   'common.appearance.system': 'Sistema',
+  'common.comingSoon': 'Próximamente',
+
+  'nav.recipes': 'Recetas',
+  'nav.categories': 'Categorías',
+  'nav.add': 'Añadir',
+  'nav.favorites': 'Favoritos',
+  'nav.settings': 'Ajustes',
+
+  'recipes.importCta.title': 'Importa desde redes',
+  'recipes.importCta.body':
+    'Pega un enlace de Instagram, Facebook o TikTok para traer una receta directamente.',
+  'recipes.count': {
+    one: '%{count} receta',
+    other: '%{count} recetas',
+  },
+  'recipes.empty.title': 'Aún no hay recetas',
+  'recipes.empty.body': 'Tu colección de recetas aparecerá aquí.',
+  'recipes.noResults.title': 'Sin resultados',
+  'recipes.noResults.body': 'Prueba otra búsqueda o categoría.',
+  'recipes.minutes': '%{count} min',
+
+  'categories.all': 'Todas',
+  'categories.title': 'Categorías',
+  'categories.mains': 'Principales',
+  'categories.tapas': 'Tapas y dips',
+  'categories.soups-salads': 'Sopas y ensaladas',
+  'categories.desserts': 'Postres',
+
+  'favorites.title': 'Favoritos',
+  'favorites.empty.title': 'Sin favoritos todavía',
+  'favorites.empty.body': 'Toca el corazón de una receta para guardarla aquí.',
+  'favorites.add': 'Guardar en favoritos',
+  'favorites.remove': 'Quitar de favoritos',
+
+  'add.title': 'Añadir receta',
+  'add.body':
+    'Crea una receta manualmente o impórtala desde redes sociales — disponible en una fase posterior.',
+
+  'recipeDetail.title': 'Detalle de receta',
+  'recipeDetail.body': 'La vista completa de la receta llega en una fase posterior.',
+  'recipeDetail.notFound': 'Receta no encontrada',
+
+  'settings.title': 'Ajustes',
+  'settings.about.title': 'Acerca de',
+  'settings.about.version': 'Versión %{version}',
+  'settings.developer.title': 'Desarrollo',
+  'settings.developer.showcase': 'Vitrina del sistema de diseño',
 
   'states.loading.title': 'Cargando',
   'states.empty.title': 'Aún no hay nada aquí',
