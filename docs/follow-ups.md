@@ -107,6 +107,14 @@ and verified** — ticking a box requires code + tests, not intent.
       inherent to cursor-by-updatedAt ordering; document it in the API
       contract and consider `createdAt`-based ordering for stable feeds
       if it becomes a UX problem.
+- [ ] **Evaluate broader search coverage (Phase 5)** — the demo search
+      matches titles and tags only. Consider searching by category
+      names, actual ingredients and multilingual aliases once real
+      recipe data exists.
+- [ ] **Keep recipe content independent from the UI locale (Phase 5)** —
+      user-authored and imported recipe content must not be tied to the
+      application's display language; store content language separately
+      so a Spanish user can keep recipes in English and vice versa.
 
 ## Phase 6 — Social import
 
@@ -171,5 +179,12 @@ and verified** — ticking a box requires code + tests, not intent.
 - [ ] **Review dependency risks and all outstanding security
       follow-ups**: npm audit state, Dependabot backlog, residual
       advisories, and override debt.
+- [ ] **Surface demo photo attribution in-app before public
+      distribution** — `assets/demo/recipes/CREDITS.json` records
+      author, source, license + link and modifications per photo. CC BY /
+      CC BY-SA assets require visible attribution (author, license,
+      license link) — e.g. a credits entry under Settings — and BY-SA
+      derivatives (the resized bundles) remain under their same license.
+      Remove or replace if the demo dataset is dropped before release.
 - [ ] **Gate:** no unresolved critical or high-severity issues may remain
       before public distribution.

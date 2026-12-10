@@ -11,7 +11,8 @@ shaped the way it is, and how it gets replaced.
   stable slug ids, titles, category ids, prep minutes, bundled image
   references and searchable tags.
 - `apps/mobile/assets/demo/recipes/` — the bundled photographs plus
-  `CREDITS.json` (id → source URL, author, license). All images come
+  `CREDITS.json` (id → Commons file title, image URL, author, license +
+  license link, modifications made). All images come
   from Wikimedia Commons under free licenses (CC BY / CC BY-SA / CC0),
   fetched once at development time — **no third-party image URLs are
   requested at runtime**.
