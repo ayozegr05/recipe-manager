@@ -60,11 +60,11 @@ function RootShell() {
             contentStyle: { backgroundColor: colors.background },
           }}
         >
-        <Stack.Screen name="index" options={{ title: t('app.name') }} />
-        <Stack.Screen
-          name="dev/design-system"
-          options={{ title: t('dev.showcase.title'), presentation: 'modal' }}
-        />
+          <Stack.Screen name="index" options={{ title: t('app.name') }} />
+          <Stack.Screen
+            name="dev/design-system"
+            options={{ title: t('dev.showcase.title'), presentation: 'modal' }}
+          />
         </Stack>
       </NavigationThemeProvider>
     </FontsProvider>
