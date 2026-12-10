@@ -44,6 +44,7 @@ export function FavoritesProvider({ children }: PropsWithChildren) {
   const [ids, setIds] = useState<ReadonlySet<string>>(new Set());
   const [isReady, setIsReady] = useState(false);
 
+  // Hydrate once on mount.
   useEffect(() => {
     let mounted = true;
     loadFavoriteIds().then((stored) => {
@@ -57,6 +58,17 @@ export function FavoritesProvider({ children }: PropsWithChildren) {
     };
   }, []);
 
+  // Persistence lives in an effect, not inside the state updater (which
+  // React may re-run and must stay pure). Gated on hydration so the
+  // initial empty state can never clobber stored favorites, and keyed to
+  // `ids` so rapid toggles settle into one write of the final state.
+  useEffect(() => {
+    if (!isReady) return;
+    AsyncStorage.setItem(FAVORITES_KEY, JSON.stringify([...ids])).catch(() => {
+      // Non-fatal: the session state still applies.
+    });
+  }, [ids, isReady]);
+
   const isFavorite = useCallback((id: string) => ids.has(id), [ids]);
 
   const toggleFavorite = useCallback((id: string) => {
@@ -67,9 +79,6 @@ export function FavoritesProvider({ children }: PropsWithChildren) {
       } else {
         next.add(id);
       }
-      AsyncStorage.setItem(FAVORITES_KEY, JSON.stringify([...next])).catch(() => {
-        // Non-fatal: the session state still applies.
-      });
       return next;
     });
   }, []);
