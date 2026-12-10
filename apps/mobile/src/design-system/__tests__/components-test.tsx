@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { Heart } from 'lucide-react-native';
+import { useState } from 'react';
 import { Text } from 'react-native';
 import {
   AppText,
@@ -11,6 +12,7 @@ import {
   IconButton,
   LoadingState,
   Screen,
+  SearchInput,
   TextInput,
 } from '@/design-system/components';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
@@ -78,6 +80,37 @@ describe('TextInput', () => {
     // Error signal = visible text (announced), not color alone.
     expect(await screen.findByText('Required')).toBeTruthy();
     expect(screen.getByText('Recipe name')).toBeTruthy();
+  });
+});
+
+describe('SearchInput', () => {
+  // Regression: the showcase bound value="" without onChangeText, leaving
+  // the field uneditable on device. Every change event must reach a
+  // controlled parent so typing, editing and clearing all update state.
+  function Controlled() {
+    const [text, setText] = useState('');
+    return (
+      <SearchInput
+        value={text}
+        onChangeText={setText}
+        onClear={() => setText('')}
+        testID="search"
+      />
+    );
+  }
+
+  it('lets the user type, edit and clear text', async () => {
+    await renderWithProviders(<Controlled />);
+    const field = await screen.findByTestId('search');
+
+    fireEvent.changeText(field, 'pael');
+    await waitFor(() => expect(screen.getByTestId('search').props.value).toBe('pael'));
+
+    fireEvent.changeText(screen.getByTestId('search'), 'paella');
+    await waitFor(() => expect(screen.getByTestId('search').props.value).toBe('paella'));
+
+    fireEvent.press(await screen.findByRole('button')); // clear affordance
+    await waitFor(() => expect(screen.getByTestId('search').props.value).toBe(''));
   });
 });
 

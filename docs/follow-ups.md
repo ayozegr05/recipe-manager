@@ -111,12 +111,22 @@ and verified** — ticking a box requires code + tests, not intent.
       relies on the default token scope.
 - [ ] **Action version review**: pin third-party actions to immutable
       SHAs (with version comments) instead of mutable tags.
+- [ ] **Add `.gitattributes` with `* text=auto eol=lf`**: on Windows,
+      `core.autocrlf=true` checks files out as CRLF, which makes
+      `npm run format:check` fail locally while CI passes (blobs are
+      LF). Enforcing LF at checkout aligns local runs with CI.
 - [ ] **Reevaluate the residual `glob@7.2.3` advisory**
       (GHSA-c6wh-w8c3-cv3g) and the parent-scoped `overrides`
       (`glob→14.0.6`, `minimatch→11.0.12`) at every Expo SDK / Jest
       upgrade and at the Phase 10 dependency audit. Removal conditions
       are documented in `SECURITY.md` — drop each override when its
       parent ships a range that already resolves patched.
+- [ ] **Track the new `css-what` advisories** (GHSA-4x64-245j-54h4,
+      GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff — moderate, no fix
+      available): reached via `react-native-svg → css-select@5 →
+      css-what@6`. Exploitable only through attacker-controlled CSS
+      selectors; lucide icons ship static SVG, so real exposure is low.
+      Re-check when `react-native-svg` bumps `css-select`.
 - Standing constraint (not a checkbox): **the required `ci` status check
   in `protect-main` must remain enabled** — do not remove it when
   editing branch protections or CI job names (a rename would orphan the
