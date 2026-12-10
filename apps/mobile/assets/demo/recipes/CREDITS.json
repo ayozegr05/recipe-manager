@@ -1,0 +1,82 @@
+[
+  {
+    "id": "paella-valenciana",
+    "title": "File:Paella Valenciana.jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ae/Paella_Valenciana.jpg/960px-Paella_Valenciana.jpg",
+    "artist": "Pkmink at Dutch Wikipedia",
+    "license": "CC BY-SA 3.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Paella_Valenciana.jpg"
+  },
+  {
+    "id": "pad-thai",
+    "title": "File:Phat Thai kung Chang Khien street stall.jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/39/Phat_Thai_kung_Chang_Khien_street_stall.jpg/960px-Phat_Thai_kung_Chang_Khien_street_stall.jpg",
+    "artist": "Takeaway",
+    "license": "CC BY-SA 3.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Phat_Thai_kung_Chang_Khien_street_stall.jpg"
+  },
+  {
+    "id": "ratatouille",
+    "title": "File:Crispy Polenta Cakes with Ratatouille (14743032251).jpg",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/3/34/Crispy_Polenta_Cakes_with_Ratatouille_%2814743032251%29.jpg_unscaled",
+    "artist": "Arnold Gatilao from Oakland, CA, USA",
+    "license": "CC BY 2.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Crispy_Polenta_Cakes_with_Ratatouille_(14743032251).jpg"
+  },
+  {
+    "id": "tortilla-patatas",
+    "title": "File:Tortilla de Patatas (Corte transversal).jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/c0/Tortilla_de_Patatas_%28Corte_transversal%29.jpg/960px-Tortilla_de_Patatas_%28Corte_transversal%29.jpg",
+    "artist": "Tamorlan",
+    "license": "CC BY-SA 3.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Tortilla_de_Patatas_(Corte_transversal).jpg"
+  },
+  {
+    "id": "hummus",
+    "title": "File:Noura Restaurant (3385997679).jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7b/Noura_Restaurant_%283385997679%29.jpg/960px-Noura_Restaurant_%283385997679%29.jpg",
+    "artist": "Serge Melki from Indianapolis, USA",
+    "license": "CC BY 2.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Noura_Restaurant_(3385997679).jpg"
+  },
+  {
+    "id": "guacamole",
+    "title": "File:El tango guacamole.jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b9/El_tango_guacamole.jpg/960px-El_tango_guacamole.jpg",
+    "artist": "stu_spivack",
+    "license": "CC BY-SA 2.0",
+    "source": "https://commons.wikimedia.org/wiki/File:El_tango_guacamole.jpg"
+  },
+  {
+    "id": "gazpacho",
+    "title": "File:Gazpacho ingredients.jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/9a/Gazpacho_ingredients.jpg/960px-Gazpacho_ingredients.jpg",
+    "artist": "popsique",
+    "license": "CC BY-SA 2.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Gazpacho_ingredients.jpg"
+  },
+  {
+    "id": "greek-salad",
+    "title": "File:Flickr - cyclonebill - Græsk salat.jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/5/54/Flickr_-_cyclonebill_-_Gr%C3%A6sk_salat.jpg/960px-Flickr_-_cyclonebill_-_Gr%C3%A6sk_salat.jpg",
+    "artist": "cyclonebill",
+    "license": "CC BY-SA 2.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Flickr_-_cyclonebill_-_Gr%C3%A6sk_salat.jpg"
+  },
+  {
+    "id": "tiramisu",
+    "title": "File:Dessert Tiramisu.jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/fb/Dessert_Tiramisu.jpg/960px-Dessert_Tiramisu.jpg",
+    "artist": "Javier Lastras",
+    "license": "CC BY 2.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Dessert_Tiramisu.jpg"
+  },
+  {
+    "id": "pancakes",
+    "title": "File:Eating Pancakes (Unsplash).jpg",
+    "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/88/Eating_Pancakes_%28Unsplash%29.jpg/960px-Eating_Pancakes_%28Unsplash%29.jpg",
+    "artist": "Gabriel Gurrola gabrielgurrola",
+    "license": "CC0",
+    "source": "https://commons.wikimedia.org/wiki/File:Eating_Pancakes_(Unsplash).jpg"
+  }
+]
