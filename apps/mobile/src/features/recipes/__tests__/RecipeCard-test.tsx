@@ -43,6 +43,27 @@ describe('RecipeCard', () => {
     expect(remove.props.accessibilityState.selected).toBe(true);
   });
 
+  it('clamps long titles to two lines while keeping the full title accessible', async () => {
+    const longTitle =
+      'Gazpacho andaluz tradicional con tomates maduros, pepino, pimiento verde y aceite de oliva virgen extra';
+    await renderWithProviders(
+      <RecipeCard recipe={{ ...recipe, title: longTitle }} onPress={jest.fn()} />,
+    );
+    // Truncation is configured on the title text — native layout decides
+    // where the ellipsis lands; this asserts the contract, not the crop.
+    const title = screen.getByText(longTitle);
+    expect(title.props.numberOfLines).toBe(2);
+    // The full title stays available as the card's accessibility label.
+    expect(screen.getByRole('button', { name: longTitle })).toBeTruthy();
+    // Meta row (time + favorite) still renders below the clamped title.
+    expect(screen.getByText('60 min')).toBeTruthy();
+    // Favorite label depends on persisted state across this suite's tests;
+    // the full title must be part of it either way.
+    expect(
+      screen.getByRole('button', { name: new RegExp(`favorites: .+${longTitle.slice(-30)}`) }),
+    ).toBeTruthy();
+  });
+
   it('sizes the photo at 4:3 from the measured card width', async () => {
     await renderWithProviders(<RecipeCard recipe={recipe} onPress={jest.fn()} />);
     await fireEvent(screen.getByTestId('card-image-wrap'), 'layout', {

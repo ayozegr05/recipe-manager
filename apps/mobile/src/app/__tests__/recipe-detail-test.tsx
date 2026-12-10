@@ -1,6 +1,7 @@
 import { fireEvent, screen } from '@testing-library/react-native';
 import { StyleSheet } from 'react-native';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
+import { DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
 import RecipeDetailScreen from '../recipe/[id]';
 
 let mockParams: Record<string, string> = { id: 'gazpacho' };
@@ -16,7 +17,9 @@ describe('RecipeDetailScreen (placeholder)', () => {
 
   it('renders the recipe title, time and coming-soon badge', async () => {
     await renderWithProviders(<RecipeDetailScreen />);
-    expect(screen.getByText('Gazpacho andaluz')).toBeTruthy();
+    // The detail shows the recipe's full, untruncated title.
+    const recipe = DEMO_RECIPES.find((item) => item.id === 'gazpacho')!;
+    expect(screen.getByText(recipe.title)).toBeTruthy();
     expect(screen.getByText('Coming soon')).toBeTruthy();
   });
 
