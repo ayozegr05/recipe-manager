@@ -39,6 +39,7 @@ export const en = {
   'recipes.importCta.title': 'Import from social media',
   'recipes.importCta.body':
     'Paste a link from Instagram, Facebook or TikTok to bring a recipe straight in.',
+  'recipes.collection.title': 'Recipes',
   'recipes.count': {
     one: '%{count} recipe',
     other: '%{count} recipes',

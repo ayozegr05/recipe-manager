@@ -29,6 +29,8 @@ describe('RecipesScreen (collection)', () => {
     expect(screen.getByPlaceholderText('Search')).toBeTruthy();
     expect(screen.getByText('Import from social media')).toBeTruthy();
     expect(screen.getByText('All')).toBeTruthy();
+    // Section header: localized title + dynamic count.
+    expect(screen.getByText('Recipes')).toBeTruthy();
     expect(screen.getByText(`${DEMO_RECIPES.length} recipes`)).toBeTruthy();
   });
 

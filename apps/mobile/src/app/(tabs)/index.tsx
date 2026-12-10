@@ -76,9 +76,14 @@ export default function RecipesScreen() {
 
       <CategoryChips selected={categoryId} onSelect={setCategoryId} />
 
-      <AppText variant="caption" color="textSecondary" style={styles.count}>
-        {t('recipes.count', { count: results.length })}
-      </AppText>
+      <View style={styles.sectionHeader}>
+        <AppText variant="heading" numberOfLines={1} style={styles.sectionTitle}>
+          {t('recipes.collection.title')}
+        </AppText>
+        <AppText variant="caption" color="textSecondary" numberOfLines={1}>
+          {t('recipes.count', { count: results.length })}
+        </AppText>
+      </View>
 
       <RecipeGrid
         recipes={results}
@@ -102,5 +107,15 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: spacing.sm,
   },
-  count: { marginBottom: spacing.sm },
+  // Section header: 16 dp below the chips, 12 dp above the grid — fixed
+  // spacing regardless of the result count.
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: spacing.lg,
+    marginBottom: spacing.md,
+  },
+  // Let the title shrink before the count wraps under font scaling.
+  sectionTitle: { flexShrink: 1, marginRight: spacing.sm },
 });

@@ -36,6 +36,7 @@ export const es: Messages = {
   'recipes.importCta.title': 'Importa desde redes',
   'recipes.importCta.body':
     'Pega un enlace de Instagram, Facebook o TikTok para traer una receta directamente.',
+  'recipes.collection.title': 'Recetario',
   'recipes.count': {
     one: '%{count} receta',
     other: '%{count} recetas',
