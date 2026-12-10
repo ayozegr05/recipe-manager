@@ -115,6 +115,17 @@ and verified** — ticking a box requires code + tests, not intent.
       user-authored and imported recipe content must not be tied to the
       application's display language; store content language separately
       so a Spanish user can keep recipes in English and vice versa.
+- [ ] **Favorites hydration failure must not clobber persisted data
+      (Phase 4 persistence)** — a failed or timed-out favorites read
+      currently resolves to an empty set; once `isReady` flips, the
+      persist effect would write that empty state over previously
+      stored favorites. Real persistence must distinguish "no stored
+      data" from "read failed" and skip writes after a failed hydration.
+- [ ] **Ordering of concurrent persistence writes (Phase 4
+      persistence)** — verify ordering and final-state consistency when
+      multiple asynchronous favorites writes are outstanding (rapid
+      toggles under real storage latency); writes must settle to the
+      latest in-memory state, not resolve out of order.
 
 ## Phase 6 — Social import
 
@@ -180,11 +191,13 @@ and verified** — ticking a box requires code + tests, not intent.
       follow-ups**: npm audit state, Dependabot backlog, residual
       advisories, and override debt.
 - [ ] **Surface demo photo attribution in-app before public
-      distribution** — `assets/demo/recipes/CREDITS.json` records
-      author, source, license + link and modifications per photo. CC BY /
-      CC BY-SA assets require visible attribution (author, license,
-      license link) — e.g. a credits entry under Settings — and BY-SA
-      derivatives (the resized bundles) remain under their same license.
-      Remove or replace if the demo dataset is dropped before release.
+      distribution** — `assets/demo/recipes/CREDITS.json` and
+      `assets/demo/ingredients/CREDITS.json` record author, source,
+      license + link and modifications per photo. CC BY / CC BY-SA
+      assets require visible attribution (author, license, license
+      link) — e.g. a credits entry under Settings — and BY-SA
+      derivatives (the resized bundles) remain under their same
+      license. Remove or replace if the demo dataset is dropped before
+      release.
 - [ ] **Gate:** no unresolved critical or high-severity issues may remain
       before public distribution.
