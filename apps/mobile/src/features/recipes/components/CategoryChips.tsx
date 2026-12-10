@@ -13,6 +13,11 @@ export interface CategoryChipsProps {
 /**
  * Horizontally scrollable category filter row. Selection is by stable
  * category id — translated labels are display-only.
+ *
+ * Vertical spacing lives on the ScrollView's own margin, never as
+ * contentContainerStyle padding: the scroll frame is measured from the
+ * children, so container padding offsets the chips without growing the
+ * frame and the bottom edge gets clipped.
  */
 export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
   const { t } = useI18n();
@@ -20,6 +25,7 @@ export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
     <ScrollView
       horizontal
       showsHorizontalScrollIndicator={false}
+      style={styles.scroll}
       contentContainerStyle={styles.row}
     >
       <Chip
@@ -40,5 +46,6 @@ export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
 }
 
 const styles = StyleSheet.create({
-  row: { gap: spacing.sm, paddingVertical: spacing.sm },
+  scroll: { marginTop: spacing.sm },
+  row: { gap: spacing.sm },
 });
