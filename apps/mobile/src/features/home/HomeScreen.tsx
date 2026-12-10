@@ -16,12 +16,16 @@ export function HomeScreen() {
   useEffect(() => {
     // Abort in-flight health checks when the screen unmounts — the
     // pattern screens reuse for fetch calls (see docs/design-system).
+    // Lifecycle cancels are detected via our own signal, NOT by error
+    // name: a request timeout (FetchTimeoutError) is a real failure and
+    // must surface the error state, while an unmount abort stays silent.
     const controller = new AbortController();
     fetchHealth({ signal: controller.signal })
-      .then(() => setHealth('ok'))
-      .catch((err) => {
-        if ((err as Error).name === 'AbortError') return;
-        setHealth('error');
+      .then(() => {
+        if (!controller.signal.aborted) setHealth('ok');
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setHealth('error');
       });
     return () => controller.abort();
   }, []);

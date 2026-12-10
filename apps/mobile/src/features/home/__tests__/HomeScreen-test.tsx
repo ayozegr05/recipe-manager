@@ -1,5 +1,6 @@
 import { screen } from '@testing-library/react-native';
 import { HomeScreen } from '@/features/home/HomeScreen';
+import { FetchTimeoutError } from '@/lib/api';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 
 const VALID_HEALTH = {
@@ -50,6 +51,18 @@ describe('HomeScreen', () => {
     mockFetch({ unexpected: 'shape' });
     await renderWithProviders(<HomeScreen />);
     expect(await screen.findByText('API: unreachable')).toBeTruthy();
+  });
+
+  it('shows unreachable on request timeout — not stuck loading', async () => {
+    // Regression: a timeout surfaces as FetchTimeoutError (not AbortError),
+    // and the screen must treat it as a real failure — only lifecycle
+    // aborts (unmount) are silently ignored.
+    globalThis.fetch = jest.fn(() =>
+      Promise.reject(new FetchTimeoutError(10_000)),
+    ) as unknown as typeof fetch;
+    await renderWithProviders(<HomeScreen />);
+    expect(await screen.findByText('API: unreachable')).toBeTruthy();
+    expect(screen.queryByText('API: connecting')).toBeNull();
   });
 
   it('aborts the in-flight health request on unmount', async () => {

@@ -32,6 +32,25 @@ function apiBaseUrl(): string {
   return raw.replace(/\/+$/, '');
 }
 
+/**
+ * Rejected when the per-call timeout elapses. Deliberately NOT an
+ * AbortError: callers distinguish request timeouts (a real failure →
+ * error state) from lifecycle aborts (screen unmount → silent cancel).
+ */
+export class FetchTimeoutError extends Error {
+  override name = 'FetchTimeoutError';
+  constructor(timeoutMs: number) {
+    super(`Request timed out after ${timeoutMs} ms`);
+  }
+}
+
+/** DOMException parity for environments lacking it. */
+function abortError(): Error {
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
 export interface FetchHealthOptions {
   /** Per-call timeout; defaults to 10 s. */
   timeoutMs?: number;
@@ -42,21 +61,35 @@ export interface FetchHealthOptions {
 export async function fetchHealth(options: FetchHealthOptions = {}): Promise<HealthResponse> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal } = options;
 
+  // Already-aborted caller signals reject BEFORE invoking fetch — an
+  // already-aborted signal never fires 'abort', and issuing the request
+  // would waste a socket on a result nobody can consume.
+  if (signal?.aborted) {
+    throw abortError();
+  }
+
   // RN/Hermes has AbortController but no AbortSignal.timeout/any — compose
   // timeout + caller signal manually.
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  if (signal?.aborted) {
-    // Already-aborted signals never fire 'abort' — short-circuit now or
-    // the request would only die by timeout.
-    controller.abort();
-  } else {
-    signal?.addEventListener('abort', onExternalAbort, { once: true });
-  }
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  // The timeout rejects with FetchTimeoutError, NOT by aborting the
+  // controller alone — otherwise it surfaces as AbortError, which callers
+  // cannot tell apart from a screen-unmount cancel.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(); // release the underlying socket
+      reject(new FetchTimeoutError(timeoutMs));
+    }, timeoutMs);
+  });
 
   try {
-    const res = await fetch(`${apiBaseUrl()}/health`, { signal: controller.signal });
+    const res = await Promise.race([
+      fetch(`${apiBaseUrl()}/health`, { signal: controller.signal }),
+      timedOut,
+    ]);
     if (!res.ok) {
       throw new Error(`API responded with status ${res.status}`);
     }
