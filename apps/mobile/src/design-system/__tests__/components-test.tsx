@@ -1,7 +1,9 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { Heart } from 'lucide-react-native';
 import { useState } from 'react';
 import { Text } from 'react-native';
+import { FontsProvider } from '@/design-system/fonts';
+import { ThemeProvider } from '@/design-system/theme/ThemeProvider';
 import {
   AppText,
   Badge,
@@ -15,6 +17,7 @@ import {
   SearchInput,
   TextInput,
 } from '@/design-system/components';
+import { spacing, states } from '@/design-system/tokens';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 
 /**
@@ -32,6 +35,30 @@ describe('AppText', () => {
       : el.props.style;
     expect(style.fontSize).toBe(15);
     expect(el.props.allowFontScaling ?? true).toBe(true);
+  });
+
+  it('names the custom family only when fonts loaded — else system fallback', async () => {
+    // Without FontsProvider (fonts failed/not loaded): fontFamily is
+    // undefined → guaranteed system-font render, never a missing face.
+    await renderWithProviders(<AppText testID="a">Plain</AppText>);
+    let el = await screen.findByText('Plain');
+    let style = Array.isArray(el.props.style)
+      ? Object.assign({}, ...el.props.style.flat())
+      : el.props.style;
+    expect(style.fontFamily).toBeUndefined();
+
+    const custom = await render(
+      <FontsProvider loaded>
+        <ThemeProvider>
+          <AppText testID="b">Styled</AppText>
+        </ThemeProvider>
+      </FontsProvider>,
+    );
+    el = custom.getByTestId('b');
+    style = Array.isArray(el.props.style)
+      ? Object.assign({}, ...el.props.style.flat())
+      : el.props.style;
+    expect(style.fontFamily).toBe('Inter_400Regular');
   });
 });
 
@@ -81,6 +108,14 @@ describe('TextInput', () => {
     expect(await screen.findByText('Required')).toBeTruthy();
     expect(screen.getByText('Recipe name')).toBeTruthy();
   });
+
+  it('exposes the visible label as the input accessibility label', async () => {
+    await renderWithProviders(<TextInput label="Recipe name" testID="field" />);
+    const field = await screen.findByTestId('field');
+    expect(field.props.accessibilityLabel).toBe('Recipe name');
+    // The visible label node opts out of the a11y tree — announced once.
+    expect(screen.getByText('Recipe name').props.accessible).toBe(false);
+  });
 });
 
 describe('SearchInput', () => {
@@ -112,6 +147,23 @@ describe('SearchInput', () => {
     fireEvent.press(await screen.findByRole('button')); // clear affordance
     await waitFor(() => expect(screen.getByTestId('search').props.value).toBe(''));
   });
+
+  it('reserves trailing space for the clear affordance', async () => {
+    await renderWithProviders(<SearchInput value="x" testID="search" />);
+    const field = await screen.findByTestId('search');
+    const style = Array.isArray(field.props.style)
+      ? Object.assign({}, ...field.props.style.flat())
+      : field.props.style;
+    // Clear button (44 px) + its xs margin must never overlap typed text.
+    expect(style.paddingRight).toBeGreaterThanOrEqual(states.minTouchTarget + spacing.xs);
+  });
+
+  it('never renders a non-functional clear button', async () => {
+    // With text present but no onClear handler wired, no dead affordance.
+    await renderWithProviders(<SearchInput value="paella" testID="search" />);
+    await screen.findByTestId('search');
+    expect(screen.queryByRole('button')).toBeNull();
+  });
 });
 
 describe('Chip', () => {
@@ -119,6 +171,23 @@ describe('Chip', () => {
     await renderWithProviders(<Chip label="Mains" selected onPress={() => {}} />);
     const chip = await screen.findByRole('button');
     expect(chip.props.accessibilityState?.selected).toBe(true);
+  });
+
+  it('meets the minimum touch target and shows a visible selected indicator', async () => {
+    await renderWithProviders(<Chip label="Mains" selected onPress={() => {}} />);
+    const chip = await screen.findByRole('button');
+    const style = Array.isArray(chip.props.style)
+      ? Object.assign({}, ...chip.props.style.flat())
+      : chip.props.style;
+    expect(style.minHeight).toBeGreaterThanOrEqual(states.minTouchTarget);
+    // Selected chips carry a check glyph — state is visible without color.
+    expect(await screen.findByTestId('icon-Check')).toBeTruthy();
+  });
+
+  it('hides the selected indicator when unselected', async () => {
+    await renderWithProviders(<Chip label="Mains" onPress={() => {}} />);
+    await screen.findByRole('button');
+    expect(screen.queryByTestId('icon-Check')).toBeNull();
   });
 });
 

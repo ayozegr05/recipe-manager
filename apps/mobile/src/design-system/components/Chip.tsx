@@ -1,3 +1,4 @@
+import { Check } from 'lucide-react-native';
 import {
   Pressable,
   StyleSheet,
@@ -6,7 +7,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
-import { radii, spacing, states } from '@/design-system/tokens';
+import { iconSizes, iconStrokeWidth, radii, spacing, states } from '@/design-system/tokens';
 import { AppText } from './AppText';
 
 export interface ChipProps extends Omit<PressableProps, 'style' | 'children'> {
@@ -16,9 +17,9 @@ export interface ChipProps extends Omit<PressableProps, 'style' | 'children'> {
 }
 
 /**
- * Pill-shaped filter/select chip. Selected state uses surface +
- * primary border AND a checkable accessibility state — selection is
- * never communicated by color alone.
+ * Pill-shaped filter/select chip meeting the 44 px minimum touch
+ * target. Selected state uses a visible check indicator AND a checkable
+ * accessibility state — selection is never communicated by color alone.
  */
 export function Chip({ label, selected = false, disabled, style, ...rest }: ChipProps) {
   const { colors } = useTheme();
@@ -39,6 +40,14 @@ export function Chip({ label, selected = false, disabled, style, ...rest }: Chip
         style,
       ]}
     >
+      {selected ? (
+        <Check
+          size={iconSizes.sm}
+          strokeWidth={iconStrokeWidth}
+          color={colors.primary}
+          style={styles.check}
+        />
+      ) : null}
       <AppText variant="label" color={selected ? 'primary' : 'text'}>
         {label}
       </AppText>
@@ -48,13 +57,16 @@ export function Chip({ label, selected = false, disabled, style, ...rest }: Chip
 
 const styles = StyleSheet.create({
   base: {
-    minHeight: 36,
+    minHeight: states.minTouchTarget,
     borderRadius: radii.pill,
     borderWidth: 1,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: spacing.xs,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.xs,
     alignSelf: 'flex-start',
   },
+  check: { marginRight: -spacing.xxs },
 });

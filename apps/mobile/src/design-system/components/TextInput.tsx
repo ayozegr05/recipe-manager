@@ -28,13 +28,17 @@ export function TextInput({ label, error, style, editable, ...rest }: TextInputP
   return (
     <View style={[styles.wrapper, disabled && { opacity: states.disabledOpacity }]}>
       {label ? (
-        <AppText variant="label" color="textSecondary" style={styles.label}>
+        // The visible label is hidden from the screen reader and exposed
+        // as the input's accessibilityLabel instead — one announcement,
+        // no duplication.
+        <AppText variant="label" color="textSecondary" style={styles.label} accessible={false}>
           {label}
         </AppText>
       ) : null}
       <RNTextInput
         {...rest}
         editable={editable}
+        accessibilityLabel={rest.accessibilityLabel ?? label}
         accessibilityState={{ disabled }}
         placeholderTextColor={colors.textSecondary}
         style={[

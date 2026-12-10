@@ -1,7 +1,7 @@
 import { StyleSheet, View } from 'react-native';
 import { Search, X } from 'lucide-react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
-import { iconSizes, iconStrokeWidth, spacing } from '@/design-system/tokens';
+import { iconSizes, iconStrokeWidth, spacing, states } from '@/design-system/tokens';
 import { useI18n } from '@/i18n';
 import { IconButton } from './IconButton';
 import { TextInput, type TextInputProps } from './TextInput';
@@ -34,7 +34,7 @@ export function SearchInput({ value, onClear, ...rest }: SearchInputProps) {
         placeholder={rest.placeholder ?? t('common.search.placeholder')}
         style={styles.input}
       />
-      {value ? (
+      {value && onClear ? (
         <IconButton
           icon={X}
           size="sm"
@@ -51,6 +51,12 @@ export function SearchInput({ value, onClear, ...rest }: SearchInputProps) {
 const styles = StyleSheet.create({
   wrapper: { justifyContent: 'center' },
   leading: { position: 'absolute', left: spacing.md, zIndex: 1 },
-  input: { paddingLeft: spacing.xxxl + spacing.xs },
+  input: {
+    paddingLeft: spacing.xxxl + spacing.xs,
+    // Reserve the 44 px clear-button slot (+its xs margin) so typed text
+    // never runs underneath it — the space is kept even when no clear
+    // handler is wired, keeping layout stable.
+    paddingRight: states.minTouchTarget + spacing.xs,
+  },
   clear: { position: 'absolute', right: spacing.xs },
 });
