@@ -24,11 +24,12 @@ import {
 
 /**
  * Development-only component showcase. Guarded by __DEV__: in
- * production builds this route redirects home. It is never linked from
- * product navigation — the only entry point is a dev-only card on Home.
+ * production builds this route redirects to the collection. It is never
+ * linked from product navigation — the only entry point is the dev-only
+ * link in Settings → Developer.
  */
 export default function DesignSystemShowcase() {
-  if (!__DEV__) return <Redirect href="/" />;
+  if (!__DEV__) return <Redirect href="/(tabs)/index" />;
   return <Showcase />;
 }
 

@@ -1,0 +1,87 @@
+import { fireEvent, screen } from '@testing-library/react-native';
+import { renderWithProviders } from '@/test-utils/renderWithProviders';
+import { DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
+import RecipesScreen from '../(tabs)/index';
+
+// expo-router: the screen reads ?category= and the grid navigates via router.push.
+const mockPush = jest.fn();
+const mockNavigate = jest.fn();
+let mockRouteParams: Record<string, string> = {};
+jest.mock('expo-router', () => ({
+  router: {
+    push: (...args: unknown[]) => mockPush(...args),
+    navigate: (...args: unknown[]) => mockNavigate(...args),
+  },
+  useLocalSearchParams: () => mockRouteParams,
+}));
+
+describe('RecipesScreen (collection)', () => {
+  beforeEach(() => {
+    mockPush.mockClear();
+    mockNavigate.mockClear();
+    mockRouteParams = {};
+  });
+
+  it('renders branding, search, import CTA, chips and the full count', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    expect(screen.getByText('RecipMe')).toBeTruthy();
+    expect(screen.getByPlaceholderText('Search')).toBeTruthy();
+    expect(screen.getByText('Import from social media')).toBeTruthy();
+    expect(screen.getByText('All')).toBeTruthy();
+    expect(screen.getByText(`${DEMO_RECIPES.length} recipes`)).toBeTruthy();
+  });
+
+  it('search narrows results and the count follows', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    await fireEvent.changeText(screen.getByPlaceholderText('Search'), 'paella');
+    expect(screen.getByText('1 recipe')).toBeTruthy();
+    expect(screen.getByText('Paella valenciana')).toBeTruthy();
+    expect(screen.queryByText('Hummus')).toBeNull();
+  });
+
+  it('search matching is accent-insensitive', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    await fireEvent.changeText(screen.getByPlaceholderText('Search'), 'tiramisu');
+    expect(screen.getByText('Tiramisú')).toBeTruthy();
+  });
+
+  it('clear button restores the full collection', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    const input = screen.getByPlaceholderText('Search');
+    await fireEvent.changeText(input, 'paella');
+    await fireEvent.press(screen.getByLabelText('Cancel'));
+    expect(screen.getByText(`${DEMO_RECIPES.length} recipes`)).toBeTruthy();
+  });
+
+  it('category chip filters and "All" resets', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    await fireEvent.press(screen.getByText('Desserts'));
+    expect(screen.getByText('2 recipes')).toBeTruthy();
+    expect(screen.getByText('Tiramisú')).toBeTruthy();
+    expect(screen.queryByText('Paella valenciana')).toBeNull();
+    await fireEvent.press(screen.getByText('All'));
+    expect(screen.getByText(`${DEMO_RECIPES.length} recipes`)).toBeTruthy();
+  });
+
+  it('applies the ?category= param from the categories screen', async () => {
+    mockRouteParams = { category: 'tapas' };
+    await renderWithProviders(<RecipesScreen />);
+    expect(screen.getByText('3 recipes')).toBeTruthy();
+    expect(screen.getByText('Hummus')).toBeTruthy();
+  });
+
+  it('shows the no-results state for unmatched queries', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    await fireEvent.changeText(screen.getByPlaceholderText('Search'), 'sushi');
+    expect(screen.getByText('No matches')).toBeTruthy();
+  });
+
+  it('card press pushes the recipe detail route', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    await fireEvent.press(screen.getByRole('button', { name: 'Paella valenciana' }));
+    expect(mockPush).toHaveBeenCalledWith({
+      pathname: '/recipe/[id]',
+      params: { id: 'paella-valenciana' },
+    });
+  });
+});

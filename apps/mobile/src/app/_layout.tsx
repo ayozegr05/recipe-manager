@@ -17,10 +17,12 @@ import { Lora_500Medium, Lora_600SemiBold } from '@expo-google-fonts/lora';
 import { FontsProvider } from '@/design-system/fonts';
 import { ThemeProvider, useTheme } from '@/design-system/theme/ThemeProvider';
 import { I18nProvider, useI18n } from '@/i18n';
+import { FavoritesProvider, useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 
 function RootShell() {
   const { colors, mode, isReady: themeReady } = useTheme();
   const { isReady: i18nReady, t } = useI18n();
+  const { isReady: favoritesReady } = useFavorites();
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular,
     Inter_500Medium,
@@ -32,7 +34,7 @@ function RootShell() {
 
   // Resilient startup: a font-loading failure degrades to system fonts
   // (AppText falls back gracefully) instead of blocking the app.
-  const ready = themeReady && i18nReady && (fontsLoaded || fontError != null);
+  const ready = themeReady && i18nReady && favoritesReady && (fontsLoaded || fontError != null);
   if (!ready) return null;
 
   const navBase = mode === 'dark' ? DarkTheme : DefaultTheme;
@@ -60,7 +62,8 @@ function RootShell() {
             contentStyle: { backgroundColor: colors.background },
           }}
         >
-          <Stack.Screen name="index" options={{ title: t('app.name') }} />
+          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+          <Stack.Screen name="recipe/[id]" options={{ title: t('recipeDetail.title') }} />
           <Stack.Screen
             name="dev/design-system"
             options={{ title: t('dev.showcase.title'), presentation: 'modal' }}
@@ -75,7 +78,9 @@ export default function RootLayout() {
   return (
     <ThemeProvider>
       <I18nProvider>
-        <RootShell />
+        <FavoritesProvider>
+          <RootShell />
+        </FavoritesProvider>
       </I18nProvider>
     </ThemeProvider>
   );
