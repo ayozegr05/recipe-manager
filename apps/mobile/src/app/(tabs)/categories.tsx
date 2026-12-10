@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { router } from 'expo-router';
+import { router, type Href } from 'expo-router';
 import { useI18n } from '@/i18n';
 import { spacing } from '@/design-system/tokens';
 import { AppText, Badge, Card, Screen } from '@/design-system/components';
@@ -29,7 +29,11 @@ export default function CategoriesScreen() {
         {RECIPE_CATEGORIES.map((id) => (
           <Card
             key={id}
-            onPress={() => router.navigate({ pathname: '/(tabs)/index', params: { category: id } })}
+            // The group-qualified pathname (/(tabs)/index) resolves to the
+            // URL "/index", which matches nothing — the tab index only
+            // matches "/" (verified against expo-router's getStateFromPath).
+            // Typed routes don't emit bare "/", hence the cast.
+            onPress={() => router.navigate(`/?category=${id}` as Href)}
             accessibilityLabel={t(CATEGORY_LABEL_KEYS[id] as MessageKey)}
           >
             <View style={styles.row}>

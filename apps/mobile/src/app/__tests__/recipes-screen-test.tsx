@@ -70,6 +70,13 @@ describe('RecipesScreen (collection)', () => {
     expect(screen.getByText('Hummus')).toBeTruthy();
   });
 
+  it('ignores invalid category params instead of breaking', async () => {
+    mockRouteParams = { category: 'not-a-category' };
+    await renderWithProviders(<RecipesScreen />);
+    // Full collection is shown; no filter is applied.
+    expect(screen.getByText(`${DEMO_RECIPES.length} recipes`)).toBeTruthy();
+  });
+
   it('shows the no-results state for unmatched queries', async () => {
     await renderWithProviders(<RecipesScreen />);
     await fireEvent.changeText(screen.getByPlaceholderText('Search'), 'sushi');
