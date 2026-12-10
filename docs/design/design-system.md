@@ -53,8 +53,12 @@ applies semantic colors, syncs the native root background via
 `userInterfaceStyle` is `"automatic"` in app.json.
 
 **Startup resilience:** first paint is gated until fonts + preferences
-resolve. Font-load failures degrade to system fonts; storage failures
-degrade to `system` — the app never hangs on a bad disk.
+resolve. Font-load failures degrade to system fonts — `FontsProvider`
+reports `loaded` and `AppText` only names custom families when they
+actually loaded (never requests missing faces). Storage failures
+degrade to `system`/`auto`, and preference reads are **time-bounded**
+(2 s via `withTimeout`) — a hung `AsyncStorage` read cannot freeze the
+gate either.
 
 **Flash limitation:** with Expo Go the OS window may show the system
 color briefly before JS runs. A persisted-dark user on a light system
@@ -104,8 +108,14 @@ Modal/bottom-sheet: **deferred** — added in the phase that first needs it.
 
 Screens that fetch create an `AbortController` in `useEffect` and abort
 it in cleanup (`HomeScreen` demonstrates it). `fetchHealth` accepts
-`signal` and **short-circuits already-aborted signals** — pass the
-controller's signal; never fetch without it. Covered by regression tests.
+`signal`, **short-circuits already-aborted signals before invoking
+fetch**, and applies a per-call timeout that rejects with
+`FetchTimeoutError` — deliberately distinct from `AbortError`, so a
+timeout surfaces the error state while a lifecycle abort stays silent.
+Screens must key off **their own signal** (`controller.signal.aborted`)
+to decide whether to ignore a rejection — never the error's `name`.
+Pass the controller's signal; never fetch without it. Covered by
+regression tests.
 
 ## Dev showcase
 

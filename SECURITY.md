@@ -61,6 +61,39 @@ files — a correctness issue, not a data-exposure issue in this
 project. Accept until `jest-expo`/`@react-native/jest-preset` ships on
 a newer major.
 
+---
+
+**GHSA-4x64-245j-54h4, GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff**
+(all moderate) — `css-what@6.2.2` (CSS selector parser), reached via
+`react-native-svg@15.16.0 → css-select@5.2.2`. Reviewed on
+2026-12-10:
+
+- **Affected/patched versions:** `css-what` 2.0.0–8.0.0 → patched in
+  `8.1.0`; `css-select` 2.1.0–6.0.0 → patched in `7.0.0`. However
+  `react-native-svg@15.16.x` declares `css-select@^5.1.0`, so **no
+  compatible fix exists today** — bumping would require an unsupported
+  major override of a native-rendering dependency.
+- **Bundle inclusion:** `react-native-svg` re-exports `SvgCss` /
+  `SvgWithCss` / `WithLocalSvg` from its main entry
+  (`ReactNativeSVG.js → deprecated → css/css.js`), so `css-select` and
+  `css-what` are statically reachable and ship in the Android bundle.
+- **Reachable input paths: none.** All three advisories require
+  attacker-controlled CSS input (nested/malformed selectors or AST
+  serialization). RecipMe never parses external CSS: lucide icons are
+  static component trees (`Path`/`G` elements, no `css` prop, no
+  `SvgCss`, no `<Style>`). There is no runtime entry point feeding
+  user input to the parser.
+- **Accepted residual risk:** the vulnerable code is bundled but dead
+  in practice — DoS (stack exhaustion) or selector injection would need
+  a call site we do not expose. Risk becomes real only if a future
+  feature feeds externally supplied SVG/CSS to `react-native-svg`'s
+  CSS machinery.
+- **Reassessment triggers:** (a) `react-native-svg` releases a version
+  declaring `css-select@>=7` — apply via `npx expo install` and drop
+  this entry; (b) **before any feature parses externally supplied
+  SVG/CSS** (e.g. imported recipe images, user-provided markup),
+  re-evaluate this advisory first; (c) Phase 10 dependency audit.
+
 ### Review schedule
 
 - **Weekly:** Dependabot (npm) opens grouped PRs — see
