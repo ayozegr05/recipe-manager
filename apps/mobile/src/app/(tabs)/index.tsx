@@ -84,6 +84,7 @@ export default function RecipesScreen() {
         recipes={results}
         emptyTitle={hasActiveFilter ? t('recipes.noResults.title') : t('recipes.empty.title')}
         emptyMessage={hasActiveFilter ? t('recipes.noResults.body') : t('recipes.empty.body')}
+        listResetKey={`${categoryId ?? 'all'}|${query}`}
       />
     </Screen>
   );

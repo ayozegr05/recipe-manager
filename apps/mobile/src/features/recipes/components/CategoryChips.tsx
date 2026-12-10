@@ -14,10 +14,13 @@ export interface CategoryChipsProps {
  * Horizontally scrollable category filter row. Selection is by stable
  * category id — translated labels are display-only.
  *
- * Vertical spacing lives on the ScrollView's own margin, never as
- * contentContainerStyle padding: the scroll frame is measured from the
- * children, so container padding offsets the chips without growing the
- * frame and the bottom edge gets clipped.
+ * The row must NOT participate in the screen's flex distribution:
+ * inside a `flex: 1` column the ScrollView shrinks when the list below
+ * demands space (clipping the chips) and grows when results are few
+ * (leaving a gap between chips and the count). `flexGrow: 0` +
+ * `flexShrink: 0` pins it to its content height — the chip row — so
+ * leftover space always lands below the last result. Vertical spacing
+ * lives on the ScrollView's own margin, not on container padding.
  */
 export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
   const { t } = useI18n();
@@ -27,6 +30,7 @@ export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
       showsHorizontalScrollIndicator={false}
       style={styles.scroll}
       contentContainerStyle={styles.row}
+      testID="category-chips"
     >
       <Chip
         label={t('categories.all')}
@@ -46,6 +50,6 @@ export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
 }
 
 const styles = StyleSheet.create({
-  scroll: { marginTop: spacing.sm },
+  scroll: { flexGrow: 0, flexShrink: 0, marginTop: spacing.sm },
   row: { gap: spacing.sm },
 });

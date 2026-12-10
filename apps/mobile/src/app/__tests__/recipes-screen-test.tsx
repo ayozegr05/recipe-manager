@@ -1,4 +1,5 @@
-import { fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen } from '@testing-library/react-native';
+import { StyleSheet } from 'react-native';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
 import RecipesScreen from '../(tabs)/index';
@@ -90,5 +91,28 @@ describe('RecipesScreen (collection)', () => {
       pathname: '/recipe/[id]',
       params: { id: 'paella-valenciana' },
     });
+  });
+
+  it('pins the chips row out of the screen flex distribution', async () => {
+    await renderWithProviders(<RecipesScreen />);
+    // Regression: the ScrollView must not shrink (clip) or grow (gap)
+    // with the result count — its height is its own content.
+    const style = StyleSheet.flatten(screen.getByTestId('category-chips').props.style);
+    expect(style.flexGrow).toBe(0);
+    expect(style.flexShrink).toBe(0);
+  });
+
+  it('re-applies the filter when the category param changes again', async () => {
+    mockRouteParams = { category: 'tapas' };
+    const { rerender } = await renderWithProviders(<RecipesScreen />);
+    expect(screen.getByText('3 recipes')).toBeTruthy();
+    // A second pick from the categories screen replaces the filter.
+    mockRouteParams = { category: 'desserts' };
+    await act(async () => {
+      rerender(<RecipesScreen />);
+    });
+    expect(screen.getByText('2 recipes')).toBeTruthy();
+    expect(screen.getByText('Tiramisú')).toBeTruthy();
+    expect(screen.queryByText('Hummus')).toBeNull();
   });
 });
