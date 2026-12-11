@@ -11,9 +11,11 @@ import type { DemoRecipe } from '../data/demo-recipes';
 type IconComponent = ComponentType<SvgProps & { size?: number; strokeWidth?: number }>;
 
 /**
- * Time + difficulty facts under the hero — icon-labeled rows, all
- * localized. Cook time only renders when the recipe has one; times are
- * never scaled by the serving multiplier.
+ * Time + difficulty facts under the hero — equal-width centered columns
+ * (icon, label, value stacked). Four items fill the row as quarters on
+ * wide layouts and wrap to a 2×2 grid when narrow or font-scaled;
+ * three items (no cook time) split the width in thirds. Times are never
+ * scaled by the serving multiplier.
  */
 export function RecipeMetadata({ recipe }: { recipe: DemoRecipe }) {
   const { colors } = useTheme();
@@ -55,12 +57,12 @@ export function RecipeMetadata({ recipe }: { recipe: DemoRecipe }) {
       {items.map((item) => (
         <View key={item.testID} style={styles.item} testID={item.testID}>
           <item.icon size={iconSizes.md} strokeWidth={iconStrokeWidth} color={colors.primary} />
-          <View style={styles.itemText}>
-            <AppText variant="caption" color="textSecondary">
-              {item.label}
-            </AppText>
-            <AppText variant="label">{item.value}</AppText>
-          </View>
+          <AppText variant="caption" color="textSecondary" style={styles.itemLabel}>
+            {item.label}
+          </AppText>
+          <AppText variant="label" style={styles.itemValue}>
+            {item.value}
+          </AppText>
         </View>
       ))}
     </View>
@@ -71,9 +73,17 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    columnGap: spacing.xl,
-    rowGap: spacing.md,
+    rowGap: spacing.lg,
   },
-  item: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  itemText: { gap: 0 },
+  item: {
+    flexGrow: 1,
+    // minWidth forces a 2×2 grid for four items on phone widths while
+    // equal basis+grow keep every column the same size.
+    flexBasis: 90,
+    minWidth: 90,
+    alignItems: 'center',
+    gap: spacing.xxs,
+  },
+  itemLabel: { textAlign: 'center' },
+  itemValue: { textAlign: 'center' },
 });
