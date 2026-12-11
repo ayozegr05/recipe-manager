@@ -97,4 +97,44 @@ describe('formatQuantity', () => {
     // 6 eggs at 4 servings → 3 servings → 4.5 eggs.
     expect(formatQuantity(scaleQuantity(6, 3, 4)!, 'en')).toBe('4.5');
   });
+
+  it('renders exact fraction glyphs for discrete culinary units', () => {
+    expect(formatQuantity(0.25, 'en', 'unit')).toBe('¼');
+    expect(formatQuantity(0.5, 'en', 'tbsp')).toBe('½');
+    expect(formatQuantity(0.75, 'en', 'cup')).toBe('¾');
+    expect(formatQuantity(1.5, 'en', 'unit')).toBe('1½');
+    expect(formatQuantity(2.25, 'en', 'tsp')).toBe('2¼');
+  });
+
+  it('supports common thirds when mathematically exact', () => {
+    expect(formatQuantity(1 / 3, 'en', 'unit')).toBe('⅓');
+    expect(formatQuantity(2 / 3, 'en', 'unit')).toBe('⅔');
+    expect(formatQuantity(4 / 3, 'en', 'unit')).toBe('1⅓');
+  });
+
+  it('falls back to decimals for non-exact discrete quantities', () => {
+    // 0.4 is not a common fraction — decimal, not an approximated glyph.
+    expect(formatQuantity(0.4, 'en', 'unit')).toBe('0.4');
+    expect(formatQuantity(1.6, 'en', 'unit')).toBe('1.6');
+  });
+
+  it('keeps weights and volumes decimal even on exact fractions', () => {
+    // 0.5 kg must not render as "½ kg" — metric stays numeric.
+    expect(formatQuantity(0.5, 'en', 'kg')).toBe('0.5');
+    expect(formatQuantity(0.5, 'es', 'kg')).toBe('0,5');
+    expect(formatQuantity(0.75, 'en', 'l')).toBe('0.75');
+  });
+
+  it('never renders a small positive quantity as zero', () => {
+    expect(formatQuantity(0.04, 'en')).toBe('0.04');
+    expect(formatQuantity(0.04, 'es')).toBe('0,04');
+  });
+
+  it('restores exact base quantities after scaling out and back', () => {
+    // 4→12→4 servings on 60 ml: always recomputed from base — no drift.
+    scaleQuantity(60, 12, 4);
+    scaleQuantity(60, 7, 4);
+    expect(scaleQuantity(60, 4, 4)).toBe(60);
+    expect(formatQuantity(scaleQuantity(60, 4, 4)!, 'en', 'ml')).toBe('60');
+  });
 });

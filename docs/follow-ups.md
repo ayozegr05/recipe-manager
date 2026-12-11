@@ -115,6 +115,9 @@ and verified** — ticking a box requires code + tests, not intent.
       user-authored and imported recipe content must not be tied to the
       application's display language; store content language separately
       so a Spanish user can keep recipes in English and vice versa.
+- [ ] **User-preferred serving count (Phase 5)** — optionally scale
+      recipes to a preferred number of servings on opening, while
+      preserving their original serving count and base quantities.
 - [ ] **Favorites hydration failure must not clobber persisted data
       (Phase 4 persistence)** — a failed or timed-out favorites read
       currently resolves to an empty set; once `isReady` flips, the

@@ -1,4 +1,4 @@
-import { act, fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen, within } from '@testing-library/react-native';
 import { StyleSheet } from 'react-native';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
@@ -35,6 +35,11 @@ describe('RecipeDetailScreen', () => {
     expect(screen.queryByTestId('meta-cook')).toBeNull();
     // Full title is not truncated on the detail screen.
     expect(screen.getByTestId('detail-title').props.numberOfLines).toBeUndefined();
+    // Metadata distributes in equal-width columns.
+    const widths = ['meta-prep', 'meta-total', 'meta-difficulty'].map(
+      (id) => StyleSheet.flatten(screen.getByTestId(id).props.style).flexBasis,
+    );
+    expect(new Set(widths).size).toBe(1);
   });
 
   it('renders the cook-time row when the recipe has one', async () => {
@@ -109,10 +114,38 @@ describe('RecipeDetailScreen', () => {
     expect(screen.getByTestId('ingredients-progress').props.children).toBe(
       `1 of ${gazpacho.ingredients.length}`,
     );
+    expect(screen.getByTestId('ingredients-progressbar').props.accessibilityValue?.now).toBe(
+      Math.round((1 / gazpacho.ingredients.length) * 100),
+    );
     await fireEvent.press(screen.getByTestId('ingredients-reset'));
     expect(screen.getByTestId('ingredients-progress').props.children).toBe(
       `0 of ${gazpacho.ingredients.length}`,
     );
+    expect(screen.getByTestId('ingredients-progressbar').props.accessibilityValue?.now).toBe(0);
+  });
+
+  it('strikes through the prepared ingredient name AND quantity', async () => {
+    await renderWithProviders(<RecipeDetailScreen />);
+    const entry = gazpacho.ingredients[0];
+    await fireEvent.press(screen.getByTestId(`ingredient-${entry.id}`));
+    const nameStyle = StyleSheet.flatten(
+      screen.getByTestId(`ingredient-${entry.id}-name`).props.style,
+    );
+    const qtyStyle = StyleSheet.flatten(
+      screen.getByTestId(`ingredient-${entry.id}-qty`).props.style,
+    );
+    expect(nameStyle.textDecorationLine).toBe('line-through');
+    expect(qtyStyle.textDecorationLine).toBe('line-through');
+  });
+
+  it('renders exact fraction glyphs for discrete units', async () => {
+    await renderWithProviders(<RecipeDetailScreen />);
+    // Cucumber 0.5 unit at base servings → "½"; bell pepper 0.5 → "½".
+    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('½');
+    await fireEvent.press(screen.getByTestId('serving-increment'));
+    await fireEvent.press(screen.getByTestId('serving-increment'));
+    // 6 servings → 0.5 × 6/4 = 0.75 → "¾".
+    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('¾');
   });
 
   it('keeps checked ingredients when servings change', async () => {
@@ -129,13 +162,22 @@ describe('RecipeDetailScreen', () => {
     await renderWithProviders(<RecipeDetailScreen />);
     const steps = gazpacho.steps;
     expect(screen.queryByTestId('steps-all-done')).toBeNull();
+    // Localized affordance hint + progress bar are present.
+    expect(screen.getByText('Tap each step to mark it as completed')).toBeTruthy();
+    expect(screen.getByTestId('steps-progressbar').props.accessibilityValue?.now).toBe(0);
     // Non-rigid order: complete the LAST step first.
-    await fireEvent.press(screen.getByTestId(`step-${steps[steps.length - 1].id}`));
+    const last = steps[steps.length - 1];
+    await fireEvent.press(screen.getByTestId(`step-${last.id}`));
     expect(screen.getByTestId('steps-progress').props.children).toBe(`1 of ${steps.length}`);
+    // Number stays visible and an explicit checkbox marks completion.
+    const lastRow = screen.getByTestId(`step-${last.id}`);
+    expect(within(lastRow).getByText(String(steps.length))).toBeTruthy();
+    expect(screen.getByTestId(`step-${last.id}-check`)).toBeTruthy();
     for (const step of steps.slice(0, -1)) {
       await fireEvent.press(screen.getByTestId(`step-${step.id}`));
     }
     expect(screen.getByTestId('steps-all-done')).toBeTruthy();
+    expect(screen.getByTestId('steps-progressbar').props.accessibilityValue?.now).toBe(100);
     await fireEvent.press(screen.getByTestId('steps-reset'));
     expect(screen.queryByTestId('steps-all-done')).toBeNull();
     expect(screen.getByTestId('steps-progress').props.children).toBe(`0 of ${steps.length}`);
