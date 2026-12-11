@@ -1,3 +1,5 @@
+import type { MeasurementUnit } from '@recipe-manager/shared';
+
 /**
  * Pure quantity scaling + formatting for the serving adjuster.
  * All math runs against the recipe's BASE quantities — never against an
@@ -9,6 +11,7 @@
 export const MIN_SERVINGS = 1;
 export const MAX_SERVINGS = 12;
 
+/** Serving bounds for the demo experience. */
 export function clampServings(value: number): number {
   if (!Number.isFinite(value)) return MIN_SERVINGS;
   return Math.min(MAX_SERVINGS, Math.max(MIN_SERVINGS, Math.round(value)));
@@ -31,14 +34,13 @@ export function scaleQuantity(
   }
   const scaled = (baseQuantity * selectedServings) / baseServings;
   if (!Number.isFinite(scaled) || scaled <= 0) return undefined;
-  // Avoid -0 and floating-point noise (e.g. 0.30000000000000004).
-  return scaled === 0 ? 0 : scaled;
+  return scaled;
 }
 
 /**
  * Round a scaled quantity for display: integers and simple fractions
  * stay exact (0.5, 0.25, 0.75, thirds…), everything else goes to one
- * decimal. Never returns NaN/Infinity/negative/zero.
+ * decimal. Never returns NaN/Infinity/negative.
  */
 export function displayQuantity(scaled: number): number {
   if (!Number.isFinite(scaled) || scaled <= 0) return 0;
@@ -48,13 +50,53 @@ export function displayQuantity(scaled: number): number {
   return Math.round(scaled * 10) / 10;
 }
 
+/** Discrete culinary units that read naturally as fractions (eggs, spoons, cups). */
+const FRACTIONABLE_UNITS: ReadonlySet<string> = new Set(['unit', 'tsp', 'tbsp', 'cup', 'pinch']);
+
+/** Exact fraction glyphs — matched with a tight epsilon, never approximated. */
+const FRACTION_GLYPHS: ReadonlyArray<readonly [number, string]> = [
+  [0.25, '¼'],
+  [1 / 3, '⅓'],
+  [0.5, '½'],
+  [2 / 3, '⅔'],
+  [0.75, '¾'],
+];
+
+const FRACTION_EPSILON = 1e-6;
+
 /**
- * Format a quantity for the active locale. Fractions render as decimals
- * under the locale's decimal separator (Intl handles grouping + symbol).
- * Values are already display-rounded via displayQuantity.
+ * Cook-style fraction rendering — only when the scaled value lands
+ * exactly on a common fraction (quarters, thirds). Anything else falls
+ * back to decimals; we never show an approximation as an exact glyph.
  */
-export function formatQuantity(scaled: number, locale: string): string {
+function formatFraction(scaled: number): string | undefined {
+  const integer = Math.floor(scaled);
+  const fraction = scaled - integer;
+  for (const [value, glyph] of FRACTION_GLYPHS) {
+    if (Math.abs(fraction - value) < FRACTION_EPSILON) {
+      return integer > 0 ? `${integer}${glyph}` : glyph;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Format a quantity for the active locale. Discrete culinary units
+ * (unit/tsp/tbsp/cup/pinch) prefer exact fraction glyphs (¼, ½, ⅓…);
+ * weights and volumes (g/ml…) keep locale-aware decimals via Intl.
+ * A positive quantity never renders as zero — tiny values fall back to
+ * two decimals.
+ */
+export function formatQuantity(scaled: number, locale: string, unit?: MeasurementUnit): string {
+  if (!Number.isFinite(scaled) || scaled <= 0) return '0';
+  if (unit && FRACTIONABLE_UNITS.has(unit)) {
+    const fraction = formatFraction(scaled);
+    if (fraction) return fraction;
+  }
   const display = displayQuantity(scaled);
-  if (!Number.isFinite(display) || display <= 0) return '0';
-  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(display);
+  if (display > 0) {
+    return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(display);
+  }
+  // Positive but below one-decimal rounding — keep it visible.
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(scaled);
 }

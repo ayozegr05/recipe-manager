@@ -61,7 +61,7 @@ export function IngredientRow({
   } else if (entry.quantity != null) {
     const scaled = scaleQuantity(entry.quantity, servings, baseServings);
     if (scaled != null) {
-      const formatted = formatQuantity(scaled, locale);
+      const formatted = formatQuantity(scaled, locale, entry.unit);
       // 'unit' = countable pieces — number + name alone ("4 huevos").
       const unitLabel = entry.unit && entry.unit !== 'unit' ? t(UNIT_LABEL_KEYS[entry.unit]) : '';
       quantityText = unitLabel ? `${formatted} ${unitLabel}` : formatted;
@@ -111,11 +111,17 @@ export function IngredientRow({
           variant="body"
           color={prepared ? 'textSecondary' : 'text'}
           style={prepared && styles.preparedText}
+          testID={`ingredient-${entry.id}-name`}
         >
           {name}
         </AppText>
         {(quantityText || entry.note) && (
-          <AppText variant="caption" color="textSecondary">
+          <AppText
+            variant="caption"
+            color="textSecondary"
+            style={prepared && styles.preparedText}
+            testID={`ingredient-${entry.id}-qty`}
+          >
             {[quantityText, entry.note].filter(Boolean).join(' · ')}
           </AppText>
         )}
