@@ -81,6 +81,7 @@ export const en = {
   'recipeDetail.difficulty.hard': 'Hard',
   'recipeDetail.ingredients': 'Ingredients',
   'recipeDetail.steps': 'Preparation',
+  'recipeDetail.stepsHint': 'Tap each step to mark it as completed',
   'recipeDetail.progress': '%{done} of %{total}',
   'recipeDetail.reset': 'Reset',
   'recipeDetail.allDone': 'All steps complete — enjoy your meal!',

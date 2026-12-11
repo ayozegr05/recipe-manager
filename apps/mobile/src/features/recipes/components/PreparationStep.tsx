@@ -1,7 +1,7 @@
 import { Pressable, StyleSheet, View } from 'react-native';
-import { Check } from 'lucide-react-native';
+import { CheckSquare, Square } from 'lucide-react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
-import { iconSizes, iconStrokeWidth, spacing, states } from '@/design-system/tokens';
+import { iconSizes, iconStrokeWidth, radii, spacing, states } from '@/design-system/tokens';
 import { AppText } from '@/design-system/components';
 import { useI18n } from '@/i18n';
 import type { RecipeStep } from '../data/demo-recipes';
@@ -17,14 +17,16 @@ export interface PreparationStepProps {
 }
 
 /**
- * Ordered instruction row with a numbered badge that doubles as the
- * completion indicator — done steps swap the number for a check and dim
- * the text (shape + tone, not color alone). The whole row toggles, so
- * the target is comfortably above 44 px; order is never enforced.
+ * Ordered instruction card — the whole card toggles (checkbox role).
+ * The step NUMBER stays put on the left at all times; completion is
+ * communicated by the explicit checkbox on the right plus a moderate
+ * surface/border shift, so instructions stay fully readable — they are
+ * never struck through. Order is never enforced.
  */
 export function PreparationStep({ step, index, done, onToggle }: PreparationStepProps) {
   const { colors } = useTheme();
   const { t } = useI18n();
+  const CheckIcon = done ? CheckSquare : Square;
 
   return (
     <Pressable
@@ -34,7 +36,11 @@ export function PreparationStep({ step, index, done, onToggle }: PreparationStep
       onPress={() => onToggle(step.id)}
       style={({ pressed }) => [
         styles.row,
-        { minHeight: states.minTouchTarget },
+        {
+          borderColor: done ? colors.primary : colors.border,
+          backgroundColor: done ? colors.surfaceSecondary : colors.surface,
+          minHeight: states.minTouchTarget,
+        },
         pressed && { opacity: states.pressedOpacity },
       ]}
       testID={`step-${step.id}`}
@@ -42,19 +48,17 @@ export function PreparationStep({ step, index, done, onToggle }: PreparationStep
       <View
         style={[
           styles.badge,
-          {
-            borderRadius: BADGE / 2,
-            backgroundColor: done ? colors.primary : colors.surfaceSecondary,
-          },
+          { borderRadius: BADGE / 2, backgroundColor: colors.surfaceSecondary },
+          done && { backgroundColor: colors.primary },
         ]}
       >
-        {done ? (
-          <Check size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={colors.onPrimary} />
-        ) : (
-          <AppText variant="label" color="textSecondary" style={styles.badgeText}>
-            {index + 1}
-          </AppText>
-        )}
+        <AppText
+          variant="label"
+          color={done ? 'onPrimary' : 'textSecondary'}
+          style={styles.badgeText}
+        >
+          {index + 1}
+        </AppText>
       </View>
       <View style={styles.textBlock}>
         {step.heading && (
@@ -66,6 +70,13 @@ export function PreparationStep({ step, index, done, onToggle }: PreparationStep
           {step.text}
         </AppText>
       </View>
+      <View style={styles.check} testID={`step-${step.id}-check`}>
+        <CheckIcon
+          size={iconSizes.lg}
+          strokeWidth={iconStrokeWidth}
+          color={done ? colors.primary : colors.textSecondary}
+        />
+      </View>
     </Pressable>
   );
 }
@@ -74,8 +85,11 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     gap: spacing.md,
-    paddingVertical: spacing.sm,
+    padding: spacing.md,
     alignItems: 'flex-start',
+    borderWidth: 1,
+    borderRadius: radii.lg,
+    marginVertical: spacing.xs,
   },
   badge: {
     width: BADGE,
@@ -86,4 +100,5 @@ const styles = StyleSheet.create({
   },
   badgeText: { textAlign: 'center' },
   textBlock: { flex: 1, gap: 2 },
+  check: { alignSelf: 'center' },
 });

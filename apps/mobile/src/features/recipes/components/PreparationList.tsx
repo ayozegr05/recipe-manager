@@ -2,7 +2,7 @@ import { StyleSheet, View } from 'react-native';
 import { PartyPopper, RotateCcw } from 'lucide-react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, radii, spacing } from '@/design-system/tokens';
-import { AppText, IconButton } from '@/design-system/components';
+import { AppText, IconButton, ProgressBar } from '@/design-system/components';
 import { useI18n } from '@/i18n';
 import type { RecipeStep } from '../data/demo-recipes';
 import { PreparationStep } from './PreparationStep';
@@ -44,6 +44,10 @@ export function PreparationList({ steps, doneStepIds, onToggle, onReset }: Prepa
           />
         </View>
       </View>
+      <AppText variant="caption" color="textSecondary" testID="steps-hint">
+        {t('recipeDetail.stepsHint')}
+      </AppText>
+      <ProgressBar value={done} total={steps.length} testID="steps-progressbar" />
       <View style={[styles.list, { borderTopColor: colors.border }]}>
         {steps.map((step, index) => (
           <PreparationStep

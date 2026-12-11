@@ -78,6 +78,7 @@ export const es: Messages = {
   'recipeDetail.difficulty.hard': 'Difícil',
   'recipeDetail.ingredients': 'Ingredientes',
   'recipeDetail.steps': 'Preparación',
+  'recipeDetail.stepsHint': 'Pulsa cada paso para marcarlo como completado',
   'recipeDetail.progress': '%{done} de %{total}',
   'recipeDetail.reset': 'Reiniciar',
   'recipeDetail.allDone': '¡Todos los pasos completos — buen provecho!',

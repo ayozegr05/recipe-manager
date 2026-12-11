@@ -2,7 +2,7 @@ import { StyleSheet, View } from 'react-native';
 import { RotateCcw } from 'lucide-react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { spacing } from '@/design-system/tokens';
-import { AppText, IconButton } from '@/design-system/components';
+import { AppText, IconButton, ProgressBar } from '@/design-system/components';
 import { useI18n } from '@/i18n';
 import type { RecipeIngredient } from '../data/demo-recipes';
 import { IngredientRow } from './IngredientRow';
@@ -56,6 +56,7 @@ export function IngredientList({
           />
         </View>
       </View>
+      <ProgressBar value={done} total={ingredients.length} testID="ingredients-progressbar" />
       <View style={[styles.list, { borderTopColor: colors.border }]}>
         {ingredients.map((entry) => (
           <IngredientRow
