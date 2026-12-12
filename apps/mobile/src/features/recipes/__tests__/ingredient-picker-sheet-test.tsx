@@ -205,7 +205,7 @@ describe('IngredientPickerSheet — piece-noun units', () => {
     await pickCatalog('garlic');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
     const option = screen.getByTestId('ingredient-sheet-unit-option-unit');
-    expect(option).toHaveTextContent('cloves');
+    expect(option).toHaveTextContent('Cloves');
   });
 
   it('keeps the generic unit label for ingredients without a piece noun', async () => {
@@ -214,7 +214,19 @@ describe('IngredientPickerSheet — piece-noun units', () => {
     await pickCatalog('rice');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
     const option = screen.getByTestId('ingredient-sheet-unit-option-unit');
-    expect(option).toHaveTextContent('units');
+    expect(option).toHaveTextContent('Units');
+  });
+});
+
+describe('IngredientPickerSheet — unit field text', () => {
+  it('prompts to select a unit until one is chosen, then mirrors the option label', async () => {
+    await renderSheet();
+    await pickCatalog('salt');
+    // No unit yet — the field must prompt, not show a unit name.
+    expect(screen.getByTestId('ingredient-sheet-unit-value')).toHaveTextContent('Select a unit');
+    await setUnit('unit');
+    // The field text equals the active option's label ("Units").
+    expect(screen.getByTestId('ingredient-sheet-unit-value')).toHaveTextContent('Units');
   });
 });
 

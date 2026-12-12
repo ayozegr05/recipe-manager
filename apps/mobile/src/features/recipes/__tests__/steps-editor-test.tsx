@@ -49,11 +49,18 @@ describe('StepsEditor', () => {
     expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Picar');
   });
 
-  it('adds a step with a fresh stable id', async () => {
+  it('adds a step with a fresh stable id and autofocuses its field', async () => {
     await renderWithProviders(<Harness initial={twoSteps} />);
     await fireEvent.press(screen.getByTestId('steps-editor-add'));
     expect(screen.getByTestId('steps-editor-num-2')).toHaveTextContent('Step 3');
-    expect(screen.getByTestId('steps-editor-text-2')).toBeTruthy();
+    const input = screen.getByTestId('steps-editor-text-2');
+    // autoFocus opens/keeps the keyboard and reveal() scrolls the new
+    // card into view — no manual scroll needed after tapping add.
+    expect(input).toHaveProp('autoFocus', true);
+    await fireEvent(input, 'focus');
+    // Focusing consumed the flag — other rows never take it.
+    expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('autoFocus', false);
+    expect(screen.getByTestId('steps-editor-text-2')).toHaveProp('autoFocus', false);
   });
 
   it('removes a step and renumbers', async () => {

@@ -460,6 +460,27 @@ describe('RecipeFormScreen — photos', () => {
     // Cover still follows the photo id, not the position.
     expect(coverUri()).toMatch(/a\.jpg$/);
   });
+
+  it('shows the cover star selected — and enabled, not disabled — on the cover', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => screen.getByTestId('photo-manager-cover-set'));
+    // Selected thumb defaults to the cover: star reads "selected", and
+    // stays enabled (gold fill, not a disabled grey).
+    expect(screen.getByTestId('photo-manager-cover-set')).toHaveProp(
+      'accessibilityState',
+      expect.objectContaining({ selected: true }),
+    );
+    expect(screen.getByTestId('photo-manager-cover-set')).not.toBeDisabled();
+    // Selecting a non-cover photo flips the star to its unselected state.
+    await fireEvent.press(screen.getByTestId('photo-manager-item-1'));
+    expect(screen.getByTestId('photo-manager-cover-set')).toHaveProp(
+      'accessibilityState',
+      expect.objectContaining({ selected: false }),
+    );
+  });
 });
 
 describe('RecipeFormScreen — edit mode', () => {

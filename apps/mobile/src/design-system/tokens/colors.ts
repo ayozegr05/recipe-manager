@@ -29,6 +29,10 @@ export interface ColorScheme {
   accent: string;
   /** Content rendered on `accent` surfaces (AA pair). */
   onAccent: string;
+  /** Warm gold fill of the selected cover-photo star. */
+  coverStar: string;
+  /** Cover star outline — ≥3:1 vs the surface in both themes. */
+  coverStarStroke: string;
   /** Primary text. */
   text: string;
   /** Secondary/muted text — AA on background and surface. */
@@ -54,6 +58,8 @@ export const lightColors: ColorScheme = {
   onPrimary: '#FFFFFF',
   accent: '#C58B60',
   onAccent: '#253025',
+  coverStar: '#D9A441',
+  coverStarStroke: '#6F5218', // dark gold — outline reads on light surfaces
   text: '#253025',
   textSecondary: '#66705F', // darkened from approved #6B7568 for AA (4.41 → 4.76)
   error: '#9C4A3C',
@@ -72,6 +78,8 @@ export const darkColors: ColorScheme = {
   onPrimary: '#171B17',
   accent: '#D8A782',
   onAccent: '#171B17',
+  coverStar: '#E4B654',
+  coverStarStroke: '#F4E3B2', // light gold — outline reads on dark surfaces
   text: '#F1F2EA',
   textSecondary: '#ADB5A9',
   error: '#E09A8B',

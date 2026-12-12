@@ -75,7 +75,7 @@ describe('IngredientsEditor', () => {
     await fireEvent.press(screen.getByTestId('ingredient-sheet-custom'));
     expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '');
     expect(screen.getByTestId('ingredient-sheet-note')).toHaveProp('value', '');
-    expect(screen.getByTestId('ingredient-sheet-unit-value')).toHaveTextContent('Unit');
+    expect(screen.getByTestId('ingredient-sheet-unit-value')).toHaveTextContent('Select a unit');
     expect(screen.queryByTestId('ingredient-sheet-error')).toBeNull();
     // The earlier entry stays and nothing was duplicated.
     expect(screen.getByTestId('ingredients-editor-row-0')).toBeTruthy();

@@ -6,7 +6,7 @@ import { iconSizes, iconStrokeWidth, radii, states } from '@/design-system/token
 import { useKeyboardAvoidance } from '@/design-system/components';
 
 /** Hold time before a drag starts — short taps and scroll swipes stay free. */
-export const DRAG_LONG_PRESS_MS = 250;
+export const DRAG_LONG_PRESS_MS = 200;
 
 export interface ReorderAction {
   name: string;

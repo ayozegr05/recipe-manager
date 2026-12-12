@@ -9,7 +9,6 @@ import {
 } from 'react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { radii, spacing } from '@/design-system/tokens';
-import { AppText } from '@/design-system/components';
 import { useI18n } from '@/i18n';
 import { RecipeImage } from './RecipeImage';
 
@@ -24,8 +23,8 @@ export interface RecipePhotoCarouselProps {
 /**
  * Hero gallery for the recipe detail: a single photo renders exactly the
  * previous RecipeImage experience (no indicators, no controls); multiple
- * photos page horizontally with a position indicator — dots for sighted
- * users plus an accessibilityValue-style "n of total" announcement.
+ * photos page horizontally with dot indicators — the "n of total"
+ * position stays as an accessibility announcement only.
  */
 export function RecipePhotoCarousel({
   sources,
@@ -94,9 +93,6 @@ export function RecipePhotoCarousel({
             ]}
           />
         ))}
-        <AppText variant="caption" color="textSecondary" style={styles.counter} accessible={false}>
-          {t('recipeDetail.photoPosition', { current: index + 1, total: sources.length })}
-        </AppText>
       </View>
     </View>
   );
@@ -111,5 +107,4 @@ const styles = StyleSheet.create({
     marginTop: spacing.xs,
   },
   dot: { width: 6, height: 6, borderRadius: 3 },
-  counter: { marginLeft: spacing.xs },
 });

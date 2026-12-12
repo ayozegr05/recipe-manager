@@ -107,21 +107,6 @@ export function IngredientsEditor({
         contentContainerStyle={styles.content}
         testID={testID}
         header={header ? <View style={styles.header}>{header}</View> : undefined}
-        footer={
-          <View style={styles.footer}>
-            {error ? (
-              <AppText variant="caption" color="error" testID={`${testID}-error`}>
-                {error}
-              </AppText>
-            ) : null}
-            <Button
-              title={t('recipeEditor.addIngredient')}
-              variant="secondary"
-              onPress={openAdd}
-              testID={`${testID}-add`}
-            />
-          </View>
-        }
         renderItem={(entry, index, drag) => {
           const image = entry.ingredientId ? INGREDIENT_IMAGES[entry.ingredientId] : undefined;
           const quantity = quantityFor(entry);
@@ -218,6 +203,21 @@ export function IngredientsEditor({
           );
         }}
       />
+      {/* Pinned above the form footer so the action stays reachable
+          over the keyboard, like the steps editor. */}
+      <View style={styles.actionBar} testID={`${testID}-actions`}>
+        {error ? (
+          <AppText variant="caption" color="error" testID={`${testID}-error`}>
+            {error}
+          </AppText>
+        ) : null}
+        <Button
+          title={t('recipeEditor.addIngredient')}
+          variant="secondary"
+          onPress={openAdd}
+          testID={`${testID}-add`}
+        />
+      </View>
       <IngredientPickerSheet
         key={sheetSession}
         visible={sheetOpen}
@@ -233,7 +233,7 @@ const styles = StyleSheet.create({
   viewport: { flex: 1 },
   content: { paddingBottom: spacing.lg },
   header: { paddingBottom: spacing.md },
-  footer: { gap: spacing.sm, paddingTop: spacing.xs },
+  actionBar: { gap: spacing.sm, paddingTop: spacing.xs },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

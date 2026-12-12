@@ -48,6 +48,10 @@ export interface IngredientPickerSheetProps {
 const TWO_COLUMN_MIN_WIDTH = 360;
 const TWO_COLUMN_MAX_FONT_SCALE = 1.3;
 
+const capitalize = (s: string) => (s === '' ? s : s[0].toUpperCase() + s.slice(1));
+/** Noun units are capitalized as standalone option names; symbols stay. */
+const NOUN_UNITS = new Set(['unit', 'cup', 'pinch']);
+
 /**
  * Bottom sheet to add or edit an ingredient, in two states:
  *  A) catalog — accent/case-insensitive EN+ES name/alias search with
@@ -110,11 +114,16 @@ export function IngredientPickerSheet({
       ...MEASUREMENT_UNITS.map((u) => ({
         value: u as string,
         // Countable pieces use the catalog noun (garlic → clove/cloves)
-        // while the model keeps the canonical 'unit'.
-        label:
-          u === 'unit' && selectedCatalog?.pieceKey
-            ? t(selectedCatalog.pieceKey, { count: 2 })
-            : t(UNIT_LABEL_KEYS[u], { count: 2 }),
+        // while the model keeps the canonical 'unit'. Noun labels are
+        // capitalized so the field text matches the option; measurement
+        // symbols (g, ml, cda.) keep their conventional casing.
+        label: (() => {
+          const raw =
+            u === 'unit' && selectedCatalog?.pieceKey
+              ? t(selectedCatalog.pieceKey, { count: 2 })
+              : t(UNIT_LABEL_KEYS[u], { count: 2 });
+          return NOUN_UNITS.has(u) ? capitalize(raw) : raw;
+        })(),
       })),
     ],
     [selectedCatalog, t],

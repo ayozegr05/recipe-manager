@@ -185,7 +185,7 @@ export const en = {
   'recipeEditor.addPhotos': 'Add photos',
   'recipeEditor.replacePhoto': 'Replace photo',
   'recipeEditor.pickCategory': 'Choose a category',
-  'recipeEditor.pickUnit': 'Unit',
+  'recipeEditor.pickUnit': 'Select a unit',
 
   'units.g': 'g',
   'units.kg': 'kg',

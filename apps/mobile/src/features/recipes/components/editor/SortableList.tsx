@@ -1,13 +1,14 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  FlatList,
   PanResponder,
+  ScrollView,
   StyleSheet,
   View,
+  type ScrollViewInstance,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
-import { useListScroller } from '@/design-system/components';
+import { useKeyboardAvoidance } from '@/design-system/components';
 
 /**
  * Row extent used until a real measurement arrives (e.g. in tests where
@@ -74,15 +75,17 @@ export interface SortableListProps<T> {
 }
 
 /**
- * Vertically reorderable list with a bounded long-press drag. Replaces
- * react-native-draglist, whose live horizontal/vertical reorder proved
- * unreliable on device: cells translated by measured extents while
- * sibling gaps were invisible to those measurements, so rows overlapped
- * or vanished on fast gestures. Here every row's extent is measured
- * directly (gaps included), the translation is clamped to the list's
- * real bounds, and the drop index comes from midpoint comparison — the
- * row can never escape the list and the result is always a valid index.
- * Auto-scroll kicks in when the pointer nears the viewport edges.
+ * Vertically reorderable list with a bounded long-press drag. Rows are
+ * plain siblings inside a single ScrollView — no virtualization (these
+ * lists are short) — because a FlatList renders each row in its own
+ * cell view, and on Android a translateY inside a cell cannot paint
+ * above the sibling cells: the dragged row slid underneath its
+ * neighbours and looked detached from the finger. Here elevation and
+ * zIndex on the row itself order it against the other rows, every row's
+ * extent is measured via onLayout (gaps included), the translation is
+ * clamped to the list's real bounds, and the drop index comes from
+ * boundary crossing — the row can never escape and the result is always
+ * a valid index. Auto-scroll kicks in near the viewport edges.
  */
 export function SortableList<T>({
   data,
@@ -94,7 +97,8 @@ export function SortableList<T>({
   contentContainerStyle,
   testID = 'sortable-list',
 }: SortableListProps<T>) {
-  const { viewportRef, listRef, onScroll } = useListScroller<T>();
+  const kb = useKeyboardAvoidance();
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const scrollPosRef = useRef(0);
   const heightsRef = useRef(new Map<string, number>());
   const wrapRef = useRef<{ pageY: number; height: number }>({ pageY: 0, height: 0 });
@@ -108,14 +112,31 @@ export function SortableList<T>({
   const panActiveRef = useRef(false);
   const edgeRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [drag, setDrag] = useState<{ index: number; dy: number } | null>(null);
+  // PanResponder callbacks are created once — they must read the latest
+  // data through refs or a later add/remove would leave stale geometry.
+  const dataRef = useRef(data);
+  const keyExtractorRef = useRef(keyExtractor);
+  dataRef.current = data;
+  keyExtractorRef.current = keyExtractor;
+
+  // The list IS the page's scroll surface on the steps that host it, so
+  // it registers as the layout's scroller for focus reveal.
+  const register = kb?.registerScroller;
+  useEffect(() => {
+    register?.({
+      scrollTo: (y) => scrollRef.current?.scrollTo({ y, animated: false }),
+      getOffset: () => scrollPosRef.current,
+    });
+    return () => register?.(null);
+  }, [register]);
 
   const topsOf = () => {
     const tops: number[] = [];
     const heights: number[] = [];
     let acc = 0;
-    for (const item of data) {
+    for (const item of dataRef.current) {
       tops.push(acc);
-      const h = heightsRef.current.get(keyExtractor(item)) ?? FALLBACK_EXTENT;
+      const h = heightsRef.current.get(keyExtractorRef.current(item)) ?? FALLBACK_EXTENT;
       heights.push(h);
       acc += h;
     }
@@ -137,7 +158,7 @@ export function SortableList<T>({
   };
 
   const beginDrag = (index: number) => {
-    viewportRef?.current?.measureInWindow?.((_x, y, _w, h) => {
+    kb?.viewportRef?.current?.measureInWindow?.((_x, y, _w, h) => {
       wrapRef.current = { pageY: y, height: h };
     });
     dragRef.current = {
@@ -167,7 +188,7 @@ export function SortableList<T>({
 
   const autoScrollTick = () => {
     const d = dragRef.current;
-    if (!d || viewportRef == null) return;
+    if (!d) return;
     const viewport = wrapRef.current;
     const rel = d.pointerY - viewport.pageY;
     let speed = 0;
@@ -180,7 +201,7 @@ export function SortableList<T>({
     }
     const next = Math.max(0, scrollPosRef.current + speed);
     scrollPosRef.current = next;
-    listRef.current?.scrollToOffset({ offset: next, animated: false });
+    scrollRef.current?.scrollTo({ y: next, animated: false });
     updateDrag(d.gestureDy + (next - d.scroll0));
   };
 
@@ -229,20 +250,23 @@ export function SortableList<T>({
     const { tops, heights } = topsOf();
     return computeDropIndex(tops, heights, drag.index, drag.dy);
   })();
+  const dragHeights = drag != null ? topsOf().heights : [];
 
   return (
     <View
-      ref={viewportRef}
+      ref={kb?.viewportRef}
       collapsable={false}
       style={styles.viewport}
       {...panResponder.panHandlers}
       testID={testID}
     >
-      <FlatList
-        ref={listRef}
-        data={data}
-        keyExtractor={(item) => keyExtractor(item)}
-        scrollEnabled={drag == null}
+      <ScrollView
+        ref={scrollRef}
+        scrollEnabled={drag == null && !kb?.scrollLocked}
+        scrollEventThrottle={16}
+        keyboardShouldPersistTaps="handled"
+        // No virtualization: keep transformed rows mounted and painted.
+        removeClippedSubviews={false}
         onScroll={(e) => {
           scrollPosRef.current = e.nativeEvent.contentOffset.y;
           // Auto-scroll moves content under a still finger — recompute.
@@ -258,28 +282,27 @@ export function SortableList<T>({
               ),
             );
           }
-          onScroll(e);
         }}
-        keyboardShouldPersistTaps="handled"
         contentContainerStyle={contentContainerStyle}
-        ListHeaderComponent={header ? () => <>{header}</> : undefined}
-        ListFooterComponent={footer ? () => <>{footer}</> : undefined}
-        renderItem={({ item, index }) => {
-          const { heights } = topsOf();
+      >
+        {header}
+        {data.map((item, index) => {
           const isDragging = drag?.index === index;
           let offset = 0;
           if (drag != null) {
             if (isDragging) {
               offset = drag.dy;
             } else if (index > drag.index && index <= targetIndex) {
-              offset = -heights[drag.index]; // make room on the drop side
+              offset = -dragHeights[drag.index]; // make room on the drop side
             } else if (index >= targetIndex && index < drag.index) {
-              offset = heights[drag.index];
+              offset = dragHeights[drag.index];
             }
           }
           const key = keyExtractor(item);
           return (
             <View
+              key={key}
+              collapsable={false}
               onLayout={(e) => {
                 const h = e.nativeEvent.layout.height;
                 if (h > 0) heightsRef.current.set(key, h);
@@ -301,8 +324,9 @@ export function SortableList<T>({
               })}
             </View>
           );
-        }}
-      />
+        })}
+        {footer}
+      </ScrollView>
     </View>
   );
 }

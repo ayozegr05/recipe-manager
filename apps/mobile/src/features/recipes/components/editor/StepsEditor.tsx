@@ -28,11 +28,14 @@ function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
 
 /**
  * Step 3 editor — ordered instruction list. The list IS the page's
- * scroll surface (header and footer live inside it) and auto-scrolls
- * while an item is dragged near the edges. Reordering is by long-press
- * on the visible grip; screen-reader users get the same result through
+ * scroll surface (the header lives inside it) and auto-scrolls while an
+ * item is dragged near the edges. Reordering is by long-press on the
+ * visible grip; screen-reader users get the same result through
  * "move up/down" accessibility actions on the grip. Step ids are stable
  * regardless of position; the number is derived from the index.
+ * The add action is pinned to the bottom so it stays above the
+ * keyboard; a new step is focused (focus reveal scrolls its card into
+ * view and keeps the keyboard open).
  */
 export function StepsEditor({
   steps,
@@ -44,6 +47,9 @@ export function StepsEditor({
   const { t } = useI18n();
   const { colors } = useTheme();
   const [addBlocked, setAddBlocked] = useState(false);
+  // Newly added step gets autoFocus — reveal() scrolls its card into
+  // view and the keyboard stays up so steps can be added in a row.
+  const [focusId, setFocusId] = useState<string | null>(null);
 
   // A blank step must be filled or removed before growing the list —
   // prevents chains of empty steps without losing ids or content.
@@ -53,7 +59,9 @@ export function StepsEditor({
       return;
     }
     setAddBlocked(false);
-    onChange([...steps, { id: createId(), text: '' }]);
+    const id = createId();
+    setFocusId(id);
+    onChange([...steps, { id, text: '' }]);
   };
   const removeStep = (id: string) => onChange(steps.filter((s) => s.id !== id));
   const updateText = (id: string, text: string) => {
@@ -81,26 +89,6 @@ export function StepsEditor({
             <AppText variant="caption" color="textSecondary" accessible={false}>
               {t('recipeEditor.dragHint')}
             </AppText>
-          </View>
-        }
-        footer={
-          <View style={styles.footer}>
-            {error ? (
-              <AppText variant="caption" color="error" testID={`${testID}-error`}>
-                {error}
-              </AppText>
-            ) : null}
-            {addBlocked ? (
-              <AppText variant="caption" color="error" testID={`${testID}-empty-warning`}>
-                {t('recipeEditor.errors.stepPending')}
-              </AppText>
-            ) : null}
-            <Button
-              title={t('recipeEditor.addStep')}
-              variant="secondary"
-              onPress={addStep}
-              testID={`${testID}-add`}
-            />
           </View>
         }
         renderItem={(item, index, drag) => {
@@ -164,6 +152,10 @@ export function StepsEditor({
                 placeholder={t('recipeEditor.stepPlaceholder')}
                 multiline
                 textAlignVertical="top"
+                autoFocus={item.id === focusId}
+                onFocus={() => {
+                  if (item.id === focusId) setFocusId(null);
+                }}
                 style={styles.input}
                 testID={`${testID}-text-${index}`}
               />
@@ -171,6 +163,26 @@ export function StepsEditor({
           );
         }}
       />
+      {/* Pinned above the form footer — the layout's keyboard padding
+          lifts it so adding a step never needs closing the keyboard. */}
+      <View style={styles.actionBar} testID={`${testID}-actions`}>
+        {error ? (
+          <AppText variant="caption" color="error" testID={`${testID}-error`}>
+            {error}
+          </AppText>
+        ) : null}
+        {addBlocked ? (
+          <AppText variant="caption" color="error" testID={`${testID}-empty-warning`}>
+            {t('recipeEditor.errors.stepPending')}
+          </AppText>
+        ) : null}
+        <Button
+          title={t('recipeEditor.addStep')}
+          variant="secondary"
+          onPress={addStep}
+          testID={`${testID}-add`}
+        />
+      </View>
     </View>
   );
 }
@@ -179,7 +191,7 @@ const styles = StyleSheet.create({
   viewport: { flex: 1 },
   content: { paddingBottom: spacing.lg },
   header: { gap: spacing.sm, paddingBottom: spacing.md },
-  footer: { gap: spacing.sm, paddingTop: spacing.xs },
+  actionBar: { gap: spacing.sm, paddingTop: spacing.xs },
   row: {
     borderWidth: 1,
     borderRadius: radii.md,

@@ -437,15 +437,22 @@ export function PhotoManager({
 
           {selectedPhoto ? (
             <View style={styles.actionBar} testID={`${testID}-actions`}>
+              {/* Cover state is filled-vs-outline, not color alone:
+                  selected → warm gold fill + contrasted outline,
+                  unselected → outline in textSecondary. Kept enabled on
+                  the current cover so it never reads as disabled. */}
               <IconButton
                 icon={Star}
                 size="sm"
-                tone={selectedPhoto.id === coverId ? 'primary' : 'textSecondary'}
+                tone="textSecondary"
+                iconColor={
+                  selectedPhoto.id === coverId ? colors.coverStarStroke : colors.textSecondary
+                }
+                iconFill={selectedPhoto.id === coverId ? colors.coverStar : 'none'}
                 accessibilityLabel={t(
                   selectedPhoto.id === coverId ? 'recipeEditor.isCover' : 'recipeEditor.setCover',
                 )}
                 accessibilityState={{ selected: selectedPhoto.id === coverId }}
-                disabled={selectedPhoto.id === coverId}
                 pressedStyle={{ backgroundColor: colors.surfaceSecondary }}
                 onPress={() => onSetCover(selectedPhoto.id)}
                 testID={`${testID}-cover-set`}

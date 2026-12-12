@@ -187,7 +187,7 @@ export const es: Messages = {
   'recipeEditor.addPhotos': 'Añadir fotografías',
   'recipeEditor.replacePhoto': 'Sustituir foto',
   'recipeEditor.pickCategory': 'Elige una categoría',
-  'recipeEditor.pickUnit': 'Unidad',
+  'recipeEditor.pickUnit': 'Selecciona una unidad',
 
   'units.g': 'g',
   'units.kg': 'kg',

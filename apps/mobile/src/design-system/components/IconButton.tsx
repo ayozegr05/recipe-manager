@@ -18,6 +18,10 @@ export interface IconButtonProps extends Omit<PressableProps, 'style' | 'childre
   size?: keyof typeof iconSizes;
   /** Semantic color for the icon. Default: 'primary'. */
   tone?: 'primary' | 'text' | 'textSecondary' | 'error';
+  /** Explicit icon stroke color — overrides `tone` when set. */
+  iconColor?: string;
+  /** Explicit icon fill (e.g. a filled star); icons default to none. */
+  iconFill?: string;
   /** Extra style while pressed (e.g. a highlight behind the icon). */
   pressedStyle?: StyleProp<ViewStyle>;
   style?: StyleProp<ViewStyle>;
@@ -32,6 +36,8 @@ export function IconButton({
   accessibilityLabel,
   size = 'lg',
   tone = 'primary',
+  iconColor,
+  iconFill,
   disabled,
   accessibilityState,
   pressedStyle,
@@ -53,7 +59,12 @@ export function IconButton({
         style,
       ]}
     >
-      <Icon size={iconSizes[size]} strokeWidth={iconStrokeWidth} color={colors[tone]} />
+      <Icon
+        size={iconSizes[size]}
+        strokeWidth={iconStrokeWidth}
+        color={iconColor ?? colors[tone]}
+        {...(iconFill != null ? { fill: iconFill } : {})}
+      />
     </Pressable>
   );
 }
