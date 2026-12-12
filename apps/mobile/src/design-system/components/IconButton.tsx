@@ -18,6 +18,8 @@ export interface IconButtonProps extends Omit<PressableProps, 'style' | 'childre
   size?: keyof typeof iconSizes;
   /** Semantic color for the icon. Default: 'primary'. */
   tone?: 'primary' | 'text' | 'textSecondary' | 'error';
+  /** Extra style while pressed (e.g. a highlight behind the icon). */
+  pressedStyle?: StyleProp<ViewStyle>;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -32,6 +34,7 @@ export function IconButton({
   tone = 'primary',
   disabled,
   accessibilityState,
+  pressedStyle,
   style,
   ...rest
 }: IconButtonProps) {
@@ -45,7 +48,7 @@ export function IconButton({
       disabled={disabled}
       style={({ pressed }) => [
         styles.base,
-        pressed && !disabled && { opacity: states.pressedOpacity },
+        pressed && !disabled && [{ opacity: states.pressedOpacity }, pressedStyle],
         disabled && { opacity: states.disabledOpacity },
         style,
       ]}

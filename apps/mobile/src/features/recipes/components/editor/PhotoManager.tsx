@@ -446,6 +446,7 @@ export function PhotoManager({
                 )}
                 accessibilityState={{ selected: selectedPhoto.id === coverId }}
                 disabled={selectedPhoto.id === coverId}
+                pressedStyle={{ backgroundColor: colors.surfaceSecondary }}
                 onPress={() => onSetCover(selectedPhoto.id)}
                 testID={`${testID}-cover-set`}
               />
@@ -455,6 +456,7 @@ export function PhotoManager({
                 tone="textSecondary"
                 accessibilityLabel={t('recipeEditor.replacePhoto')}
                 disabled={busy}
+                pressedStyle={{ backgroundColor: colors.surfaceSecondary }}
                 onPress={() => onReplace(selectedPhoto.id)}
                 testID={`${testID}-replace`}
               />
@@ -463,6 +465,7 @@ export function PhotoManager({
                 size="sm"
                 tone="error"
                 accessibilityLabel={t('recipeEditor.removePhoto')}
+                pressedStyle={{ backgroundColor: colors.surfaceSecondary }}
                 onPress={() => onRemove(selectedPhoto.id)}
                 testID={`${testID}-remove`}
               />

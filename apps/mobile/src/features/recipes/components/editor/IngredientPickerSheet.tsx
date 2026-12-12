@@ -63,8 +63,6 @@ const FRACTION_LABELS: Record<(typeof QUICK_FRACTIONS)[number], string> = {
 /** Side-by-side quantity/unit needs width and a non-enlarged font scale. */
 const TWO_COLUMN_MIN_WIDTH = 360;
 const TWO_COLUMN_MAX_FONT_SCALE = 1.3;
-/** Header + submit button + paddings+safe area around the fields area. */
-const SHEET_CHROME_ESTIMATE = 210;
 
 /**
  * Bottom sheet to add or edit an ingredient, in two states:
@@ -87,13 +85,8 @@ export function IngredientPickerSheet({
 }: IngredientPickerSheetProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const { width, height: windowHeight, fontScale } = useWindowDimensions();
+  const { width, fontScale } = useWindowDimensions();
   const twoColumns = width >= TWO_COLUMN_MIN_WIDTH && fontScale <= TWO_COLUMN_MAX_FONT_SCALE;
-  // Yoga cannot reliably measure a ScrollView's intrinsic height inside
-  // a hug-to-content sheet, so the fields height is measured from the
-  // content itself and applied explicitly (capped by the sheet's 85%).
-  const [fieldsHeight, setFieldsHeight] = useState<number | null>(null);
-  const fieldsMax = Math.max(240, windowHeight * 0.85 - SHEET_CHROME_ESTIMATE);
 
   const [mode, setMode] = useState<'pick' | 'details'>(initial ? 'details' : 'pick');
   const [query, setQuery] = useState('');
@@ -226,11 +219,7 @@ export function IngredientPickerSheet({
         <KeyboardAvoidingLayout style={mode === 'pick' ? styles.wrapPick : styles.wrapDetails}>
           <SafeAreaView
             edges={['bottom']}
-            style={[
-              styles.sheet,
-              mode === 'pick' && styles.sheetFill,
-              { backgroundColor: colors.surface },
-            ]}
+            style={[styles.sheet, styles.sheetFill, { backgroundColor: colors.surface }]}
           >
             {mode === 'pick' ? (
               <View style={styles.fill} testID={`${testID}-state-pick`}>
@@ -314,12 +303,8 @@ export function IngredientPickerSheet({
                 </View>
 
                 <KeyboardScrollView
-                  viewportStyle={[
-                    styles.scroll,
-                    fieldsHeight != null ? { height: Math.min(fieldsHeight, fieldsMax) } : null,
-                  ]}
+                  viewportStyle={styles.scroll}
                   contentContainerStyle={styles.fields}
-                  onContentSizeChange={(_w, h) => setFieldsHeight(h)}
                   testID={`${testID}-fields`}
                 >
                   {customMode ? (
@@ -447,10 +432,12 @@ export function IngredientPickerSheet({
 const styles = StyleSheet.create({
   backdrop: { flex: 1, justifyContent: 'flex-end' },
   backdropTap: { flex: 1 },
-  // State A fills most of the usable height; state B hugs its content up
-  // to a ceiling. Percentages keep both independent of the device.
+  // Both states get a definite height — Yoga cannot be trusted to
+  // measure a ScrollView intrinsically inside a hug-to-content sheet
+  // (it collapsed the fields area to zero on device). Percentages keep
+  // it independent of the device.
   wrapPick: { flex: 0, height: '88%' },
-  wrapDetails: { flex: 0, maxHeight: '85%' },
+  wrapDetails: { flex: 0, height: '85%' },
   sheet: {
     borderTopLeftRadius: radii.xl,
     borderTopRightRadius: radii.xl,
@@ -493,11 +480,10 @@ const styles = StyleSheet.create({
   },
   thumb: { borderRadius: radii.sm, alignItems: 'center', justifyContent: 'center' },
   empty: { paddingVertical: spacing.md },
-  details: { flexShrink: 1 },
-  // The wrapper must keep flexBasis 'auto' (KeyboardScrollView's default
-  // is flex:1 → basis 0, which collapses the field area to zero height
-  // inside a hug-to-content sheet).
-  scroll: { flexGrow: 0, flexShrink: 1, flexBasis: 'auto' },
+  details: { flex: 1 },
+  // Definite-height column: the scroll area fills whatever remains
+  // between header and submit button.
+  scroll: { flex: 1 },
   fields: { gap: spacing.lg, paddingVertical: spacing.xs },
   selectedRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
   pair: { gap: spacing.lg },
