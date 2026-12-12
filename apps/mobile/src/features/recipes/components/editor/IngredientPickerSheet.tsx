@@ -483,7 +483,10 @@ const styles = StyleSheet.create({
   thumb: { borderRadius: radii.sm, alignItems: 'center', justifyContent: 'center' },
   empty: { paddingVertical: spacing.md },
   details: { flexShrink: 1 },
-  scroll: { flexGrow: 0, flexShrink: 1 },
+  // The wrapper must keep flexBasis 'auto' (KeyboardScrollView's default
+  // is flex:1 → basis 0, which collapses the field area to zero height
+  // inside a hug-to-content sheet).
+  scroll: { flexGrow: 0, flexShrink: 1, flexBasis: 'auto' },
   fields: { gap: spacing.lg, paddingVertical: spacing.xs },
   selectedRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
   pair: { gap: spacing.lg },

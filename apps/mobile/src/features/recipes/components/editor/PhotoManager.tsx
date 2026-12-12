@@ -135,10 +135,6 @@ function PhotoThumb({
   );
 }
 
-function Gap() {
-  return <View style={{ width: SLOT_GAP }} />;
-}
-
 /**
  * Photo management for step 1. Empty state: a tappable placeholder area
  * inviting the first photo. With photos: the cover in 16:9 plus exactly
@@ -279,22 +275,28 @@ export function PhotoManager({
                 width: photos.length * slotWidth + (photos.length - 1) * SLOT_GAP,
                 flexGrow: 0,
               }}
-              ItemSeparatorComponent={Gap}
               renderItem={({ item, index, isActive, onDragStart, onDragEnd }) => (
-                <PhotoThumb
-                  photo={item}
-                  index={index}
-                  total={photos.length}
-                  width={slotWidth}
-                  isCover={item.id === coverId}
-                  isSelected={item.id === selectedId}
-                  isActive={isActive}
-                  onSelect={() => setSelectedId(item.id)}
-                  onMove={(direction) => onMove(item.id, direction)}
-                  onDragStart={onDragStart}
-                  onDragEnd={onDragEnd}
-                  testID={`${testID}-item-${index}`}
-                />
+                // No ItemSeparatorComponent: separators are invisible to
+                // draglist's cell measurements, which skews slide targets
+                // and makes thumbnails overlap mid-drag. The gap folds
+                // into the cell so its measured extent equals the real
+                // distance between positions.
+                <View style={{ width: slotWidth + (index < photos.length - 1 ? SLOT_GAP : 0) }}>
+                  <PhotoThumb
+                    photo={item}
+                    index={index}
+                    total={photos.length}
+                    width={slotWidth}
+                    isCover={item.id === coverId}
+                    isSelected={item.id === selectedId}
+                    isActive={isActive}
+                    onSelect={() => setSelectedId(item.id)}
+                    onMove={(direction) => onMove(item.id, direction)}
+                    onDragStart={onDragStart}
+                    onDragEnd={onDragEnd}
+                    testID={`${testID}-item-${index}`}
+                  />
+                </View>
               )}
             />
             {emptySlots.map((_, k) => {
