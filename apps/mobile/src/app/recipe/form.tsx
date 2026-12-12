@@ -33,7 +33,9 @@ import {
   isDraftValid,
   validateDraft,
   type DraftErrors,
+  type RecipeDraft,
 } from '@/features/recipes/lib/recipe-draft';
+import { LocalRecipeStoreError } from '@/features/recipes/lib/local-recipe-store';
 import {
   capturePhotoFromCamera,
   createId,
@@ -96,6 +98,10 @@ export default function RecipeFormScreen() {
   // Synchronous re-entry guards — React state lags a frame, refs do not.
   const savingRef = useRef(false);
   const photoBusyRef = useRef(false);
+  // Set when the last save reported 'write-uncertain' — the persisted
+  // snapshot may already reference this session's new photo files, so
+  // a discard must NOT delete them (orphan cleanup reaps them safely).
+  const uncertainWriteRef = useRef(false);
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
@@ -120,6 +126,9 @@ export default function RecipeFormScreen() {
   const dirty = draft != null && isDraftDirty(draft, sourceRecipe ?? undefined);
   const savedRef = useRef(false);
   usePreventRemove(dirty && !savedRef.current, ({ data }) => {
+    // Capture the session NOW — a stale alert's destructive press must
+    // never drop a different (or already saved) editing session.
+    const session = getDraftSession();
     Alert.alert(t('recipeEditor.discard.title'), t('recipeEditor.discard.body'), [
       { text: t('recipeEditor.discard.keep'), style: 'cancel' },
       {
@@ -130,10 +139,15 @@ export default function RecipeFormScreen() {
           // discard is refused so a late resolution can't land on a
           // cleared (or foreign) editing session.
           if (savingRef.current || photoBusyRef.current) return;
-          // Cancel cleans only NEW photo files never referenced elsewhere.
-          draftRef.current?.photos
-            .filter((p) => p.isNew)
-            .forEach((p) => deletePhotoFile(p.fileName));
+          if (getDraftSession() !== session || savedRef.current) return;
+          // After an uncertain write the new files may already be
+          // referenced by the persisted snapshot — keep them; orphan
+          // cleanup reaps unreferenced files on the next hydration.
+          if (!uncertainWriteRef.current) {
+            draftRef.current?.photos
+              .filter((p) => p.isNew)
+              .forEach((p) => deletePhotoFile(p.fileName));
+          }
           clearDraft();
           navigation.dispatch(data.action);
         },
@@ -164,14 +178,35 @@ export default function RecipeFormScreen() {
   const reveal = (keys: (keyof DraftErrors)[]) =>
     setRevealed((prev) => new Set([...prev, ...keys]));
 
+  /**
+   * While a write is in flight the draft is frozen — no mutations, no
+   * step changes, no photo ops — so the snapshot being persisted can
+   * never diverge from the editor's live state. React state alone lags
+   * a frame, hence the synchronous ref checks in EVERY handler plus
+   * disabled props on the controls.
+   */
+  const patchDraft = (patch: Partial<RecipeDraft>) => {
+    if (savingRef.current) return;
+    updateDraft(patch);
+  };
+
   const goNext = () => {
+    if (savingRef.current) return;
     // Trying to advance reveals only the current step's errors.
     reveal(STEP_ERROR_KEYS[step]);
     if (STEP_ERROR_KEYS[step].some((k) => live[k] != null)) return;
     setStep(step + 1);
   };
 
-  const goBack = () => setStep(Math.max(0, step - 1));
+  const goBack = () => {
+    if (savingRef.current) return;
+    setStep(Math.max(0, step - 1));
+  };
+
+  const goPreview = () => {
+    if (savingRef.current) return;
+    router.push('/recipe/preview');
+  };
 
   /**
    * Runs one photo pipeline at a time (synchronous guard) and folds its
@@ -225,7 +260,7 @@ export default function RecipeFormScreen() {
   };
 
   const runPhotoOp = (op: () => ReturnType<typeof pickPhotosFromGallery>) => {
-    if (photoBusyRef.current) return; // one pipeline at a time
+    if (photoBusyRef.current || savingRef.current) return; // one pipeline at a time, none during a write
     photoBusyRef.current = true;
     setPhotosBusy(true);
     setPhotoNotice(null);
@@ -240,6 +275,7 @@ export default function RecipeFormScreen() {
   };
 
   const reorderPhotos = (from: number, to: number) => {
+    if (savingRef.current || photoBusyRef.current) return;
     if (from === to || from < 0 || to < 0) return;
     if (from >= draft.photos.length || to >= draft.photos.length) return;
     const photos = [...draft.photos];
@@ -250,6 +286,7 @@ export default function RecipeFormScreen() {
   };
 
   const movePhoto = (photoId: string, direction: -1 | 1) => {
+    if (savingRef.current || photoBusyRef.current) return;
     const index = draft.photos.findIndex((p) => p.id === photoId);
     const target = index + direction;
     if (index < 0 || target < 0 || target >= draft.photos.length) return;
@@ -260,7 +297,7 @@ export default function RecipeFormScreen() {
   };
 
   const replacePhoto = async (photoId: string) => {
-    if (photoBusyRef.current) return;
+    if (photoBusyRef.current || savingRef.current) return;
     photoBusyRef.current = true;
     setPhotosBusy(true);
     setPhotoNotice(null);
@@ -305,6 +342,10 @@ export default function RecipeFormScreen() {
   };
 
   const removePhoto = (photoId: string) => {
+    // Blocked during a save AND while a photo pipeline owns the strip —
+    // deleting a file a pending replace is about to reference would
+    // leave a dangling entry (or leak the replacement).
+    if (savingRef.current || photoBusyRef.current) return;
     const photo = draft.photos.find((p) => p.id === photoId);
     // New staged files are deleted now; files referenced by the stored
     // recipe are deleted only after a successful save.
@@ -349,10 +390,15 @@ export default function RecipeFormScreen() {
         if (p.isNew && !keep.has(p.fileName)) deletePhotoFile(p.fileName);
       });
       savedRef.current = true;
+      uncertainWriteRef.current = false;
       clearDraft();
       router.replace(`/recipe/${recipe.id}` as Href);
-    } catch {
+    } catch (error) {
       setSaveFailed(true); // draft untouched — the user can retry
+      // The write's landing could not be proven: photo files of this
+      // session might already be referenced by stored data.
+      uncertainWriteRef.current =
+        error instanceof LocalRecipeStoreError && error.reason === 'write-uncertain';
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -374,20 +420,20 @@ export default function RecipeFormScreen() {
               <GeneralInfoStep
                 draft={draft}
                 errors={errors}
-                onPatch={updateDraft}
+                onPatch={patchDraft}
                 photoHandlers={{
                   onPickGallery: () =>
                     runPhotoOp(() =>
                       pickPhotosFromGallery(MAX_RECIPE_PHOTOS - draft.photos.length),
                     ),
                   onCaptureCamera: () => runPhotoOp(capturePhotoFromCamera),
-                  onSetCover: (photoId) => updateDraft({ coverPhotoId: photoId }),
+                  onSetCover: (photoId) => patchDraft({ coverPhotoId: photoId }),
                   onRemove: removePhoto,
                   onReplace: (photoId) => void replacePhoto(photoId),
                   onMove: movePhoto,
                   onReorder: reorderPhotos,
                   notice: photoNotice ? t(photoNotice) : undefined,
-                  busy: photosBusy,
+                  busy: photosBusy || saving,
                 }}
               />
             </View>
@@ -396,7 +442,7 @@ export default function RecipeFormScreen() {
         {step === 1 ? (
           <IngredientsEditor
             ingredients={draft.ingredients}
-            onChange={(ingredients) => updateDraft({ ingredients })}
+            onChange={(ingredients) => patchDraft({ ingredients })}
             locale={locale}
             error={err('ingredients')}
             header={indicator}
@@ -405,7 +451,7 @@ export default function RecipeFormScreen() {
         {step === 2 ? (
           <StepsEditor
             steps={draft.steps}
-            onChange={(steps) => updateDraft({ steps })}
+            onChange={(steps) => patchDraft({ steps })}
             error={err('steps')}
             header={indicator}
           />
@@ -424,6 +470,7 @@ export default function RecipeFormScreen() {
               <Button
                 title={t('recipeEditor.back')}
                 variant="ghost"
+                disabled={saving}
                 onPress={goBack}
                 testID="form-back"
               />
@@ -432,11 +479,17 @@ export default function RecipeFormScreen() {
             <Button
               title={t('recipeEditor.preview')}
               variant="secondary"
-              onPress={() => router.push('/recipe/preview')}
+              disabled={saving}
+              onPress={goPreview}
               testID="form-preview"
             />
             {step < STEP_KEYS.length - 1 ? (
-              <Button title={t('recipeEditor.next')} onPress={goNext} testID="form-next" />
+              <Button
+                title={t('recipeEditor.next')}
+                disabled={saving}
+                onPress={goNext}
+                testID="form-next"
+              />
             ) : (
               <Button
                 title={saving ? t('recipeEditor.saving') : t('recipeEditor.save')}

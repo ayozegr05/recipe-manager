@@ -184,6 +184,59 @@ describe('local-recipe-store', () => {
     expect(file.recipes[0].title).toBe('Mi receta'); // committed version
   });
 
+  it('reconciles a write that landed but reported failure — save resolves', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    // setItem persists the bytes, then rejects — an ambiguous failure.
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      storage.map.set(key, value);
+      throw new Error('bridge error after flush');
+    });
+    // Read-back confirms the snapshot → save resolves with the recipe.
+    await expect(store.save(validRecipe('local-x'))).resolves.toMatchObject({ id: 'local-x' });
+    const raw = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(raw.recipes).toHaveLength(1);
+    // A retry of the same recipe upserts — never duplicates.
+    await store.save(validRecipe('local-x'));
+    expect(JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!).recipes).toHaveLength(1);
+  });
+
+  it('keeps failed-photo references when the write outcome is uncertain', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    // setItem rejects AND the read-back fails too — outcome unknown.
+    storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
+    await expect(store.save(validRecipe())).rejects.toMatchObject({
+      name: 'LocalRecipeStoreError',
+      reason: 'write-uncertain',
+    });
+    // Queue still alive: a subsequent write proceeds — and since the
+    // cache kept the old committed state, the next candidate never
+    // loses the recipes that may secretly have landed.
+    storage.setItem.mockImplementation(async (key: string, value: string) => {
+      storage.map.set(key, value);
+    });
+    await expect(store.save(validRecipe('local-b'))).resolves.toBeTruthy();
+    const raw = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(raw.recipes).toHaveLength(1);
+    expect(raw.recipes[0].id).toBe('local-b');
+  });
+
+  it('reports a provably-absent write as an ordinary failure', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    // setItem rejects BEFORE writing — read-back proves nothing
+    // landed, so the original adapter error surfaces unchanged.
+    storage.setItem.mockRejectedValueOnce(new Error('quota'));
+    await expect(store.save(validRecipe())).rejects.toThrow('quota');
+    // Storage still empty — the failed recipe never reached the cache.
+    expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBeUndefined();
+  });
+
   it('rejects saves before hydration', async () => {
     const store = createLocalRecipeStore(fakeStorage());
     await expect(store.save(validRecipe())).rejects.toThrow('before hydrate');

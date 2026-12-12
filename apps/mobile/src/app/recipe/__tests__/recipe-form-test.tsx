@@ -2,7 +2,10 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-
 import { Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
-import { LOCAL_RECIPES_STORAGE_KEY } from '@/features/recipes/lib/local-recipe-store';
+import {
+  LOCAL_RECIPES_STORAGE_KEY,
+  LocalRecipeStoreError,
+} from '@/features/recipes/lib/local-recipe-store';
 import type { LocalRecipe } from '@/features/recipes/data/local-recipe';
 import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
 import RecipeFormScreen from '../form';
@@ -653,6 +656,126 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
       await act(async () => finishSave());
       await savePress;
       await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('freezes mutations, navigation and photo ops while a save is pending', async () => {
+    let finishSave!: () => void;
+    const hanging = {
+      hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
+      save: jest.fn(
+        (r: LocalRecipe) => new Promise<LocalRecipe>((resolve) => (finishSave = () => resolve(r))),
+      ),
+    };
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
+    await renderWithProviders(<RecipeFormScreen />, { store: hanging });
+    await waitFor(() => screen.getByTestId('step-general'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => screen.getByTestId('photo-manager-item-0'));
+    await completeDraft();
+    // The press handler awaits the write — resolve it at the end.
+    const savePress = fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => expect(hanging.save).toHaveBeenCalledTimes(1));
+    // Every mutation is refused synchronously while the write is live:
+    // no step back, no preview push, no field edit, no second save.
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await fireEvent.press(screen.getByTestId('form-preview'));
+    expect(screen.getByTestId('steps-editor')).toBeTruthy();
+    expect(mockPush).not.toHaveBeenCalled();
+    await fireEvent.changeText(screen.getByTestId('steps-editor-text-0'), 'OTRO');
+    expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Hacerlo.');
+    await fireEvent.press(screen.getByTestId('form-save'));
+    expect(hanging.save).toHaveBeenCalledTimes(1);
+    // Settle the write — the referenced photo file must be kept.
+    await act(async () => finishSave());
+    await savePress;
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+    expect(mockDeleteFile).not.toHaveBeenCalledWith('a.jpg');
+  });
+
+  it('restores interaction after a failed save — retry succeeds', async () => {
+    const flaky = {
+      hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
+      save: jest
+        .fn()
+        .mockRejectedValueOnce(new LocalRecipeStoreError('write-failed', 'quota'))
+        .mockImplementation(async (r: LocalRecipe) => r),
+    };
+    await renderWithProviders(<RecipeFormScreen />, { store: flaky });
+    await waitFor(() => screen.getByTestId('step-general'));
+    await completeDraft();
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => screen.getByTestId('form-save-error'));
+    // Interaction restored: edits apply again and a retry writes.
+    await fireEvent.changeText(screen.getByTestId('steps-editor-text-0'), 'Cambiado.');
+    expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Cambiado.');
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+    expect(flaky.save).toHaveBeenCalledTimes(2);
+  });
+
+  it('a stale discard alert can never clear a different session', async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    let draftCtx: ReturnType<typeof useRecipeDraft>;
+    function Capture() {
+      draftCtx = useRecipeDraft();
+      return null;
+    }
+    try {
+      await renderWithProviders(
+        <>
+          <RecipeFormScreen />
+          <Capture />
+        </>,
+      );
+      await waitFor(() => screen.getByTestId('step-general'));
+      await fillGeneralInfo(); // make it dirty → guard arms
+      const guard = [...preventRemoveCalls].reverse().find((c) => c.condition);
+      await act(async () => guard!.cb({ data: { action: { type: 'GO_BACK' } } }));
+      const buttons = alertSpy.mock.calls[0]?.[2] ?? [];
+      const destructive = buttons.find((b) => b.style === 'destructive');
+      // Between the alert and the press, the session moved on.
+      await act(async () => {
+        draftCtx!.clearDraft();
+        draftCtx!.startNewDraft();
+      });
+      await act(async () => destructive!.onPress!());
+      // The stale press is refused: new session untouched, no dispatch.
+      expect(mockDispatch).not.toHaveBeenCalled();
+      expect(draftCtx!.draft).not.toBeNull();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('keeps new photo files on discard after an uncertain write', async () => {
+    const uncertain = {
+      hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
+      save: jest.fn(() =>
+        Promise.reject(new LocalRecipeStoreError('write-uncertain', 'outcome unknown')),
+      ),
+    };
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    try {
+      mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
+      await renderWithProviders(<RecipeFormScreen />, { store: uncertain });
+      await waitFor(() => screen.getByTestId('step-general'));
+      await addPhotosVia('photo-manager-empty');
+      await waitFor(() => screen.getByTestId('photo-manager-item-0'));
+      await completeDraft();
+      await fireEvent.press(screen.getByTestId('form-save'));
+      await waitFor(() => screen.getByTestId('form-save-error'));
+      // Discard after an uncertain save: the snapshot may already
+      // reference 'a.jpg' — the file must NOT be deleted.
+      const guard = [...preventRemoveCalls].reverse().find((c) => c.condition);
+      await act(async () => guard!.cb({ data: { action: { type: 'GO_BACK' } } }));
+      const buttons = alertSpy.mock.calls[0]?.[2] ?? [];
+      const destructive = buttons.find((b) => b.style === 'destructive');
+      await act(async () => destructive!.onPress!());
+      expect(mockDeleteFile).not.toHaveBeenCalledWith('a.jpg');
+      expect(mockDispatch).toHaveBeenCalled();
     } finally {
       alertSpy.mockRestore();
     }

@@ -1,8 +1,13 @@
+import { act, fireEvent, screen } from '@testing-library/react-native';
+import { Text } from 'react-native';
+import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import {
   autoScrollSpeed,
   clampScrollY,
   clampTranslate,
   computeDropIndex,
+  SortableList,
+  type SortableRowDrag,
 } from '../components/editor/SortableList';
 
 /**
@@ -115,5 +120,102 @@ describe('clampScrollY', () => {
     expect(clampScrollY(9999, 1000, 400)).toBe(600);
     // Content shorter than the viewport cannot scroll at all.
     expect(clampScrollY(100, 300, 400)).toBe(0);
+  });
+});
+
+/**
+ * Gesture performance contract: moving the finger must NEVER re-render
+ * the list — the dragged row follows via an Animated.Value and only
+ * drag start/end touch React state. Measured here by counting
+ * renderItem invocations across a long move sequence.
+ */
+describe('gesture rendering', () => {
+  const items = Array.from({ length: 20 }, (_, i) => ({ id: `r${i}` }));
+
+  const evt = (y: number, prevY: number, ts: number) =>
+    ({
+      nativeEvent: { touches: [{ pageX: 0, pageY: y }] },
+      touchHistory: {
+        mostRecentTimeStamp: ts,
+        numberActiveTouches: 1,
+        indexOfSingleActiveTouch: 0,
+        touchBank: [
+          {
+            touchActive: true,
+            currentPageX: 0,
+            currentPageY: y,
+            currentTimeStamp: ts,
+            previousPageX: 0,
+            previousPageY: prevY,
+            previousTimeStamp: ts - 10,
+          },
+        ],
+      },
+    }) as never;
+
+  it('performs zero React renders while the gesture moves', async () => {
+    let renderCalls = 0;
+    const renderItem = (item: { id: string }, _index: number, drag: SortableRowDrag) => {
+      renderCalls++;
+      return (
+        <Text testID={`row-${item.id}`} onLongPress={drag.onDragStart}>
+          {item.id}
+        </Text>
+      );
+    };
+    await renderWithProviders(
+      <SortableList
+        data={items}
+        keyExtractor={(i) => i.id}
+        renderItem={renderItem}
+        onReorder={jest.fn()}
+        testID="sortable-list"
+      />,
+    );
+    // Arm the drag on row 0 — one state update, one render batch.
+    await fireEvent(screen.getByTestId('row-r0'), 'longPress');
+    const list = screen.getByTestId('sortable-list');
+    const baseline = renderCalls;
+    // Fifty move events — the Animated translate does all the work.
+    await act(async () => {
+      list.props.onMoveShouldSetResponderCapture(evt(80, 75, 10));
+      list.props.onMoveShouldSetResponder(evt(80, 75, 10));
+      list.props.onResponderGrant(evt(80, 75, 10));
+      for (let i = 1; i <= 50; i++) {
+        list.props.onResponderMove(evt(80 + i * 4, 76 + i * 4, 10 + i));
+      }
+    });
+    expect(renderCalls).toBe(baseline);
+    // Release commits the order — the drop index math still governs.
+    await act(async () => list.props.onResponderRelease(evt(280, 270, 70)));
+  });
+
+  it('still commits the boundary-crossing drop on release', async () => {
+    const onReorder = jest.fn();
+    const renderItem = (item: { id: string }, _index: number, drag: SortableRowDrag) => (
+      <Text testID={`row-${item.id}`} onLongPress={drag.onDragStart}>
+        {item.id}
+      </Text>
+    );
+    await renderWithProviders(
+      <SortableList
+        data={items.slice(0, 3)}
+        keyExtractor={(i) => i.id}
+        renderItem={renderItem}
+        onReorder={onReorder}
+        testID="sortable-list"
+      />,
+    );
+    await fireEvent(screen.getByTestId('row-r0'), 'longPress');
+    const list = screen.getByTestId('sortable-list');
+    await act(async () => {
+      list.props.onMoveShouldSetResponderCapture(evt(80, 75, 10));
+      list.props.onMoveShouldSetResponder(evt(80, 75, 10));
+      list.props.onResponderGrant(evt(80, 75, 10));
+      list.props.onResponderMove(evt(200, 80, 20)); // dy=120 → center past row 2's top
+      list.props.onResponderRelease(evt(200, 200, 30));
+    });
+    // dy=120 on 64px rows: center lands past tops[2]=128? 120+32=152 > 128.
+    expect(onReorder).toHaveBeenCalledWith(0, 2);
   });
 });

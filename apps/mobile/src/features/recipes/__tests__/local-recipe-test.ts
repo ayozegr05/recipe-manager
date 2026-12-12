@@ -72,6 +72,63 @@ describe('validateStoredRecipe', () => {
     ).toBeNull();
   });
 
+  it('rejects an unknown ingredientId even beside a valid customName', () => {
+    // A bogus catalog ref can never tag along — the field is either a
+    // real catalog id or absent entirely.
+    expect(
+      validateStoredRecipe({
+        ...recipe(),
+        ingredients: [
+          { id: 'i', ingredientId: 'not-a-catalog-id', customName: 'x', quantity: 1, unit: 'unit' },
+        ],
+      }),
+    ).toBeNull();
+    // Non-string refs are equally invalid.
+    expect(
+      validateStoredRecipe({
+        ...recipe(),
+        ingredients: [{ id: 'i', ingredientId: 7, quantity: 1, unit: 'unit' } as never],
+      }),
+    ).toBeNull();
+  });
+
+  it('rejects ill-typed quantity/unit fields on a toTaste ingredient', () => {
+    // Stray fields with the wrong types are corrupt — even when toTaste
+    // means they "should not matter".
+    expect(
+      validateStoredRecipe({
+        ...recipe(),
+        ingredients: [{ id: 'i', customName: 'x', toTaste: true, quantity: '2' } as never],
+      }),
+    ).toBeNull();
+    expect(
+      validateStoredRecipe({
+        ...recipe(),
+        ingredients: [{ id: 'i', customName: 'x', toTaste: true, unit: 'bogus' } as never],
+      }),
+    ).toBeNull();
+    // Same outside toTaste: a present quantity/unit must be valid.
+    expect(
+      validateStoredRecipe({
+        ...recipe(),
+        ingredients: [{ id: 'i', customName: 'x', quantity: '2', unit: 'unit' } as never],
+      }),
+    ).toBeNull();
+    expect(
+      validateStoredRecipe({
+        ...recipe(),
+        ingredients: [{ id: 'i', customName: 'x', quantity: 2, unit: 'nope' } as never],
+      }),
+    ).toBeNull();
+    // A clean toTaste ingredient still validates.
+    expect(
+      validateStoredRecipe({
+        ...recipe(),
+        ingredients: [{ id: 'i', customName: 'Sal', toTaste: true }],
+      }),
+    ).not.toBeNull();
+  });
+
   it('enforces the form bounds for servings — integer between 1 and 12', () => {
     expect(validateStoredRecipe({ ...recipe(), servings: 0 })).toBeNull();
     expect(validateStoredRecipe({ ...recipe(), servings: 13 })).toBeNull();
@@ -142,9 +199,19 @@ describe('validateStoredRecipe', () => {
     }
   });
 
-  it('requires parseable ISO dates', () => {
+  it('requires strict ISO dates — not merely Date.parse-able', () => {
     expect(validateStoredRecipe({ ...recipe(), createdAt: 't' })).toBeNull();
     expect(validateStoredRecipe({ ...recipe(), updatedAt: 'not-a-date' })).toBeNull();
+    // Date.parse accepts these, but they are not canonical ISO —
+    // a stored record must match exactly what toISOString writes.
+    for (const loose of ['March 3, 2020', '2020-03-03', '01/01/2020', '2020-01-01 10:00:00']) {
+      expect(validateStoredRecipe({ ...recipe(), createdAt: loose })).toBeNull();
+    }
+    // Off-canonical ISO variants fail the round-trip too.
+    expect(validateStoredRecipe({ ...recipe(), updatedAt: '2020-01-02T00:00:00Z' })).toBeNull();
+    expect(
+      validateStoredRecipe({ ...recipe(), createdAt: new Date().toISOString() }),
+    ).not.toBeNull();
   });
 
   it('rejects a coverPhotoId not present in photos', () => {

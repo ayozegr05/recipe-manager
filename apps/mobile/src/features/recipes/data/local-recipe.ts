@@ -120,7 +120,13 @@ function isPositiveInt(value: unknown, max: number): value is number {
 }
 
 function isValidIsoDate(value: unknown): value is string {
-  return typeof value === 'string' && !Number.isNaN(Date.parse(value));
+  // Canonical ISO only — exactly what Date#toISOString() writes.
+  // Date.parse alone is too permissive ('March 3, 2020' parses fine).
+  return (
+    typeof value === 'string' &&
+    !Number.isNaN(Date.parse(value)) &&
+    new Date(value).toISOString() === value
+  );
 }
 
 function hasUniqueIds(items: { id: string }[]): boolean {
@@ -129,21 +135,36 @@ function hasUniqueIds(items: { id: string }[]): boolean {
 
 function isValidIngredient(value: unknown): value is RecipeIngredient {
   if (!isRecord(value) || typeof value.id !== 'string' || value.id === '') return false;
-  const hasCatalogRef =
-    typeof value.ingredientId === 'string' && isIngredientId(value.ingredientId);
+  // ingredientId must be absent or a VALID catalog ref — an unknown id
+  // can never tag along with a custom name.
+  if (
+    value.ingredientId != null &&
+    (typeof value.ingredientId !== 'string' || !isIngredientId(value.ingredientId))
+  ) {
+    return false;
+  }
+  const hasCatalogRef = typeof value.ingredientId === 'string';
   const hasCustomName = typeof value.customName === 'string' && value.customName.trim() !== '';
   // Exactly one of catalog ref / custom name.
   if (hasCatalogRef === hasCustomName) return false;
   if (value.toTaste != null && typeof value.toTaste !== 'boolean') return false;
-  const hasQuantity = typeof value.quantity === 'number';
-  const hasUnit = typeof value.unit === 'string' && UNITS.has(value.unit);
-  const toTaste = value.toTaste === true;
-  // quantity+unit XOR toTaste; quantity must be a positive finite number.
-  if (toTaste && (hasQuantity || hasUnit)) return false;
-  if (!toTaste && !(hasQuantity && hasUnit)) return false;
-  if (hasQuantity && (!Number.isFinite(value.quantity) || (value.quantity as number) <= 0)) {
+  // Present fields must carry valid types even when unused — a toTaste
+  // ingredient with quantity:'2' or an unknown unit is still corrupt.
+  if (
+    value.quantity != null &&
+    (typeof value.quantity !== 'number' || !Number.isFinite(value.quantity) || value.quantity <= 0)
+  ) {
     return false;
   }
+  if (value.unit != null && (typeof value.unit !== 'string' || !UNITS.has(value.unit))) {
+    return false;
+  }
+  const hasQuantity = value.quantity != null;
+  const hasUnit = value.unit != null;
+  const toTaste = value.toTaste === true;
+  // quantity+unit XOR toTaste.
+  if (toTaste && (hasQuantity || hasUnit)) return false;
+  if (!toTaste && !(hasQuantity && hasUnit)) return false;
   if (value.note != null && typeof value.note !== 'string') return false;
   return true;
 }

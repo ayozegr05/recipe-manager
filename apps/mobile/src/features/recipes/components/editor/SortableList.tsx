@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  Animated,
+  Easing,
   PanResponder,
   ScrollView,
   StyleSheet,
@@ -19,6 +21,8 @@ const FALLBACK_EXTENT = 64;
 const EDGE_ZONE = 72;
 /** Max auto-scroll speed in px per frame. */
 const AUTO_SCROLL_PX = 14;
+/** Neighbor shift animation — quick enough to track, soft enough to read. */
+const NEIGHBOR_MS = 170;
 
 /**
  * Drop slot for a vertical drag, from cumulative tops and per-row
@@ -58,7 +62,8 @@ export function clampTranslate(
 
 /**
  * Auto-scroll speed for a pointer at `relY` inside a viewport of
- * `viewportHeight` — proportional inside the edge zones, zero elsewhere.
+ * `viewportHeight` — progressive: it ramps linearly from 0 to
+ * AUTO_SCROLL_PX across each edge zone and stays 0 in the middle.
  */
 export function autoScrollSpeed(relY: number, viewportHeight: number): number {
   if (relY < EDGE_ZONE) return -AUTO_SCROLL_PX * (1 - relY / EDGE_ZONE);
@@ -98,12 +103,21 @@ export interface SortableListProps<T> {
  * lists are short) — because a FlatList renders each row in its own
  * cell view, and on Android a translateY inside a cell cannot paint
  * above the sibling cells: the dragged row slid underneath its
- * neighbours and looked detached from the finger. Here elevation and
- * zIndex on the row itself order it against the other rows, every row's
- * extent is measured via onLayout (gaps included), the translation is
- * clamped to the list's real bounds, and the drop index comes from
- * boundary crossing — the row can never escape and the result is always
- * a valid index. Auto-scroll kicks in near the viewport edges.
+ * neighbours and looked detached from the finger.
+ *
+ * Performance model — gestures never re-render the list:
+ *  - The dragged row's translateY lives in a single Animated.Value
+ *    updated imperatively every frame (finger dy + scroll delta,
+ *    clamped). React state changes only when the drag starts or ends.
+ *  - Neighbor rows each own an Animated.Value; when the computed drop
+ *    index crosses a boundary their offsets ease to the new slot with
+ *    a short timing on the native driver — no per-move setState, no
+ *    instant jumps.
+ *  - PanResponder, onScroll and the auto-scroll ticker all funnel
+ *    through applyDragPosition(), so the animated translate is written
+ *    exactly once per source event and stays consistent whoever fires.
+ *  - Auto-scroll accelerates progressively inside the edge zones and
+ *    is clamped to the real content size.
  */
 export function SortableList<T>({
   data,
@@ -120,17 +134,23 @@ export function SortableList<T>({
   const scrollPosRef = useRef(0);
   const heightsRef = useRef(new Map<string, number>());
   const wrapRef = useRef<{ pageY: number; height: number }>({ pageY: 0, height: 0 });
+  // Per-row animated offsets (neighbors) + the dragged row's translate.
+  const dragAnim = useRef(new Animated.Value(0)).current;
+  const rowAnimsRef = useRef(new Map<string, Animated.Value>());
   const dragRef = useRef<{
     index: number;
     dy: number;
     scroll0: number;
     gestureDy: number;
     pointerY: number;
+    target: number;
   } | null>(null);
   const panActiveRef = useRef(false);
   const edgeRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const contentHeightRef = useRef(0);
-  const [drag, setDrag] = useState<{ index: number; dy: number } | null>(null);
+  // `drag` exists only to drive render-time concerns (zIndex, isDragging,
+  // scroll lock) — the position itself is animated, never in state.
+  const [drag, setDrag] = useState<{ index: number } | null>(null);
   // PanResponder callbacks are created once — they must read the latest
   // data through refs or a later add/remove would leave stale geometry.
   const dataRef = useRef(data);
@@ -148,6 +168,15 @@ export function SortableList<T>({
     });
     return () => register?.(null);
   }, [register]);
+
+  const rowAnimFor = (key: string) => {
+    let anim = rowAnimsRef.current.get(key);
+    if (!anim) {
+      anim = new Animated.Value(0);
+      rowAnimsRef.current.set(key, anim);
+    }
+    return anim;
+  };
 
   const topsOf = () => {
     const tops: number[] = [];
@@ -171,13 +200,64 @@ export function SortableList<T>({
 
   // The auto-scroll interval dies with the component — a late tick on an
   // unmounted list could still mutate refs and warn on setState.
-  useEffect(() => stopAutoScroll, []);
+  useEffect(() => {
+    const anims = rowAnimsRef.current;
+    const dragged = dragAnim;
+    return () => {
+      stopAutoScroll();
+      anims.forEach((a) => a.stopAnimation());
+      dragged.stopAnimation();
+    };
+  }, [dragAnim]);
 
-  const updateDrag = (dy: number) => {
+  /**
+   * Slide every non-dragged row to the offset its new target slot
+   * implies — animated, so re-targeting mid-gesture eases instead of
+   * popping. Rows outside the affected range ease back to zero.
+   */
+  const shiftNeighbors = (fromIndex: number, target: number, dragHeight: number) => {
+    dataRef.current.forEach((item, i) => {
+      if (i === fromIndex) return;
+      const desired =
+        i > fromIndex && i <= target
+          ? -dragHeight // make room on the drop side
+          : i >= target && i < fromIndex
+            ? dragHeight
+            : 0;
+      const anim = rowAnimFor(keyExtractorRef.current(item));
+      anim.stopAnimation();
+      Animated.timing(anim, {
+        toValue: desired,
+        duration: NEIGHBOR_MS,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }).start();
+    });
+  };
+
+  /**
+   * Single writer for the dragged translate + drop target. Called by the
+   * pan move handler, the auto-scroll ticker and onScroll — whoever
+   * fires last, the same formula runs: finger dy plus the scroll delta
+   * accumulated since the gesture began, clamped to the list bounds.
+   */
+  const applyDragPosition = () => {
     const d = dragRef.current;
     if (!d) return;
-    d.dy = dy;
-    setDrag({ index: d.index, dy });
+    const { tops, heights } = topsOf();
+    const translate = clampTranslate(
+      tops,
+      heights,
+      d.index,
+      d.gestureDy + (scrollPosRef.current - d.scroll0),
+    );
+    d.dy = translate;
+    dragAnim.setValue(translate);
+    const target = computeDropIndex(tops, heights, d.index, translate);
+    if (target !== d.target) {
+      d.target = target;
+      shiftNeighbors(d.index, target, heights[d.index]);
+    }
   };
 
   const beginDrag = (index: number) => {
@@ -190,8 +270,20 @@ export function SortableList<T>({
       scroll0: scrollPosRef.current,
       gestureDy: 0,
       pointerY: 0,
+      target: index,
     };
-    setDrag({ index, dy: 0 });
+    dragAnim.setValue(0);
+    setDrag({ index });
+  };
+
+  /** Snap every animated offset back to rest — drop or cancel both end here. */
+  const settleRows = () => {
+    dragAnim.stopAnimation();
+    dragAnim.setValue(0);
+    rowAnimsRef.current.forEach((a) => {
+      a.stopAnimation();
+      a.setValue(0);
+    });
   };
 
   const finishDrag = () => {
@@ -201,6 +293,7 @@ export function SortableList<T>({
     if (d) {
       const { tops, heights } = topsOf();
       const target = computeDropIndex(tops, heights, d.index, d.dy);
+      settleRows();
       if (target !== d.index) onReorder(d.index, target);
     }
     dragRef.current = null;
@@ -216,6 +309,7 @@ export function SortableList<T>({
     panActiveRef.current = false;
     stopAutoScroll();
     dragRef.current = null;
+    settleRows();
     setDrag(null);
   };
   const cancelDragRef = useRef(cancelDrag);
@@ -236,10 +330,17 @@ export function SortableList<T>({
       contentHeightRef.current,
       viewport.height,
     );
+    if (next === scrollPosRef.current) {
+      // Real content edge reached — the ticker stops itself instead of
+      // burning frames re-issuing the same offset.
+      stopAutoScroll();
+      return;
+    }
     scrollPosRef.current = next;
     scrollRef.current?.scrollTo({ y: next, animated: false });
-    const { tops, heights } = topsOf();
-    updateDrag(clampTranslate(tops, heights, d.index, d.gestureDy + (next - d.scroll0)));
+    // The scroll moved content under a still finger — resync (the
+    // onScroll event does this too; same formula, same result).
+    applyDragPosition();
   };
 
   const ensureAutoScroll = () => {
@@ -266,14 +367,7 @@ export function SortableList<T>({
         if (!d) return;
         d.pointerY = g.moveY;
         d.gestureDy = g.dy;
-        const { tops, heights } = topsOf();
-        const translate = clampTranslate(
-          tops,
-          heights,
-          d.index,
-          g.dy + (scrollPosRef.current - d.scroll0),
-        );
-        updateDrag(translate);
+        applyDragPosition();
         ensureAutoScroll();
       },
       onPanResponderRelease: () => finishDragRef.current(),
@@ -282,12 +376,11 @@ export function SortableList<T>({
     }),
   ).current;
 
-  const targetIndex = (() => {
-    if (drag == null) return -1;
-    const { tops, heights } = topsOf();
-    return computeDropIndex(tops, heights, drag.index, drag.dy);
-  })();
-  const dragHeights = drag != null ? topsOf().heights : [];
+  // Drop stale per-row anim values when items leave the list.
+  const liveKeys = new Set(data.map(keyExtractor));
+  for (const key of rowAnimsRef.current.keys()) {
+    if (!liveKeys.has(key)) rowAnimsRef.current.delete(key);
+  }
 
   return (
     <View
@@ -307,17 +400,8 @@ export function SortableList<T>({
         onScroll={(e) => {
           scrollPosRef.current = e.nativeEvent.contentOffset.y;
           // Auto-scroll moves content under a still finger — recompute.
-          const d = dragRef.current;
-          if (d != null && panActiveRef.current) {
-            const { tops, heights } = topsOf();
-            updateDrag(
-              clampTranslate(
-                tops,
-                heights,
-                d.index,
-                d.gestureDy + (scrollPosRef.current - d.scroll0),
-              ),
-            );
+          if (dragRef.current != null && panActiveRef.current) {
+            applyDragPosition();
           }
         }}
         onContentSizeChange={(_w, h) => {
@@ -327,20 +411,11 @@ export function SortableList<T>({
       >
         {header}
         {data.map((item, index) => {
-          const isDragging = drag?.index === index;
-          let offset = 0;
-          if (drag != null) {
-            if (isDragging) {
-              offset = drag.dy;
-            } else if (index > drag.index && index <= targetIndex) {
-              offset = -dragHeights[drag.index]; // make room on the drop side
-            } else if (index >= targetIndex && index < drag.index) {
-              offset = dragHeights[drag.index];
-            }
-          }
           const key = keyExtractor(item);
+          const isDragging = drag?.index === index;
+          const translate = isDragging ? dragAnim : rowAnimFor(key);
           return (
-            <View
+            <Animated.View
               key={key}
               collapsable={false}
               onLayout={(e) => {
@@ -348,7 +423,7 @@ export function SortableList<T>({
                 if (h > 0) heightsRef.current.set(key, h);
               }}
               style={{
-                transform: [{ translateY: offset }],
+                transform: [{ translateY: translate }],
                 zIndex: isDragging ? 10 : 0,
                 elevation: isDragging ? 4 : 0,
               }}
@@ -362,7 +437,7 @@ export function SortableList<T>({
                   if (!panActiveRef.current) finishDrag();
                 },
               })}
-            </View>
+            </Animated.View>
           );
         })}
         {footer}

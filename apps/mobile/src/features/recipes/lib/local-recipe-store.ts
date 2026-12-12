@@ -21,6 +21,11 @@ import { validateStoredRecipe, type LocalRecipe } from '../data/local-recipe';
  *    in-memory cache AFTER the write succeeds — a failed save never
  *    contaminates the data handed to later writes. The queue itself
  *    stays alive across errors.
+ *  - A rejected write is reconciled before reporting: when the adapter
+ *    raised AFTER the bytes landed, a read-back confirms the snapshot
+ *    and the save resolves. When the outcome cannot be proven either
+ *    way the error surfaces as 'write-uncertain', so callers keep any
+ *    photo files the persisted snapshot may already reference.
  *
  * Migration path (Phase 4): swap this AsyncStorage implementation for an
  * API-backed `RecipeStore`; the provider contract and storage semantics
@@ -45,7 +50,7 @@ export interface RecipeStore {
 
 export class LocalRecipeStoreError extends Error {
   constructor(
-    public readonly reason: 'not-hydrated' | 'write-failed' | 'invalid',
+    public readonly reason: 'not-hydrated' | 'write-failed' | 'write-uncertain' | 'invalid',
     message: string,
   ) {
     super(message);
@@ -151,12 +156,44 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         const index = cache.findIndex((r) => r.id === recipe.id);
         // Candidate snapshot: the committed cache is replaced only AFTER
         // persistence succeeds, so a failed write can never contaminate
-        // the base of later saves. An ambiguous failure (error raised
-        // after bytes landed) is superseded by the next successful
-        // persist — the file is always a full snapshot, never an append.
+        // the base of later saves.
         const candidate =
           index === -1 ? [...cache, recipe] : cache.map((r) => (r.id === recipe.id ? recipe : r));
-        await persist(candidate);
+        try {
+          await persist(candidate);
+        } catch (writeError) {
+          // Ambiguous failure: the adapter may have raised AFTER the
+          // bytes were already flushed. Read the storage back before
+          // reporting — a confirmed snapshot reconciles to success.
+          let settled: 'confirmed' | 'absent' | 'unknown';
+          try {
+            const raw = await storage.getItem(LOCAL_RECIPES_STORAGE_KEY);
+            const parsed = raw == null ? null : (JSON.parse(raw) as StoredFile);
+            settled =
+              parsed != null &&
+              parsed.version === STORAGE_VERSION &&
+              JSON.stringify(parsed.recipes) === JSON.stringify(candidate)
+                ? 'confirmed'
+                : 'absent';
+          } catch {
+            settled = 'unknown';
+          }
+          if (settled === 'confirmed') {
+            cache = candidate;
+            return;
+          }
+          // 'absent' — the write provably did not land: ordinary
+          // failure, previous content intact, the real error surfaces.
+          // 'unknown' — the read-back itself failed or came back
+          // corrupt: the stored snapshot may already reference this
+          // recipe's photo files, so callers must keep them (the orphan
+          // sweeper reaps unreferenced files later).
+          if (settled === 'absent') throw writeError;
+          throw new LocalRecipeStoreError(
+            'write-uncertain',
+            'write outcome unknown — stored state may already contain it',
+          );
+        }
         cache = candidate;
       });
       // Keep the queue alive after failures: swallow for the chain,
