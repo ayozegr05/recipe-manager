@@ -229,3 +229,8 @@ const BY_ID = new Map(INGREDIENT_CATALOG.map((entry) => [entry.id, entry]));
 export function getCatalogIngredient(id: IngredientId): CatalogIngredient | undefined {
   return BY_ID.get(id);
 }
+
+/** Type guard for strings arriving from untyped sources (storage, input). */
+export function isIngredientId(value: string): value is IngredientId {
+  return BY_ID.has(value as IngredientId);
+}

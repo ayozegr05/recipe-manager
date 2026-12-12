@@ -1,0 +1,313 @@
+import { useCallback, useRef, useState } from 'react';
+import { Alert, KeyboardAvoidingView, Platform, StyleSheet, View } from 'react-native';
+import {
+  Stack,
+  router,
+  useFocusEffect,
+  useLocalSearchParams,
+  useNavigation,
+  usePreventRemove,
+  type Href,
+} from 'expo-router';
+import { useI18n } from '@/i18n';
+import { spacing } from '@/design-system/tokens';
+import { AppText, Button, EmptyState, Screen } from '@/design-system/components';
+import {
+  LOCAL_RECIPE_ID_PREFIX,
+  MAX_RECIPE_PHOTOS,
+  isLocalRecipe,
+  type LocalRecipe,
+} from '@/features/recipes/data/local-recipe';
+import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
+import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
+import {
+  draftToRecipe,
+  isDraftDirty,
+  isDraftValid,
+  validateDraft,
+  type DraftErrors,
+} from '@/features/recipes/lib/recipe-draft';
+import {
+  capturePhotoFromCamera,
+  createId,
+  deletePhotoFile,
+  persistPickedPhoto,
+  pickPhotosFromGallery,
+} from '@/features/recipes/lib/recipe-photos';
+import { StepIndicator } from '@/features/recipes/components/editor/StepIndicator';
+import { GeneralInfoStep } from '@/features/recipes/components/editor/GeneralInfoStep';
+import { IngredientsEditor } from '@/features/recipes/components/editor/IngredientsEditor';
+import { StepsEditor } from '@/features/recipes/components/editor/StepsEditor';
+import type { MessageKey } from '@/i18n/locales/en';
+
+const STEP_KEYS = [
+  'recipeEditor.step.general',
+  'recipeEditor.step.ingredients',
+  'recipeEditor.step.steps',
+] as const;
+
+/** Which step owns each validation error key — used to jump on failure. */
+const STEP_ERROR_KEYS: (keyof DraftErrors)[][] = [
+  ['title', 'category', 'difficulty', 'servings', 'prepMinutes', 'cookMinutes', 'photos'],
+  ['ingredients'],
+  ['steps'],
+];
+
+/**
+ * Three-step recipe editor — creation and editing share the same form.
+ * The draft lives in RecipeDraftProvider so step navigation and the
+ * preview route never lose work; unsaved changes trigger a localized
+ * confirmation (including Android back). Save is guarded against
+ * double taps and keeps the draft intact on failure.
+ */
+export default function RecipeFormScreen() {
+  const { t, locale } = useI18n();
+  const { id } = useLocalSearchParams<{ id?: string }>();
+  const { getRecipe, saveLocalRecipe, status } = useRecipes();
+  const { draft, sourceRecipe, startNewDraft, startEditDraft, updateDraft, clearDraft } =
+    useRecipeDraft();
+
+  const [step, setStep] = useState(0);
+  const [errors, setErrors] = useState<DraftErrors>({});
+  const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [photoNotice, setPhotoNotice] = useState<MessageKey | null>(null);
+  const [photosBusy, setPhotosBusy] = useState(false);
+  // The form initializes once per editing session — returning from the
+  // preview must not reset the draft.
+  const initializedFor = useRef<string | null>(null);
+
+  useFocusEffect(
+    useCallback(() => {
+      // Wait for store hydration — editing before it would start a NEW
+      // draft because getRecipe can't see local recipes yet.
+      if (status === 'loading') return;
+      const key = id ?? 'new';
+      if (initializedFor.current === key && draft != null) return;
+      initializedFor.current = key;
+      const source = id ? getRecipe(id) : undefined;
+      if (source && isLocalRecipe(source)) {
+        startEditDraft(source);
+      } else {
+        startNewDraft();
+      }
+    }, [id, draft, status, getRecipe, startEditDraft, startNewDraft]),
+  );
+
+  const navigation = useNavigation();
+  const dirty = draft != null && isDraftDirty(draft, sourceRecipe ?? undefined);
+  const savedRef = useRef(false);
+  usePreventRemove(dirty && !savedRef.current, ({ data }) => {
+    Alert.alert(t('recipeEditor.discard.title'), t('recipeEditor.discard.body'), [
+      { text: t('recipeEditor.discard.keep'), style: 'cancel' },
+      {
+        text: t('recipeEditor.discard.confirm'),
+        style: 'destructive',
+        onPress: () => {
+          // Cancel cleans only NEW photo files never referenced elsewhere.
+          draft?.photos.filter((p) => p.isNew).forEach((p) => deletePhotoFile(p.fileName));
+          clearDraft();
+          navigation.dispatch(data.action);
+        },
+      },
+    ]);
+  });
+
+  if (!draft) {
+    return (
+      <Screen edges={['left', 'right', 'bottom']}>
+        <EmptyState title={t('recipeDetail.notFound')} />
+      </Screen>
+    );
+  }
+
+  const err = (key: keyof DraftErrors) =>
+    errors[key]
+      ? t(`recipeEditor.errors.${errors[key]}` as MessageKey, { min: 1, max: MAX_RECIPE_PHOTOS })
+      : undefined;
+
+  const stepHasErrors = (stepIndex: number, all: DraftErrors) =>
+    STEP_ERROR_KEYS[stepIndex].some((k) => all[k] != null);
+
+  const goNext = () => {
+    const all = validateDraft(draft);
+    setErrors(all);
+    if (stepHasErrors(step, all)) return;
+    setStep(step + 1);
+  };
+
+  const goBack = () => {
+    setErrors({});
+    setStep(Math.max(0, step - 1));
+  };
+
+  const ingest = async (outcome: Awaited<ReturnType<typeof pickPhotosFromGallery>>) => {
+    if (outcome.kind === 'denied') {
+      setPhotoNotice('recipeEditor.photoDenied');
+      return;
+    }
+    if (outcome.kind !== 'assets') return;
+    setPhotosBusy(true);
+    setPhotoNotice(null);
+    try {
+      const slots = MAX_RECIPE_PHOTOS - draft.photos.length;
+      const added = [];
+      for (const asset of outcome.assets.slice(0, slots)) {
+        const fileName = await persistPickedPhoto(asset);
+        added.push({ id: createId(), fileName, isNew: true });
+      }
+      if (added.length > 0) {
+        const photos = [...draft.photos, ...added];
+        updateDraft({ photos, coverPhotoId: draft.coverPhotoId ?? photos[0]?.id ?? null });
+      }
+    } finally {
+      setPhotosBusy(false);
+    }
+  };
+
+  const movePhoto = (photoId: string, direction: -1 | 1) => {
+    const index = draft.photos.findIndex((p) => p.id === photoId);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= draft.photos.length) return;
+    const photos = [...draft.photos];
+    const [item] = photos.splice(index, 1);
+    photos.splice(target, 0, item);
+    updateDraft({ photos });
+  };
+
+  const removePhoto = (photoId: string) => {
+    const photo = draft.photos.find((p) => p.id === photoId);
+    // New staged files are deleted now; files referenced by the stored
+    // recipe are deleted only after a successful save.
+    if (photo?.isNew) deletePhotoFile(photo.fileName);
+    const photos = draft.photos.filter((p) => p.id !== photoId);
+    const coverPhotoId =
+      draft.coverPhotoId === photoId ? (photos[0]?.id ?? null) : draft.coverPhotoId;
+    updateDraft({ photos, coverPhotoId });
+  };
+
+  const onSave = async () => {
+    if (saving) return; // duplicate-tap guard
+    const all = validateDraft(draft);
+    setErrors(all);
+    if (!isDraftValid(all)) {
+      const firstBad = STEP_ERROR_KEYS.findIndex((keys) => keys.some((k) => all[k] != null));
+      if (firstBad >= 0) setStep(firstBad);
+      return;
+    }
+    setSaving(true);
+    setSaveFailed(false);
+    try {
+      const now = new Date().toISOString();
+      const body = draftToRecipe(draft, sourceRecipe ?? undefined);
+      const recipe: LocalRecipe = {
+        ...body,
+        id: sourceRecipe?.id ?? `${LOCAL_RECIPE_ID_PREFIX}${createId()}`,
+        createdAt: sourceRecipe?.createdAt ?? now,
+        updatedAt: now,
+      };
+      await saveLocalRecipe(recipe);
+      // Save committed — safe to drop files the recipe no longer uses.
+      const keep = new Set(recipe.photos.map((p) => p.fileName));
+      sourceRecipe?.photos.forEach((p) => {
+        if (!keep.has(p.fileName)) deletePhotoFile(p.fileName);
+      });
+      draft.photos.forEach((p) => {
+        if (p.isNew && !keep.has(p.fileName)) deletePhotoFile(p.fileName);
+      });
+      savedRef.current = true;
+      clearDraft();
+      router.replace(`/recipe/${recipe.id}` as Href);
+    } catch {
+      setSaveFailed(true); // draft untouched — the user can retry
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Screen scroll edges={['left', 'right', 'bottom']}>
+      <Stack.Screen
+        options={{ title: t(sourceRecipe ? 'recipeEditor.editTitle' : 'recipeEditor.title') }}
+      />
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <View style={styles.stack}>
+          <StepIndicator current={step} stepKeys={STEP_KEYS} />
+
+          {step === 0 ? (
+            <GeneralInfoStep
+              draft={draft}
+              errors={errors}
+              onPatch={updateDraft}
+              photoHandlers={{
+                onPickGallery: () =>
+                  void pickPhotosFromGallery(MAX_RECIPE_PHOTOS - draft.photos.length).then(ingest),
+                onCaptureCamera: () => void capturePhotoFromCamera().then(ingest),
+                onSetCover: (photoId) => updateDraft({ coverPhotoId: photoId }),
+                onRemove: removePhoto,
+                onMove: movePhoto,
+                notice: photoNotice ? t(photoNotice) : undefined,
+                busy: photosBusy,
+              }}
+            />
+          ) : null}
+          {step === 1 ? (
+            <IngredientsEditor
+              ingredients={draft.ingredients}
+              onChange={(ingredients) => updateDraft({ ingredients })}
+              locale={locale}
+              error={err('ingredients')}
+            />
+          ) : null}
+          {step === 2 ? (
+            <StepsEditor
+              steps={draft.steps}
+              onChange={(steps) => updateDraft({ steps })}
+              error={err('steps')}
+            />
+          ) : null}
+
+          {saveFailed ? (
+            <AppText variant="caption" color="error" testID="form-save-error">
+              {t('recipeEditor.saveError')}
+            </AppText>
+          ) : null}
+
+          <View style={styles.navRow}>
+            {step > 0 ? (
+              <Button
+                title={t('recipeEditor.back')}
+                variant="ghost"
+                onPress={goBack}
+                testID="form-back"
+              />
+            ) : null}
+            <View style={styles.navSpacer} />
+            <Button
+              title={t('recipeEditor.preview')}
+              variant="secondary"
+              onPress={() => router.push('/recipe/preview')}
+              testID="form-preview"
+            />
+            {step < STEP_KEYS.length - 1 ? (
+              <Button title={t('recipeEditor.next')} onPress={goNext} testID="form-next" />
+            ) : (
+              <Button
+                title={saving ? t('recipeEditor.saving') : t('recipeEditor.save')}
+                loading={saving}
+                onPress={onSave}
+                testID="form-save"
+              />
+            )}
+          </View>
+        </View>
+      </KeyboardAvoidingView>
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  stack: { gap: spacing.lg, paddingBottom: spacing.xl },
+  navRow: { flexDirection: 'row', gap: spacing.sm, alignItems: 'center' },
+  navSpacer: { flex: 1 },
+});

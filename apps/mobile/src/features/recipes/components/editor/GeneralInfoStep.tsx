@@ -1,0 +1,180 @@
+import { StyleSheet, View } from 'react-native';
+import { RECIPE_DIFFICULTIES, type RecipeDifficulty } from '@recipe-manager/shared';
+import { useI18n } from '@/i18n';
+import { spacing } from '@/design-system/tokens';
+import { AppText, Chip, TextInput } from '@/design-system/components';
+import { CATEGORY_LABEL_KEYS, RECIPE_CATEGORIES, type CategoryId } from '../../data/demo-recipes';
+import type { DraftErrors, RecipeDraft } from '../../lib/recipe-draft';
+import { MIN_SERVINGS, MAX_SERVINGS } from '../../lib/quantity';
+import { PhotoManager } from './PhotoManager';
+import type { MessageKey } from '@/i18n/locales/en';
+
+export interface GeneralInfoStepProps {
+  draft: RecipeDraft;
+  errors: DraftErrors;
+  onPatch: (patch: Partial<RecipeDraft>) => void;
+  photoHandlers: {
+    onPickGallery: () => void;
+    onCaptureCamera: () => void;
+    onSetCover: (id: string) => void;
+    onRemove: (id: string) => void;
+    onMove: (id: string, direction: -1 | 1) => void;
+    notice?: string;
+    busy?: boolean;
+  };
+  testID?: string;
+}
+
+function parseMinutes(raw: string): number | undefined {
+  if (!/^\d+$/.test(raw.trim())) return undefined;
+  const v = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
+/**
+ * Step 1 — general info: photos, name, description, category, servings,
+ * prep/cook minutes with an auto-computed total, and difficulty.
+ * Inputs keep raw text; numeric validation happens on Next/save.
+ */
+export function GeneralInfoStep({
+  draft,
+  errors,
+  onPatch,
+  photoHandlers,
+  testID = 'step-general',
+}: GeneralInfoStepProps) {
+  const { t } = useI18n();
+  const err = (key: keyof DraftErrors, params?: Record<string, string | number>) =>
+    errors[key] ? t(`recipeEditor.errors.${errors[key]}` as MessageKey, params) : undefined;
+
+  const prep = parseMinutes(draft.prepMinutes);
+  const cook = parseMinutes(draft.cookMinutes);
+  const total = (prep ?? 0) + (cook ?? 0);
+
+  return (
+    <View style={styles.stack} testID={testID}>
+      <PhotoManager
+        photos={draft.photos}
+        coverPhotoId={draft.coverPhotoId}
+        onPickGallery={photoHandlers.onPickGallery}
+        onCaptureCamera={photoHandlers.onCaptureCamera}
+        onSetCover={photoHandlers.onSetCover}
+        onRemove={photoHandlers.onRemove}
+        onMove={photoHandlers.onMove}
+        notice={photoHandlers.notice}
+        busy={photoHandlers.busy}
+        error={err('photos', { max: 3 })}
+      />
+
+      <TextInput
+        label={t('recipeEditor.field.title')}
+        value={draft.title}
+        onChangeText={(title) => onPatch({ title })}
+        error={err('title')}
+        testID={`${testID}-title`}
+      />
+      <TextInput
+        label={t('recipeEditor.field.description')}
+        value={draft.description}
+        onChangeText={(description) => onPatch({ description })}
+        multiline
+        testID={`${testID}-description`}
+      />
+
+      <View>
+        <AppText variant="label" color="textSecondary" style={styles.fieldLabel}>
+          {t('recipeEditor.field.category')}
+        </AppText>
+        <View style={styles.chips}>
+          {RECIPE_CATEGORIES.map((id: CategoryId) => (
+            <Chip
+              key={id}
+              label={t(CATEGORY_LABEL_KEYS[id] as MessageKey)}
+              selected={draft.categoryId === id}
+              onPress={() => onPatch({ categoryId: id })}
+              testID={`${testID}-category-${id}`}
+            />
+          ))}
+        </View>
+        {errors.category ? (
+          <AppText variant="caption" color="error" testID={`${testID}-category-error`}>
+            {err('category')}
+          </AppText>
+        ) : null}
+      </View>
+
+      <View style={styles.rowFields}>
+        <View style={styles.fieldHalf}>
+          <TextInput
+            label={t('recipeEditor.field.servings')}
+            value={draft.servings}
+            onChangeText={(servings) => onPatch({ servings })}
+            keyboardType="number-pad"
+            error={err('servings', { min: MIN_SERVINGS, max: MAX_SERVINGS })}
+            testID={`${testID}-servings`}
+          />
+        </View>
+        <View style={styles.fieldHalf}>
+          <TextInput
+            label={t('recipeEditor.field.prep')}
+            value={draft.prepMinutes}
+            onChangeText={(prepMinutes) => onPatch({ prepMinutes })}
+            keyboardType="number-pad"
+            error={err('prepMinutes')}
+            testID={`${testID}-prep`}
+          />
+        </View>
+      </View>
+      <View style={styles.rowFields}>
+        <View style={styles.fieldHalf}>
+          <TextInput
+            label={t('recipeEditor.field.cook')}
+            value={draft.cookMinutes}
+            onChangeText={(cookMinutes) => onPatch({ cookMinutes })}
+            keyboardType="number-pad"
+            error={err('cookMinutes')}
+            testID={`${testID}-cook`}
+          />
+        </View>
+        <View style={styles.fieldHalf}>
+          <AppText variant="label" color="textSecondary" style={styles.fieldLabel}>
+            {t('recipeEditor.field.total')}
+          </AppText>
+          <AppText variant="body" testID={`${testID}-total`}>
+            {total > 0 ? t('recipes.minutes', { count: total }) : '—'}
+          </AppText>
+        </View>
+      </View>
+
+      <View>
+        <AppText variant="label" color="textSecondary" style={styles.fieldLabel}>
+          {t('recipeEditor.field.difficulty')}
+        </AppText>
+        <View style={styles.chips}>
+          {RECIPE_DIFFICULTIES.map((d: RecipeDifficulty) => (
+            <Chip
+              key={d}
+              label={t(`recipeDetail.difficulty.${d}` as MessageKey)}
+              selected={draft.difficulty === d}
+              onPress={() => onPatch({ difficulty: d })}
+              testID={`${testID}-difficulty-${d}`}
+            />
+          ))}
+        </View>
+        {errors.difficulty ? (
+          <AppText variant="caption" color="error" testID={`${testID}-difficulty-error`}>
+            {err('difficulty')}
+          </AppText>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  stack: { gap: spacing.md },
+  fieldLabel: { marginBottom: spacing.xs },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  rowFields: { flexDirection: 'row', gap: spacing.sm },
+  fieldHalf: { flex: 1 },
+});
