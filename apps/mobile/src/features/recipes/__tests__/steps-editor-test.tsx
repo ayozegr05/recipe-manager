@@ -1,37 +1,9 @@
-import { fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen } from '@testing-library/react-native';
 import { useState } from 'react';
+import { lastDragListProps } from '@/test-utils/draglist';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { StepsEditor } from '../components/editor/StepsEditor';
 import type { RecipeStep } from '../data/demo-recipes';
-
-// DragList relies on PanResponder internals — render rows statically.
-jest.mock('react-native-draglist', () => {
-  const { View } = jest.requireActual('react-native');
-  return function MockDragList(props: {
-    data: { id: string }[];
-    renderItem: (info: {
-      item: { id: string };
-      index: number;
-      isActive: boolean;
-      onDragStart: () => void;
-      onDragEnd: () => void;
-    }) => React.ReactNode;
-  }) {
-    return (
-      <View>
-        {props.data.map((item, index) =>
-          props.renderItem({
-            item,
-            index,
-            isActive: false,
-            onDragStart: jest.fn(),
-            onDragEnd: jest.fn(),
-          }),
-        )}
-      </View>
-    );
-  };
-});
 
 let mockUuidCounter = 0;
 jest.mock('expo-crypto', () => ({ randomUUID: () => `new-${++mockUuidCounter}` }));
@@ -92,26 +64,47 @@ describe('StepsEditor', () => {
     expect(screen.getByTestId('steps-editor-num-0')).toHaveTextContent('Step 1');
   });
 
-  it('moves a step down via the accessible arrow — ids stay with their step', async () => {
+  it('shows no up/down arrows — reordering is by grip + accessibility actions', async () => {
     await renderWithProviders(<Harness initial={twoSteps} />);
-    await fireEvent.press(screen.getByTestId('steps-editor-down-0'));
+    expect(screen.queryByTestId('steps-editor-up-0')).toBeNull();
+    expect(screen.queryByTestId('steps-editor-down-0')).toBeNull();
+    expect(screen.getByTestId('steps-editor-grip-0')).toBeTruthy();
+    expect(screen.getByTestId('steps-editor-grip-1')).toBeTruthy();
+  });
+
+  it('exposes move actions only where a move is possible', async () => {
+    await renderWithProviders(<Harness initial={twoSteps} />);
+    const names = (id: string) =>
+      screen.getByTestId(id).props.accessibilityActions.map((a: { name: string }) => a.name);
+    expect(names('steps-editor-grip-0')).toEqual(['moveDown']);
+    expect(names('steps-editor-grip-1')).toEqual(['moveUp']);
+  });
+
+  it('moves a step via the accessibility action — ids stay with their step', async () => {
+    await renderWithProviders(<Harness initial={twoSteps} />);
+    await fireEvent(screen.getByTestId('steps-editor-grip-0'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'moveDown' },
+    });
     expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Segundo');
     expect(screen.getByTestId('steps-editor-text-1')).toHaveProp('value', 'Primero');
-  });
-
-  it('moves a step up via the accessible arrow', async () => {
-    await renderWithProviders(<Harness initial={twoSteps} />);
-    await fireEvent.press(screen.getByTestId('steps-editor-up-1'));
-    expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Segundo');
-  });
-
-  it('disables the arrow at the list edges', async () => {
-    await renderWithProviders(<Harness initial={twoSteps} />);
-    await fireEvent.press(screen.getByTestId('steps-editor-up-0'));
-    await fireEvent.press(screen.getByTestId('steps-editor-down-1'));
-    // Out-of-range moves are no-ops — order unchanged.
+    // Numbering follows position, content travels with its step.
+    expect(screen.getByTestId('steps-editor-num-0')).toHaveTextContent('Step 1');
+    await fireEvent(screen.getByTestId('steps-editor-grip-1'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'moveUp' },
+    });
     expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Primero');
-    expect(screen.getByTestId('steps-editor-text-1')).toHaveProp('value', 'Segundo');
+  });
+
+  it('applies the drag-and-drop result (onReordered) keeping ids and text', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(<StepsEditor steps={twoSteps} onChange={onChange} />);
+    await act(async () => {
+      lastDragListProps().onReordered(0, 1);
+    });
+    expect(onChange).toHaveBeenCalledWith([
+      { id: 'b', text: 'Segundo' },
+      { id: 'a', text: 'Primero' },
+    ]);
   });
 
   it('surfaces the validation error', async () => {

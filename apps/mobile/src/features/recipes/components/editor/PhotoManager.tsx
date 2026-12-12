@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react';
 import { useFontsLoaded } from '@/design-system/fonts';
-import { Image, Pressable, StyleSheet, View } from 'react-native';
-import { ChevronLeft, ChevronRight, ImagePlus, RefreshCw, Star, Trash2 } from 'lucide-react-native';
+import { Image, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
+import DragList from 'react-native-draglist';
+import { GripVertical, ImagePlus, RefreshCw, Star, Trash2 } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import {
   fontFamily,
   iconSizes,
   iconStrokeWidth,
+  pageGutter,
   radii,
   spacing,
   states,
@@ -15,6 +17,7 @@ import {
 import { AppText, IconButton } from '@/design-system/components';
 import { photoFileUri, MAX_RECIPE_PHOTOS } from '../../data/local-recipe';
 import type { DraftPhoto } from '../../lib/recipe-draft';
+import { reorderAccessibility, useLongPressDrag } from './DragHandle';
 import { PhotoSourceDialog } from './PhotoSourceDialog';
 
 export interface PhotoManagerProps {
@@ -26,6 +29,8 @@ export interface PhotoManagerProps {
   onRemove: (id: string) => void;
   onReplace: (id: string) => void;
   onMove: (id: string, direction: -1 | 1) => void;
+  /** Drag-and-drop result: move the photo at `from` to position `to`. */
+  onReorder: (from: number, to: number) => void;
   /** Localized note, e.g. permission denied. */
   notice?: string;
   error?: string;
@@ -33,13 +38,115 @@ export interface PhotoManagerProps {
   testID?: string;
 }
 
+const SLOT_GAP = spacing.sm;
+
+interface PhotoThumbProps {
+  photo: DraftPhoto;
+  index: number;
+  total: number;
+  width: number;
+  isCover: boolean;
+  isSelected: boolean;
+  isActive: boolean;
+  onSelect: () => void;
+  onMove: (direction: -1 | 1) => void;
+  onDragStart: () => void;
+  onDragEnd: () => void;
+  testID: string;
+}
+
+/**
+ * One draggable thumbnail. Tap selects it for the action bar; a long
+ * press lifts it for drag-reordering (visible grip badge); screen-reader
+ * users get "move earlier/later" accessibility actions instead.
+ */
+function PhotoThumb({
+  photo,
+  index,
+  total,
+  width,
+  isCover,
+  isSelected,
+  isActive,
+  onSelect,
+  onMove,
+  onDragStart,
+  onDragEnd,
+  testID,
+}: PhotoThumbProps) {
+  const { t } = useI18n();
+  const { colors } = useTheme();
+  const drag = useLongPressDrag(onDragStart, onDragEnd);
+  const actions = [
+    ...(index > 0
+      ? [{ name: 'moveLeft', label: t('recipeEditor.moveLeft'), onPerform: () => onMove(-1) }]
+      : []),
+    ...(index < total - 1
+      ? [{ name: 'moveRight', label: t('recipeEditor.moveRight'), onPerform: () => onMove(1) }]
+      : []),
+  ];
+  return (
+    <Pressable
+      {...drag}
+      {...reorderAccessibility(actions)}
+      onPress={onSelect}
+      accessibilityRole="button"
+      accessibilityState={{ selected: isSelected }}
+      accessibilityLabel={`${t('recipeEditor.photos')} ${index + 1}`}
+      accessibilityHint={t('recipeEditor.dragHandleHint')}
+      style={[
+        styles.slotBase,
+        {
+          width,
+          height: (width * 3) / 4,
+          borderColor: isActive || isSelected ? colors.primary : colors.border,
+        },
+        isActive && styles.lifted,
+      ]}
+      testID={testID}
+    >
+      <Image
+        source={{ uri: photoFileUri(photo.fileName) }}
+        style={styles.slotImage}
+        testID={testID.replace('-item-', '-image-')}
+      />
+      {isCover ? (
+        <View style={[styles.slotCover, { backgroundColor: colors.accent }]}>
+          <Star
+            size={iconSizes.sm - 4}
+            strokeWidth={iconStrokeWidth}
+            color={colors.onAccent}
+            fill={colors.onAccent}
+          />
+        </View>
+      ) : null}
+      <View
+        pointerEvents="none"
+        style={[styles.grip, { backgroundColor: colors.surface }]}
+        testID={testID.replace('-item-', '-grip-')}
+      >
+        <GripVertical
+          size={iconSizes.sm}
+          strokeWidth={iconStrokeWidth}
+          color={colors.textSecondary}
+        />
+      </View>
+    </Pressable>
+  );
+}
+
+function Gap() {
+  return <View style={{ width: SLOT_GAP }} />;
+}
+
 /**
  * Photo management for step 1. Empty state: a tappable placeholder area
  * inviting the first photo. With photos: the cover in 16:9 plus exactly
  * MAX_RECIPE_PHOTOS fixed thumbnail slots — empty slots double as the
  * add affordance, so new photos are always discoverable without
- * scrolling. A shared action bar (cover, move, replace, remove) acts on
- * the selected thumbnail with full-size accessible targets.
+ * scrolling. Thumbnails reorder by long-press drag (cover designation is
+ * independent of order); a shared action bar (cover, replace, remove)
+ * acts on the selected thumbnail with full-size accessible targets.
  */
 export function PhotoManager({
   photos,
@@ -50,6 +157,7 @@ export function PhotoManager({
   onRemove,
   onReplace,
   onMove,
+  onReorder,
   notice,
   error,
   busy = false,
@@ -58,7 +166,13 @@ export function PhotoManager({
   const { t } = useI18n();
   const { colors } = useTheme();
   const fontsLoaded = useFontsLoaded();
+  const { width: windowWidth } = useWindowDimensions();
   const [sourceOpen, setSourceOpen] = useState(false);
+  // Thumbnail width derives from the measured row (window width minus the
+  // page gutters until the first layout), so three slots always fit.
+  const [rowWidth, setRowWidth] = useState(windowWidth - 2 * pageGutter);
+  const slotWidth = Math.floor((rowWidth - SLOT_GAP * (MAX_RECIPE_PHOTOS - 1)) / MAX_RECIPE_PHOTOS);
+  const emptySlots = Array.from({ length: MAX_RECIPE_PHOTOS - photos.length });
   const coverId = coverPhotoId ?? photos[0]?.id;
   const coverPhoto = photos.find((p) => p.id === coverId) ?? photos[0];
 
@@ -80,7 +194,6 @@ export function PhotoManager({
     setSourceOpen(false);
     action();
   };
-  const slots = Array.from({ length: MAX_RECIPE_PHOTOS }, (_, i) => photos[i]);
 
   return (
     <View testID={testID}>
@@ -151,40 +264,42 @@ export function PhotoManager({
             </View>
           </View>
 
-          <View style={styles.slots}>
-            {slots.map((photo, index) =>
-              photo ? (
-                <Pressable
-                  key={photo.id}
-                  onPress={() => setSelectedId(photo.id)}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: photo.id === selectedId }}
-                  accessibilityLabel={`${t('recipeEditor.photos')} ${index + 1}`}
-                  style={[
-                    styles.slot,
-                    {
-                      borderColor: photo.id === selectedId ? colors.primary : colors.border,
-                    },
-                  ]}
+          <View
+            style={styles.slots}
+            onLayout={(e) => setRowWidth(e.nativeEvent.layout.width)}
+            testID={`${testID}-slots`}
+          >
+            <DragList
+              horizontal
+              scrollEnabled={false}
+              data={photos}
+              keyExtractor={(photo) => photo.id}
+              onReordered={onReorder}
+              containerStyle={{
+                width: photos.length * slotWidth + (photos.length - 1) * SLOT_GAP,
+                flexGrow: 0,
+              }}
+              ItemSeparatorComponent={Gap}
+              renderItem={({ item, index, isActive, onDragStart, onDragEnd }) => (
+                <PhotoThumb
+                  photo={item}
+                  index={index}
+                  total={photos.length}
+                  width={slotWidth}
+                  isCover={item.id === coverId}
+                  isSelected={item.id === selectedId}
+                  isActive={isActive}
+                  onSelect={() => setSelectedId(item.id)}
+                  onMove={(direction) => onMove(item.id, direction)}
+                  onDragStart={onDragStart}
+                  onDragEnd={onDragEnd}
                   testID={`${testID}-item-${index}`}
-                >
-                  <Image
-                    source={{ uri: photoFileUri(photo.fileName) }}
-                    style={styles.slotImage}
-                    testID={`${testID}-image-${index}`}
-                  />
-                  {photo.id === coverId ? (
-                    <View style={[styles.slotCover, { backgroundColor: colors.accent }]}>
-                      <Star
-                        size={iconSizes.sm - 4}
-                        strokeWidth={iconStrokeWidth}
-                        color={colors.onAccent}
-                        fill={colors.onAccent}
-                      />
-                    </View>
-                  ) : null}
-                </Pressable>
-              ) : (
+                />
+              )}
+            />
+            {emptySlots.map((_, k) => {
+              const index = photos.length + k;
+              return (
                 <Pressable
                   key={`empty-${index}`}
                   onPress={openSource}
@@ -192,9 +307,15 @@ export function PhotoManager({
                   accessibilityLabel={t('recipeEditor.addPhotos')}
                   disabled={busy}
                   style={[
-                    styles.slot,
+                    styles.slotBase,
                     styles.slotEmpty,
-                    { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderStrong },
+                    {
+                      width: slotWidth,
+                      height: (slotWidth * 3) / 4,
+                      marginLeft: SLOT_GAP,
+                      backgroundColor: colors.surfaceSecondary,
+                      borderColor: colors.borderStrong,
+                    },
                   ]}
                   testID={`${testID}-slot-${index}`}
                 >
@@ -204,8 +325,8 @@ export function PhotoManager({
                     color={colors.textSecondary}
                   />
                 </Pressable>
-              ),
-            )}
+              );
+            })}
           </View>
 
           {selectedPhoto ? (
@@ -221,24 +342,6 @@ export function PhotoManager({
                 disabled={selectedPhoto.id === coverId}
                 onPress={() => onSetCover(selectedPhoto.id)}
                 testID={`${testID}-cover-set`}
-              />
-              <IconButton
-                icon={ChevronLeft}
-                size="sm"
-                tone="textSecondary"
-                accessibilityLabel={t('recipeEditor.moveLeft')}
-                disabled={selectedIndex === 0}
-                onPress={() => onMove(selectedPhoto.id, -1)}
-                testID={`${testID}-move-left`}
-              />
-              <IconButton
-                icon={ChevronRight}
-                size="sm"
-                tone="textSecondary"
-                accessibilityLabel={t('recipeEditor.moveRight')}
-                disabled={selectedIndex === photos.length - 1}
-                onPress={() => onMove(selectedPhoto.id, 1)}
-                testID={`${testID}-move-right`}
               />
               <IconButton
                 icon={RefreshCw}
@@ -316,13 +419,25 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.xs / 2,
     borderRadius: radii.sm,
   },
-  slots: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm },
-  slot: {
-    flex: 1,
-    aspectRatio: 4 / 3,
+  slots: { flexDirection: 'row', marginTop: spacing.sm },
+  slotBase: {
     borderRadius: radii.md,
     borderWidth: 2,
     overflow: 'hidden',
+  },
+  lifted: {
+    elevation: 6,
+    shadowOpacity: 0.25,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 3 },
+  },
+  grip: {
+    position: 'absolute',
+    right: spacing.xs / 2,
+    bottom: spacing.xs / 2,
+    borderRadius: radii.sm,
+    padding: 2,
+    opacity: 0.9,
   },
   slotImage: { width: '100%', height: '100%' },
   slotEmpty: {

@@ -1,5 +1,14 @@
-import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { useRef, useState } from 'react';
+import {
+  Keyboard,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  useWindowDimensions,
+  View,
+  type HostInstance,
+} from 'react-native';
 import { Check, ChevronDown } from 'lucide-react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, radii, spacing, states } from '@/design-system/tokens';
@@ -26,12 +35,57 @@ export interface SelectProps {
   testID?: string;
 }
 
+export interface Anchor {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const OPTION_HEIGHT = states.minTouchTarget;
+const MAX_VISIBLE_OPTIONS = 5;
+const GAP = spacing.xs;
+const EDGE_MARGIN = spacing.lg;
+
+export interface PopoverLayout {
+  placement: 'below' | 'above';
+  maxHeight: number;
+  /** Absolute offset: `top` when below the field, `bottom` when above. */
+  top?: number;
+  bottom?: number;
+}
+
 /**
- * Labeled full-width dropdown. The option list expands inline under the
- * field — deliberately not a native Modal so it works inside sheets and
- * forms without stacking modal windows. Pressed/expanded states use the
- * brand green (`primary` border, `surfaceSecondary` fill); the selected
- * option shows a soft green fill AND a check mark, never color alone.
+ * Where to put the option list relative to the field's window rect. It
+ * opens below unless the space there (minus the keyboard) cannot show
+ * the list and the space above is larger; the height is capped to what
+ * actually fits, so the list scrolls internally instead of overflowing.
+ */
+export function computePopoverLayout(
+  anchor: Anchor,
+  windowHeight: number,
+  keyboardHeight: number,
+  optionCount: number,
+): PopoverLayout {
+  const needed = Math.min(optionCount, MAX_VISIBLE_OPTIONS) * OPTION_HEIGHT;
+  const below = windowHeight - keyboardHeight - (anchor.y + anchor.height) - GAP - EDGE_MARGIN;
+  const above = anchor.y - GAP - EDGE_MARGIN;
+  const placeAbove = below < needed && above > below;
+  const maxHeight = Math.max(OPTION_HEIGHT * 2, Math.min(needed, placeAbove ? above : below));
+  return placeAbove
+    ? { placement: 'above', maxHeight, bottom: windowHeight - anchor.y + GAP }
+    : { placement: 'below', maxHeight, top: anchor.y + anchor.height + GAP };
+}
+
+/**
+ * Labeled full-width dropdown. Options render in an overlay anchored to
+ * the field (a transparent Modal positioned from the field's window
+ * rect) so opening never changes the height of the surrounding form or
+ * bottom sheet. The list opens upward when there is not enough room
+ * below (keyboard included), scrolls internally, and closes on select,
+ * outside tap or Android back. Pressed/expanded states use the brand
+ * green; the selected option shows a soft green fill AND a check mark,
+ * never color alone.
  */
 export function Select({
   label,
@@ -45,17 +99,42 @@ export function Select({
   testID = 'select',
 }: SelectProps) {
   const { colors } = useTheme();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const fieldRef = useRef<HostInstance>(null);
   const [open, setOpen] = useState(false);
+  const [anchor, setAnchor] = useState<Anchor>({
+    x: 0,
+    y: 0,
+    width: windowWidth,
+    height: OPTION_HEIGHT,
+  });
   const current = options.find((o) => o.value === value);
+
+  const openList = () => {
+    setOpen(true);
+    fieldRef.current?.measureInWindow((x, y, width, height) => {
+      setAnchor({ x, y, width, height });
+    });
+  };
+  const close = () => setOpen(false);
+
+  const popover = computePopoverLayout(
+    anchor,
+    windowHeight,
+    Keyboard.metrics()?.height ?? 0,
+    options.length,
+  );
 
   return (
     <View style={styles.wrapper}>
       {label ? <FieldLabel label={label} required={required} emphasis={emphasizeLabel} /> : null}
       <Pressable
+        ref={fieldRef}
+        collapsable={false}
         accessibilityRole="button"
         accessibilityLabel={label}
         accessibilityState={{ expanded: open }}
-        onPress={() => setOpen(!open)}
+        onPress={openList}
         style={({ pressed }) => [
           styles.field,
           {
@@ -80,11 +159,48 @@ export function Select({
           style={open && styles.chevronUp}
         />
       </Pressable>
-      {open ? (
-        <View
-          style={[styles.list, { backgroundColor: colors.surface, borderColor: colors.primary }]}
+      {error ? (
+        <AppText
+          variant="caption"
+          color="error"
+          style={styles.error}
+          accessibilityLiveRegion="polite"
+          testID={`${testID}-error`}
         >
-          <ScrollView style={styles.listScroll} nestedScrollEnabled>
+          {error}
+        </AppText>
+      ) : null}
+
+      <Modal
+        visible={open}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        navigationBarTranslucent
+        onRequestClose={close}
+        testID={`${testID}-popover`}
+      >
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={close}
+          accessibilityRole="button"
+          accessibilityLabel={label}
+          testID={`${testID}-backdrop`}
+        />
+        <View
+          style={[
+            styles.list,
+            popover.placement === 'above' ? { bottom: popover.bottom } : { top: popover.top },
+            {
+              left: anchor.x,
+              width: anchor.width,
+              maxHeight: popover.maxHeight,
+              backgroundColor: colors.surface,
+              borderColor: colors.primary,
+            },
+          ]}
+        >
+          <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled">
             {options.map((option) => {
               const selected = option.value === value;
               return (
@@ -94,7 +210,7 @@ export function Select({
                   accessibilityState={{ selected }}
                   onPress={() => {
                     onChange(option.value);
-                    setOpen(false);
+                    close();
                   }}
                   style={({ pressed }) => [
                     styles.option,
@@ -122,18 +238,7 @@ export function Select({
             })}
           </ScrollView>
         </View>
-      ) : null}
-      {error ? (
-        <AppText
-          variant="caption"
-          color="error"
-          style={styles.error}
-          accessibilityLiveRegion="polite"
-          testID={`${testID}-error`}
-        >
-          {error}
-        </AppText>
-      ) : null}
+      </Modal>
     </View>
   );
 }
@@ -152,13 +257,14 @@ const styles = StyleSheet.create({
   fieldText: { flex: 1 },
   chevronUp: { transform: [{ rotate: '180deg' }] },
   list: {
+    position: 'absolute',
     borderWidth: 1,
     borderRadius: radii.md,
     overflow: 'hidden',
+    elevation: 6,
   },
-  listScroll: { maxHeight: 5 * states.minTouchTarget },
   option: {
-    minHeight: states.minTouchTarget,
+    minHeight: OPTION_HEIGHT,
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: spacing.md,

@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import {
   StyleSheet,
   TextInput as RNTextInput,
@@ -8,6 +9,7 @@ import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { radii, spacing, states, textVariants } from '@/design-system/tokens';
 import { AppText } from './AppText';
 import { FieldLabel } from './FieldLabel';
+import { useFocusReveal } from './KeyboardAvoidingLayout';
 
 export interface TextInputProps extends RNTextInputProps {
   label?: string;
@@ -38,6 +40,8 @@ export function TextInput({
   ...rest
 }: TextInputProps) {
   const { colors } = useTheme();
+  const reveal = useFocusReveal();
+  const focused = useRef(false);
   const disabled = editable === false;
   const v = textVariants.body;
 
@@ -53,6 +57,20 @@ export function TextInput({
         <RNTextInput
           {...rest}
           editable={editable}
+          onFocus={(e) => {
+            focused.current = true;
+            rest.onFocus?.(e);
+            reveal?.();
+          }}
+          onBlur={(e) => {
+            focused.current = false;
+            rest.onBlur?.(e);
+          }}
+          onContentSizeChange={(e) => {
+            rest.onContentSizeChange?.(e);
+            // A growing multiline field must keep its caret line visible.
+            if (focused.current) reveal?.();
+          }}
           accessibilityLabel={rest.accessibilityLabel ?? label}
           accessibilityState={{ disabled }}
           placeholderTextColor={colors.textSecondary}

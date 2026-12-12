@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View } from 'react-native';
+import { Alert, StyleSheet, View } from 'react-native';
 import {
   Stack,
   router,
@@ -11,7 +11,14 @@ import {
 } from 'expo-router';
 import { useI18n } from '@/i18n';
 import { spacing } from '@/design-system/tokens';
-import { AppText, Button, EmptyState, Screen } from '@/design-system/components';
+import {
+  AppText,
+  Button,
+  EmptyState,
+  KeyboardAvoidingLayout,
+  KeyboardScrollView,
+  Screen,
+} from '@/design-system/components';
 import {
   LOCAL_RECIPE_ID_PREFIX,
   MAX_RECIPE_PHOTOS,
@@ -68,7 +75,10 @@ export default function RecipeFormScreen() {
     useRecipeDraft();
 
   const [step, setStep] = useState(0);
-  const [errors, setErrors] = useState<DraftErrors>({});
+  // Errors are always derived from the live draft, but only the keys the
+  // user has "revealed" (by trying to advance/save) are shown — nothing
+  // fires prematurely on entering a step, and corrections clear at once.
+  const [revealed, setRevealed] = useState<ReadonlySet<keyof DraftErrors>>(new Set());
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [photoNotice, setPhotoNotice] = useState<MessageKey | null>(null);
@@ -121,25 +131,29 @@ export default function RecipeFormScreen() {
     );
   }
 
+  const live = validateDraft(draft);
+  const errors: DraftErrors = {};
+  for (const key of revealed) {
+    const value = live[key];
+    if (value != null) (errors as Record<string, string>)[key] = value;
+  }
+
   const err = (key: keyof DraftErrors) =>
     errors[key]
       ? t(`recipeEditor.errors.${errors[key]}` as MessageKey, { min: 1, max: MAX_RECIPE_PHOTOS })
       : undefined;
 
-  const stepHasErrors = (stepIndex: number, all: DraftErrors) =>
-    STEP_ERROR_KEYS[stepIndex].some((k) => all[k] != null);
+  const reveal = (keys: (keyof DraftErrors)[]) =>
+    setRevealed((prev) => new Set([...prev, ...keys]));
 
   const goNext = () => {
-    const all = validateDraft(draft);
-    setErrors(all);
-    if (stepHasErrors(step, all)) return;
+    // Trying to advance reveals only the current step's errors.
+    reveal(STEP_ERROR_KEYS[step]);
+    if (STEP_ERROR_KEYS[step].some((k) => live[k] != null)) return;
     setStep(step + 1);
   };
 
-  const goBack = () => {
-    setErrors({});
-    setStep(Math.max(0, step - 1));
-  };
+  const goBack = () => setStep(Math.max(0, step - 1));
 
   const ingest = async (outcome: Awaited<ReturnType<typeof pickPhotosFromGallery>>) => {
     if (outcome.kind === 'denied') {
@@ -163,6 +177,16 @@ export default function RecipeFormScreen() {
     } finally {
       setPhotosBusy(false);
     }
+  };
+
+  const reorderPhotos = (from: number, to: number) => {
+    if (from === to || from < 0 || to < 0) return;
+    if (from >= draft.photos.length || to >= draft.photos.length) return;
+    const photos = [...draft.photos];
+    const [item] = photos.splice(from, 1);
+    photos.splice(to, 0, item);
+    // Only the order changes — ids, files and the designated cover stay.
+    updateDraft({ photos });
   };
 
   const movePhoto = (photoId: string, direction: -1 | 1) => {
@@ -213,8 +237,9 @@ export default function RecipeFormScreen() {
   const onSave = async () => {
     if (saving) return; // duplicate-tap guard
     const all = validateDraft(draft);
-    setErrors(all);
     if (!isDraftValid(all)) {
+      // A failed save reveals every step's errors and jumps to the first.
+      reveal(STEP_ERROR_KEYS.flat());
       const firstBad = STEP_ERROR_KEYS.findIndex((keys) => keys.some((k) => all[k] != null));
       if (firstBad >= 0) setStep(firstBad);
       return;
@@ -249,24 +274,18 @@ export default function RecipeFormScreen() {
     }
   };
 
+  const indicator = <StepIndicator current={step} stepKeys={STEP_KEYS} />;
+
   return (
     <Screen edges={['left', 'right', 'bottom']}>
       <Stack.Screen
         options={{ title: t(sourceRecipe ? 'recipeEditor.editTitle' : 'recipeEditor.title') }}
       />
-      <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        style={styles.flex}
-      >
-        <ScrollView
-          style={styles.flex}
-          contentContainerStyle={styles.scrollContent}
-          keyboardShouldPersistTaps="handled"
-        >
-          <View style={styles.stack}>
-            <StepIndicator current={step} stepKeys={STEP_KEYS} />
-
-            {step === 0 ? (
+      <KeyboardAvoidingLayout>
+        {step === 0 ? (
+          <KeyboardScrollView contentContainerStyle={styles.scrollContent}>
+            <View style={styles.stack}>
+              {indicator}
               <GeneralInfoStep
                 draft={draft}
                 errors={errors}
@@ -281,28 +300,31 @@ export default function RecipeFormScreen() {
                   onRemove: removePhoto,
                   onReplace: (photoId) => void replacePhoto(photoId),
                   onMove: movePhoto,
+                  onReorder: reorderPhotos,
                   notice: photoNotice ? t(photoNotice) : undefined,
                   busy: photosBusy,
                 }}
               />
-            ) : null}
-            {step === 1 ? (
-              <IngredientsEditor
-                ingredients={draft.ingredients}
-                onChange={(ingredients) => updateDraft({ ingredients })}
-                locale={locale}
-                error={err('ingredients')}
-              />
-            ) : null}
-            {step === 2 ? (
-              <StepsEditor
-                steps={draft.steps}
-                onChange={(steps) => updateDraft({ steps })}
-                error={err('steps')}
-              />
-            ) : null}
-          </View>
-        </ScrollView>
+            </View>
+          </KeyboardScrollView>
+        ) : null}
+        {step === 1 ? (
+          <IngredientsEditor
+            ingredients={draft.ingredients}
+            onChange={(ingredients) => updateDraft({ ingredients })}
+            locale={locale}
+            error={err('ingredients')}
+            header={indicator}
+          />
+        ) : null}
+        {step === 2 ? (
+          <StepsEditor
+            steps={draft.steps}
+            onChange={(steps) => updateDraft({ steps })}
+            error={err('steps')}
+            header={indicator}
+          />
+        ) : null}
 
         {/* Footer stays pinned above the system nav bar and the keyboard
             — navigation actions are never scrolled out of reach. */}
@@ -340,7 +362,7 @@ export default function RecipeFormScreen() {
             )}
           </View>
         </View>
-      </KeyboardAvoidingView>
+      </KeyboardAvoidingLayout>
     </Screen>
   );
 }

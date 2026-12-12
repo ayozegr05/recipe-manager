@@ -1,5 +1,6 @@
-import { fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen } from '@testing-library/react-native';
 import { useState } from 'react';
+import { lastDragListProps } from '@/test-utils/draglist';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { IngredientsEditor } from '../components/editor/IngredientsEditor';
 import type { RecipeIngredient } from '../data/demo-recipes';
@@ -99,12 +100,42 @@ describe('IngredientsEditor', () => {
     expect(screen.queryByTestId('ingredients-editor-row-1')).toBeNull();
   });
 
-  it('reorders via accessible arrows — ids move with their entries', async () => {
+  it('has a visible grip instead of arrows', async () => {
     await renderWithProviders(<Harness initial={twoItems} />);
-    await fireEvent.press(screen.getByTestId('ingredients-editor-down-0'));
-    // Second row is now the egg entry.
-    expect(screen.getByTestId('ingredients-editor-row-1')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('ingredients-editor-up-1'));
-    expect(screen.getByTestId('ingredients-editor-row-0')).toBeTruthy();
+    expect(screen.queryByTestId('ingredients-editor-up-0')).toBeNull();
+    expect(screen.queryByTestId('ingredients-editor-down-0')).toBeNull();
+    expect(screen.getByTestId('ingredients-editor-grip-0')).toBeTruthy();
+  });
+
+  it('reorders via accessibility actions — ids, quantities and notes travel together', async () => {
+    const onChange = jest.fn();
+    const items: RecipeIngredient[] = [
+      { id: 'i1', ingredientId: 'egg', quantity: 4, unit: 'unit', note: 'beaten' },
+      { id: 'i2', customName: 'Pimentón', toTaste: true },
+    ];
+    await renderWithProviders(
+      <IngredientsEditor ingredients={items} onChange={onChange} locale="en" />,
+    );
+    await fireEvent(screen.getByTestId('ingredients-editor-grip-0'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'moveDown' },
+    });
+    expect(onChange).toHaveBeenLastCalledWith([items[1], items[0]]);
+    // First/last rows only offer the possible direction.
+    expect(
+      screen
+        .getByTestId('ingredients-editor-grip-1')
+        .props.accessibilityActions.map((a: { name: string }) => a.name),
+    ).toEqual(['moveUp']);
+  });
+
+  it('applies the drag-and-drop result (onReordered) without altering entries', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(
+      <IngredientsEditor ingredients={twoItems} onChange={onChange} locale="en" />,
+    );
+    await act(async () => {
+      lastDragListProps().onReordered(1, 0);
+    });
+    expect(onChange).toHaveBeenCalledWith([twoItems[1], twoItems[0]]);
   });
 });

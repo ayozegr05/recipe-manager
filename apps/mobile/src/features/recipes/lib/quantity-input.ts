@@ -2,8 +2,10 @@
  * Parse a user-typed quantity into a number — the inverse of
  * `formatQuantity`. Accepts locale decimals ("1,5" / "1.5"), unicode
  * glyphs ("½", "1¾"), ASCII fractions ("1/2") and mixed numbers
- * ("1 1/2", "1½"). Returns undefined for anything ambiguous, empty,
- * non-finite or <= 0 — the whole string must parse, no partial matches.
+ * ("1 1/2", "1½") and a closed list of unambiguous words in Spanish and
+ * English ("medio", "un cuarto", "half", "a quarter", "1 y medio").
+ * Returns undefined for anything ambiguous, empty, non-finite or <= 0 —
+ * the whole string must parse, no partial matches. No inference, no AI.
  */
 
 const GLYPHS: Readonly<Record<string, number>> = {
@@ -17,6 +19,42 @@ const GLYPHS: Readonly<Record<string, number>> = {
   '⅝': 0.625,
   '⅞': 0.875,
 };
+
+/** Quick-entry fractions offered as buttons in the ingredient sheet. */
+export const QUICK_FRACTIONS = ['¼', '⅓', '½', '⅔', '¾'] as const;
+
+/**
+ * Closed vocabulary of fraction words (accent-stripped, lowercase). Bare
+ * "cuarto"/"quarter" are intentionally absent: they need the article.
+ */
+const WORD_FRACTIONS: Readonly<Record<string, number>> = {
+  medio: 0.5,
+  media: 0.5,
+  'un medio': 0.5,
+  'una media': 0.5,
+  half: 0.5,
+  'a half': 0.5,
+  'one half': 0.5,
+  'un cuarto': 0.25,
+  'a quarter': 0.25,
+  'one quarter': 0.25,
+  'un tercio': 1 / 3,
+  'a third': 1 / 3,
+  'one third': 1 / 3,
+  'dos tercios': 2 / 3,
+  'two thirds': 2 / 3,
+  'tres cuartos': 0.75,
+  'three quarters': 0.75,
+};
+
+const WORD_FRACTION_ALTERNATION = Object.keys(WORD_FRACTIONS)
+  .sort((a, b) => b.length - a.length)
+  .join('|');
+const MIXED_WORD_PATTERN = new RegExp(`^(\\d+)\\s+(?:y|and)\\s+(${WORD_FRACTION_ALTERNATION})$`);
+
+function normalizeWords(raw: string): string {
+  return raw.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
 
 const GLYPH_PATTERN = new RegExp(`^[${Object.keys(GLYPHS).join('')}]$`);
 const FRACTION_PATTERN = /^(\d+)\s*\/\s*(\d+)$/;
@@ -54,6 +92,18 @@ export function parseQuantityInput(raw: string): number | undefined {
   // Bare glyph ("½").
   if (GLYPH_PATTERN.test(input)) return GLYPHS[input];
 
+  // Fraction words ("medio", "a quarter") and "1 y medio" / "2 and a half".
+  const words = normalizeWords(input);
+  const word = WORD_FRACTIONS[words];
+  if (word !== undefined) return word;
+  const mixedWord = MIXED_WORD_PATTERN.exec(words);
+  if (mixedWord) {
+    const whole = Number.parseInt(mixedWord[1], 10);
+    // "0 y medio" is a roundabout way to say "medio" — keep the form strict.
+    if (whole < 1) return undefined;
+    return positiveFinite(whole + (WORD_FRACTIONS[mixedWord[2]] ?? 0));
+  }
+
   // Mixed number + fraction: "1 1/2".
   const mixedFraction = MIXED_FRACTION_PATTERN.exec(input);
   if (mixedFraction) {
@@ -71,4 +121,17 @@ export function parseQuantityInput(raw: string): number | undefined {
 
   // ASCII fraction ("1/2") or plain decimal/integer.
   return parseFraction(input) ?? parseDecimal(input);
+}
+
+const INTEGER_WITH_OPTIONAL_GLYPH = new RegExp(`^(\\d+)\\s*[${Object.keys(GLYPHS).join('')}]?$`);
+
+/**
+ * Apply a quick-fraction button to the current text: keeps a leading whole
+ * number ("1" + ½ → "1½", "1½" + ¾ → "1¾") and otherwise replaces the
+ * text with the bare glyph. The result always round-trips through
+ * `parseQuantityInput`.
+ */
+export function applyQuickFraction(current: string, glyph: string): string {
+  const match = INTEGER_WITH_OPTIONAL_GLYPH.exec(current.trim());
+  return match ? `${match[1]}${glyph}` : glyph;
 }

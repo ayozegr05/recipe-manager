@@ -20,6 +20,16 @@ describe('RecipeCard', () => {
     // Card press is the navigation action — tested via onPress spy below.
   });
 
+  it('reserves two lines for the title so meta rows align across cards', async () => {
+    await renderWithProviders(<RecipeCard recipe={recipe} onPress={jest.fn()} />);
+    const title = screen.getByText('Paella valenciana');
+    expect(title.props.numberOfLines).toBe(2);
+    // Reserved block, not content height — keeps every card aligned.
+    expect(StyleSheet.flatten(title.props.style).minHeight).toBeGreaterThan(0);
+    // Full title stays available to assistive tech (a11y label on the card).
+    expect(screen.getByRole('button', { name: 'Paella valenciana' })).toBeTruthy();
+  });
+
   it('fires onPress (navigation) when the card is pressed', async () => {
     const onPress = jest.fn();
     await renderWithProviders(<RecipeCard recipe={recipe} onPress={onPress} />);

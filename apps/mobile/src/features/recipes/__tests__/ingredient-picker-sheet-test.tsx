@@ -172,6 +172,32 @@ describe('IngredientPickerSheet — submission', () => {
   });
 });
 
+describe('IngredientPickerSheet — quick fraction buttons', () => {
+  it('writes a bare glyph on an empty field and submits the parsed value', async () => {
+    const onSubmit = await renderSheet();
+    await pickCatalog('salt');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-fraction-½'));
+    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '½');
+    await setUnit('tsp');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ quantity: 0.5 }));
+  });
+
+  it('keeps a typed whole number to build mixed quantities', async () => {
+    const onSubmit = await renderSheet();
+    await pickCatalog('salt');
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '1');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-fraction-¾'));
+    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '1¾');
+    // Pressing another fraction replaces the glyph, keeping the integer.
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-fraction-¼'));
+    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '1¼');
+    await setUnit('cup');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ quantity: 1.25 }));
+  });
+});
+
 describe('IngredientPickerSheet — piece-noun units', () => {
   it('labels the unit option with the catalog piece noun (garlic → cloves)', async () => {
     await renderSheet();

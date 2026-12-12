@@ -21,6 +21,7 @@ export interface GeneralInfoStepProps {
     onRemove: (id: string) => void;
     onReplace: (id: string) => void;
     onMove: (id: string, direction: -1 | 1) => void;
+    onReorder: (from: number, to: number) => void;
     notice?: string;
     busy?: boolean;
   };
@@ -69,6 +70,7 @@ export function GeneralInfoStep({
         onRemove={photoHandlers.onRemove}
         onReplace={photoHandlers.onReplace}
         onMove={photoHandlers.onMove}
+        onReorder={photoHandlers.onReorder}
         notice={photoHandlers.notice}
         busy={photoHandlers.busy}
         error={err('photos', { max: 3 })}

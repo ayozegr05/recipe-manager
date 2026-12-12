@@ -152,6 +152,12 @@ and verified** — ticking a box requires code + tests, not intent.
       `quantity`+`unit` XOR `toTaste`, positive finite quantities and
       optional `note`; the same contract is re-validated on storage
       hydration (`validateStoredRecipe`). Covered by unit tests.
+- [ ] **Catalog-specific unit nouns (Phase 5)** — only garlic defines a
+      `pieceKey` today (clove/cloves, diente/dientes). Extend the
+      catalog with specific piece denominations where natural (e.g.
+      onion head, egg, lemon wedge, bread slice), always keeping the
+      canonical `unit` in the model and localizing through `pieceKey`.
+      Not implemented in Phase 2D by decision.
 - [ ] **Real-device editor verification (Phase 2E)** — exercise the
       recipe editor on device: drag-and-drop reorder vs vertical scroll
       and keyboard, accessible arrow reordering, camera/gallery

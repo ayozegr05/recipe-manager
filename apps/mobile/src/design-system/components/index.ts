@@ -6,6 +6,14 @@ export { SearchInput, type SearchInputProps } from './SearchInput';
 export { Card, type CardProps } from './Card';
 export { Chip, type ChipProps } from './Chip';
 export { FieldLabel, type FieldLabelProps } from './FieldLabel';
+export {
+  KeyboardAvoidingLayout,
+  KeyboardScrollView,
+  useKeyboardAvoidance,
+  useListScroller,
+  useFocusReveal,
+  type ScrollerHandle,
+} from './KeyboardAvoidingLayout';
 export { Select, type SelectProps, type SelectOption } from './Select';
 export { Badge, type BadgeProps } from './Badge';
 export { ProgressBar, type ProgressBarProps } from './ProgressBar';

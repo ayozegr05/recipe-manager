@@ -2,11 +2,8 @@ import { useMemo, useState } from 'react';
 import {
   FlatList,
   Image,
-  KeyboardAvoidingView,
   Modal,
-  Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   useWindowDimensions,
   View,
@@ -23,6 +20,8 @@ import {
   AppText,
   Button,
   IconButton,
+  KeyboardAvoidingLayout,
+  KeyboardScrollView,
   SearchInput,
   Select,
   TextInput,
@@ -32,7 +31,7 @@ import { INGREDIENT_CATALOG, type IngredientId } from '../../data/ingredients';
 import { INGREDIENT_IMAGES } from '../../data/ingredient-assets';
 import { UNIT_LABEL_KEYS } from '../IngredientRow';
 import { normalizeText } from '../../lib/filter';
-import { parseQuantityInput } from '../../lib/quantity-input';
+import { applyQuickFraction, parseQuantityInput, QUICK_FRACTIONS } from '../../lib/quantity-input';
 import { createId } from '../../lib/recipe-photos';
 import type { MessageKey } from '@/i18n/locales/en';
 
@@ -51,6 +50,15 @@ export interface IngredientPickerSheetProps {
  */
 const TO_TASTE_OPTION = 'toTaste';
 type UnitChoice = MeasurementUnit | typeof TO_TASTE_OPTION;
+
+/** Spoken form of each quick-fraction button (TalkBack reads the glyph poorly). */
+const FRACTION_LABELS: Record<(typeof QUICK_FRACTIONS)[number], string> = {
+  '¼': '1/4',
+  '⅓': '1/3',
+  '½': '1/2',
+  '⅔': '2/3',
+  '¾': '3/4',
+};
 
 /** Side-by-side quantity/unit needs width and a non-enlarged font scale. */
 const TWO_COLUMN_MIN_WIDTH = 360;
@@ -201,15 +209,14 @@ export function IngredientPickerSheet({
       visible={visible}
       transparent
       animationType="slide"
+      statusBarTranslucent
+      navigationBarTranslucent
       onRequestClose={onClose}
       testID={testID}
     >
       <View style={[styles.backdrop, { backgroundColor: colors.scrim }]}>
         <Pressable style={styles.backdropTap} onPress={onClose} accessibilityRole="button" />
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={mode === 'pick' ? styles.wrapPick : styles.wrapDetails}
-        >
+        <KeyboardAvoidingLayout style={mode === 'pick' ? styles.wrapPick : styles.wrapDetails}>
           <SafeAreaView
             edges={['bottom']}
             style={[
@@ -299,10 +306,9 @@ export function IngredientPickerSheet({
                   {closeButton}
                 </View>
 
-                <ScrollView
-                  style={styles.scroll}
+                <KeyboardScrollView
+                  viewportStyle={styles.scroll}
                   contentContainerStyle={styles.fields}
-                  keyboardShouldPersistTaps="handled"
                   testID={`${testID}-fields`}
                 >
                   {customMode ? (
@@ -332,7 +338,9 @@ export function IngredientPickerSheet({
                         value={quantityText}
                         onChangeText={setQuantityText}
                         placeholder={t('recipeEditor.placeholder.quantity')}
-                        keyboardType="decimal-pad"
+                        keyboardType="default"
+                        autoCapitalize="none"
+                        autoCorrect={false}
                         editable={!toTaste}
                         testID={`${testID}-quantity`}
                       />
@@ -364,6 +372,32 @@ export function IngredientPickerSheet({
                     </View>
                   </View>
 
+                  {!toTaste ? (
+                    <View style={styles.fractions} testID={`${testID}-fractions`}>
+                      {QUICK_FRACTIONS.map((glyph) => (
+                        <Pressable
+                          key={glyph}
+                          onPress={() => {
+                            setError(null);
+                            setQuantityText((current) => applyQuickFraction(current, glyph));
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={FRACTION_LABELS[glyph]}
+                          style={({ pressed }) => [
+                            styles.fraction,
+                            {
+                              backgroundColor: pressed ? colors.surfaceSecondary : colors.surface,
+                              borderColor: colors.borderStrong,
+                            },
+                          ]}
+                          testID={`${testID}-fraction-${glyph}`}
+                        >
+                          <AppText variant="heading">{glyph}</AppText>
+                        </Pressable>
+                      ))}
+                    </View>
+                  ) : null}
+
                   <TextInput
                     label={t('recipeEditor.note')}
                     emphasizeLabel
@@ -381,7 +415,7 @@ export function IngredientPickerSheet({
                       {t(error, { min: 1, max: 12 })}
                     </AppText>
                   ) : null}
-                </ScrollView>
+                </KeyboardScrollView>
 
                 <Button
                   title={t(initial ? 'recipeEditor.save' : 'recipeEditor.addIngredient')}
@@ -393,7 +427,7 @@ export function IngredientPickerSheet({
               </View>
             )}
           </SafeAreaView>
-        </KeyboardAvoidingView>
+        </KeyboardAvoidingLayout>
       </View>
     </Modal>
   );
@@ -404,8 +438,8 @@ const styles = StyleSheet.create({
   backdropTap: { flex: 1 },
   // State A fills most of the usable height; state B hugs its content up
   // to a ceiling. Percentages keep both independent of the device.
-  wrapPick: { height: '88%' },
-  wrapDetails: { maxHeight: '85%' },
+  wrapPick: { flex: 0, height: '88%' },
+  wrapDetails: { flex: 0, maxHeight: '85%' },
   sheet: {
     borderTopLeftRadius: radii.xl,
     borderTopRightRadius: radii.xl,
@@ -455,6 +489,15 @@ const styles = StyleSheet.create({
   pair: { gap: spacing.lg },
   pairRow: { flexDirection: 'row', alignItems: 'flex-start' },
   hint: { marginTop: spacing.xs, marginLeft: spacing.xs },
+  fractions: { flexDirection: 'row', gap: spacing.sm },
+  fraction: {
+    flex: 1,
+    minHeight: states.minTouchTarget,
+    borderWidth: 1,
+    borderRadius: radii.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   noteInput: { minHeight: 96 },
   submit: { marginTop: spacing.lg },
 });

@@ -1,5 +1,6 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { lastDragListProps } from '@/test-utils/draglist';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { LOCAL_RECIPES_STORAGE_KEY } from '@/features/recipes/lib/local-recipe-store';
 import type { LocalRecipe } from '@/features/recipes/data/local-recipe';
@@ -41,35 +42,6 @@ jest.mock('@/features/recipes/lib/recipe-photos', () => ({
   deletePhotoFile: (name: string) => mockDeleteFile(name),
   createId: () => `test-${Math.random().toString(36).slice(2)}`,
 }));
-
-// DragList — static rows; drag gesture covered on device.
-jest.mock('react-native-draglist', () => {
-  const { View } = jest.requireActual('react-native');
-  return function MockDragList(props: {
-    data: { id: string }[];
-    renderItem: (info: {
-      item: { id: string };
-      index: number;
-      isActive: boolean;
-      onDragStart: () => void;
-      onDragEnd: () => void;
-    }) => React.ReactNode;
-  }) {
-    return (
-      <View>
-        {props.data.map((item, index) =>
-          props.renderItem({
-            item,
-            index,
-            isActive: false,
-            onDragStart: jest.fn(),
-            onDragEnd: jest.fn(),
-          }),
-        )}
-      </View>
-    );
-  };
-});
 
 const asset = (uri: string) => ({
   uri,
@@ -145,6 +117,82 @@ describe('RecipeFormScreen — step navigation', () => {
     await waitFor(() =>
       expect(screen.getByTestId('step-general-title')).toHaveProp('value', 'Mi receta'),
     );
+  });
+});
+
+describe('RecipeFormScreen — reactive validation', () => {
+  it('shows no errors before the first attempt to advance', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    expect(screen.queryByText('A name is required')).toBeNull();
+    expect(screen.queryByTestId('step-general-category-error')).toBeNull();
+    expect(screen.queryByTestId('step-general-difficulty-error')).toBeNull();
+    // Entering step 2 with a valid step 1 shows no premature error either.
+    await fillGeneralInfo();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    expect(screen.queryByTestId('ingredients-editor-error')).toBeNull();
+  });
+
+  it('clears a revealed error as soon as the field is fixed', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    await fillGeneralInfo();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-next')); // blocked — error revealed
+    await waitFor(() => screen.getByTestId('ingredients-editor-error'));
+    await addOneIngredient();
+    // Clears live — no second attempt needed.
+    expect(screen.queryByTestId('ingredients-editor-error')).toBeNull();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+  });
+
+  it('clears the steps error once a valid instruction exists', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    await fillGeneralInfo();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await addOneIngredient();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+    await fireEvent.press(screen.getByTestId('form-save')); // reveals errors, stays
+    await waitFor(() => screen.getByTestId('steps-editor-error'));
+    await fireEvent.press(screen.getByTestId('steps-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('steps-editor-text-0'), 'Hacerlo.');
+    expect(screen.queryByTestId('steps-editor-error')).toBeNull();
+    expect(mockReplace).not.toHaveBeenCalled(); // nothing was saved
+  });
+
+  it('keeps other revealed errors while one stays invalid', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    await fillGeneralInfo();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await addOneIngredient();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+    await fireEvent.press(screen.getByTestId('form-save')); // reveals every step's errors
+    await waitFor(() => screen.getByTestId('steps-editor-error'));
+    // Back on step 1: the title key was revealed too, so breaking it now
+    // surfaces the error immediately — no second attempt needed.
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await waitFor(() => screen.getByTestId('step-general'));
+    await fireEvent.changeText(screen.getByTestId('step-general-title'), '');
+    await waitFor(() => screen.getByText('A name is required'));
+    // Fixing it clears only that error; the steps error stays revealed.
+    await fireEvent.changeText(screen.getByTestId('step-general-title'), 'Mi receta');
+    expect(screen.queryByText('A name is required')).toBeNull();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+    expect(screen.getByTestId('steps-editor-error')).toBeTruthy();
   });
 });
 
@@ -330,6 +378,57 @@ describe('RecipeFormScreen — photos', () => {
     await waitFor(() => screen.getByTestId('photo-manager-empty'));
     expect(screen.queryByTestId('photo-manager-gallery')).toBeNull();
     expect(screen.queryByTestId('photo-manager-camera')).toBeNull();
+  });
+
+  it('reorders thumbnails via the drag result, keeping the designated cover', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => screen.getByTestId('photo-manager-item-1'));
+    const uri = (id: string) => String(screen.getByTestId(id).props.source?.uri);
+    const coverUri = () =>
+      String(
+        within(screen.getByTestId('photo-manager-cover')).getByLabelText('Cover photo').props.source
+          ?.uri,
+      );
+    expect(uri('photo-manager-image-0')).toMatch(/a\.jpg$/);
+    expect(uri('photo-manager-image-1')).toMatch(/b\.jpg$/);
+    // Cover hero = first picked photo.
+    expect(coverUri()).toMatch(/a\.jpg$/);
+    await act(async () => {
+      lastDragListProps().onReordered(0, 1);
+    });
+    expect(uri('photo-manager-image-0')).toMatch(/b\.jpg$/);
+    expect(uri('photo-manager-image-1')).toMatch(/a\.jpg$/);
+    // The designated cover did not move with the order — the id is kept.
+    expect(coverUri()).toMatch(/a\.jpg$/);
+  });
+
+  it('reorders via accessibility actions as the non-gesture alternative', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => screen.getByTestId('photo-manager-item-1'));
+    const uri = (id: string) => String(screen.getByTestId(id).props.source?.uri);
+    // Actions exist only where a move is possible.
+    const names = (id: string) =>
+      screen.getByTestId(id).props.accessibilityActions.map((a: { name: string }) => a.name);
+    expect(names('photo-manager-item-0')).toEqual(['moveRight']);
+    expect(names('photo-manager-item-1')).toEqual(['moveLeft']);
+    const coverUri = () =>
+      String(
+        within(screen.getByTestId('photo-manager-cover')).getByLabelText('Cover photo').props.source
+          ?.uri,
+      );
+    await fireEvent(screen.getByTestId('photo-manager-item-0'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'moveRight' },
+    });
+    expect(uri('photo-manager-image-0')).toMatch(/b\.jpg$/);
+    expect(uri('photo-manager-image-1')).toMatch(/a\.jpg$/);
+    // Cover still follows the photo id, not the position.
+    expect(coverUri()).toMatch(/a\.jpg$/);
   });
 });
 
