@@ -1,0 +1,212 @@
+import type { RecipeDifficulty } from '@recipe-manager/shared';
+import type { CategoryId, RecipeIngredient, RecipeStep } from '../data/demo-recipes';
+import { isIngredientId } from '../data/ingredients';
+import { MAX_RECIPE_PHOTOS, type LocalRecipe, type LocalRecipePhoto } from '../data/local-recipe';
+import { MIN_SERVINGS, MAX_SERVINGS } from './quantity';
+
+/**
+ * Recipe draft — the in-memory, editable shape of the three-step form.
+ * Numeric fields stay as TEXT here: the form renders exactly what the
+ * user typed and `draftToRecipe` parses once, keeping stored values
+ * numeric (never formatted strings).
+ */
+
+export interface DraftPhoto {
+  /** Stable id — also used as cover reference. */
+  id: string;
+  /** File name under recipe-photos/ once persisted. */
+  fileName: string;
+  /** True while the file exists only in the editing session's staging. */
+  isNew: boolean;
+}
+
+export interface RecipeDraft {
+  /** Editing target — undefined while creating. */
+  sourceRecipeId?: string;
+  title: string;
+  description: string;
+  categoryId: CategoryId | null;
+  servings: string;
+  prepMinutes: string;
+  /** Empty means "no cooking". */
+  cookMinutes: string;
+  difficulty: RecipeDifficulty | null;
+  photos: DraftPhoto[];
+  /** Photo id flagged as cover; defaults to photos[0]. */
+  coverPhotoId: string | null;
+  ingredients: RecipeIngredient[];
+  steps: RecipeStep[];
+}
+
+export function emptyDraft(): RecipeDraft {
+  return {
+    title: '',
+    description: '',
+    categoryId: null,
+    servings: '4',
+    prepMinutes: '',
+    cookMinutes: '',
+    difficulty: null,
+    photos: [],
+    coverPhotoId: null,
+    ingredients: [],
+    steps: [],
+  };
+}
+
+/** Deep-enough copy: editing must never mutate the stored recipe. */
+export function draftFromRecipe(recipe: LocalRecipe): RecipeDraft {
+  return {
+    sourceRecipeId: recipe.id,
+    title: recipe.title,
+    description: recipe.description ?? '',
+    categoryId: recipe.categoryId,
+    servings: String(recipe.servings),
+    prepMinutes: String(recipe.prepMinutes),
+    cookMinutes: recipe.cookMinutes != null ? String(recipe.cookMinutes) : '',
+    difficulty: recipe.difficulty,
+    photos: recipe.photos.map((p) => ({ id: p.id, fileName: p.fileName, isNew: false })),
+    coverPhotoId: recipe.coverPhotoId ?? recipe.photos[0]?.id ?? null,
+    ingredients: recipe.ingredients.map((i) => ({ ...i })),
+    steps: recipe.steps.map((s) => ({ ...s })),
+  };
+}
+
+// ─── Validation ──────────────────────────────────────────────────────────
+// Error values are i18n KEYS under recipeEditor.errors — the form renders
+// them localized next to the offending field.
+
+export interface DraftErrors {
+  title?: string;
+  category?: string;
+  servings?: string;
+  prepMinutes?: string;
+  cookMinutes?: string;
+  difficulty?: string;
+  ingredients?: string;
+  steps?: string;
+  photos?: string;
+}
+
+const MINUTES_MAX = 24 * 60;
+
+function parseInteger(raw: string): number | undefined {
+  if (!/^\d+$/.test(raw.trim())) return undefined;
+  const value = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+/** Ingredient field-combination contract — registered as a follow-up. */
+export function validateIngredientEntry(entry: RecipeIngredient): string | undefined {
+  const hasCatalog = entry.ingredientId != null && isIngredientId(entry.ingredientId);
+  const hasCustom = entry.customName != null && entry.customName.trim() !== '';
+  if (hasCatalog === hasCustom) return 'ingredientNameInvalid';
+  const toTaste = entry.toTaste === true;
+  if (toTaste && (entry.quantity != null || entry.unit != null)) return 'ingredientQuantityInvalid';
+  if (!toTaste) {
+    if (entry.quantity == null || entry.unit == null) return 'ingredientQuantityInvalid';
+    if (!Number.isFinite(entry.quantity) || entry.quantity <= 0) return 'ingredientQuantityInvalid';
+  }
+  return undefined;
+}
+
+export function validateDraft(draft: RecipeDraft): DraftErrors {
+  const errors: DraftErrors = {};
+  if (draft.title.trim() === '') errors.title = 'titleRequired';
+  if (draft.categoryId == null) errors.category = 'categoryRequired';
+  if (draft.difficulty == null) errors.difficulty = 'difficultyRequired';
+
+  const servings = parseInteger(draft.servings);
+  if (servings == null || servings < MIN_SERVINGS || servings > MAX_SERVINGS) {
+    errors.servings = 'servingsInvalid';
+  }
+
+  const prep = parseInteger(draft.prepMinutes);
+  if (prep == null || prep <= 0 || prep > MINUTES_MAX) errors.prepMinutes = 'prepInvalid';
+
+  const cookRaw = draft.cookMinutes.trim();
+  if (cookRaw !== '') {
+    const cook = parseInteger(cookRaw);
+    if (cook == null || cook <= 0 || cook > MINUTES_MAX) errors.cookMinutes = 'cookInvalid';
+  }
+
+  if (draft.photos.length > MAX_RECIPE_PHOTOS) errors.photos = 'photosLimit';
+  if (draft.ingredients.length === 0) {
+    errors.ingredients = 'ingredientsRequired';
+  } else if (draft.ingredients.some((i) => validateIngredientEntry(i) != null)) {
+    errors.ingredients = 'ingredientEntryInvalid';
+  }
+  if (draft.steps.length === 0) {
+    errors.steps = 'stepsRequired';
+  } else if (draft.steps.some((s) => s.text.trim() === '')) {
+    errors.steps = 'stepEmpty';
+  }
+  return errors;
+}
+
+export function isDraftValid(errors: DraftErrors): boolean {
+  return Object.keys(errors).length === 0;
+}
+
+function isNewDraftDirty(draft: RecipeDraft): boolean {
+  return (
+    draft.title.trim() !== '' ||
+    draft.description.trim() !== '' ||
+    draft.categoryId != null ||
+    draft.difficulty != null ||
+    draft.prepMinutes.trim() !== '' ||
+    draft.cookMinutes.trim() !== '' ||
+    draft.photos.length > 0 ||
+    draft.ingredients.length > 0 ||
+    draft.steps.length > 0 ||
+    draft.servings !== '4'
+  );
+}
+
+/** Field-level equality — used to decide the unsaved-changes prompt. */
+export function draftsEqual(a: RecipeDraft, b: RecipeDraft): boolean {
+  return (
+    JSON.stringify({ ...a, sourceRecipeId: undefined }) ===
+    JSON.stringify({ ...b, sourceRecipeId: undefined })
+  );
+}
+
+/** Is the draft abandoning unsaved work? */
+export function isDraftDirty(draft: RecipeDraft, source?: LocalRecipe): boolean {
+  if (source != null) return !draftsEqual(draft, draftFromRecipe(source));
+  return isNewDraftDirty(draft);
+}
+
+/** Serialize the draft into a persistable recipe (validated separately). */
+export function draftToRecipe(
+  draft: RecipeDraft,
+  existing?: LocalRecipe,
+): Omit<LocalRecipe, 'createdAt' | 'updatedAt'> {
+  const servings = parseInteger(draft.servings) ?? MIN_SERVINGS;
+  const prepMinutes = parseInteger(draft.prepMinutes) ?? 0;
+  const cookMinutes = draft.cookMinutes.trim() === '' ? undefined : parseInteger(draft.cookMinutes);
+  const photos: LocalRecipePhoto[] = draft.photos.map((p) => ({
+    id: p.id,
+    fileName: p.fileName,
+  }));
+  const coverPhotoId =
+    draft.coverPhotoId != null && photos.some((p) => p.id === draft.coverPhotoId)
+      ? draft.coverPhotoId
+      : photos[0]?.id;
+  return {
+    id: existing?.id ?? draft.sourceRecipeId ?? '',
+    title: draft.title.trim(),
+    description: draft.description.trim() === '' ? undefined : draft.description.trim(),
+    categoryId: draft.categoryId as CategoryId,
+    prepMinutes,
+    cookMinutes,
+    minutes: prepMinutes + (cookMinutes ?? 0),
+    difficulty: draft.difficulty as RecipeDifficulty,
+    servings,
+    photos,
+    coverPhotoId,
+    ingredients: draft.ingredients.map((i) => ({ ...i, customName: i.customName?.trim() })),
+    steps: draft.steps.map((s) => ({ ...s, text: s.text.trim() })),
+    tags: [],
+  };
+}
