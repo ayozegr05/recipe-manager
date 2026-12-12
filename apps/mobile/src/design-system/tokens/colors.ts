@@ -33,6 +33,10 @@ export interface ColorScheme {
   coverStar: string;
   /** Cover star outline — ≥3:1 vs the surface in both themes. */
   coverStarStroke: string;
+  /** Soft gold surface of the cover badge and the thumbnail indicator. */
+  coverBadge: string;
+  /** Text/symbols on `coverBadge` — AA pair. */
+  onCoverBadge: string;
   /** Primary text. */
   text: string;
   /** Secondary/muted text — AA on background and surface. */
@@ -59,7 +63,9 @@ export const lightColors: ColorScheme = {
   accent: '#C58B60',
   onAccent: '#253025',
   coverStar: '#D9A441',
-  coverStarStroke: '#6F5218', // dark gold — outline reads on light surfaces
+  coverStarStroke: '#70551F', // dark gold — outline reads on light surfaces
+  coverBadge: '#F1DEAB',
+  onCoverBadge: '#70551F', // ~4.6:1 on coverBadge — AA for badge text/symbols
   text: '#253025',
   textSecondary: '#66705F', // darkened from approved #6B7568 for AA (4.41 → 4.76)
   error: '#9C4A3C',
@@ -79,7 +85,9 @@ export const darkColors: ColorScheme = {
   accent: '#D8A782',
   onAccent: '#171B17',
   coverStar: '#E4B654',
-  coverStarStroke: '#F4E3B2', // light gold — outline reads on dark surfaces
+  coverStarStroke: '#F1DEAB', // light gold — outline reads on dark surfaces
+  coverBadge: '#4A3A1F', // dark gold keeps the same chromatic identity
+  onCoverBadge: '#F1DEAB', // ~7.4:1 on coverBadge — AA for badge text/symbols
   text: '#F1F2EA',
   textSecondary: '#ADB5A9',
   error: '#E09A8B',

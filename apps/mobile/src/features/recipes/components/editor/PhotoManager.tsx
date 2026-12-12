@@ -133,12 +133,12 @@ function PhotoThumb({
         testID={testID.replace('-item-', '-image-')}
       />
       {isCover ? (
-        <View style={[styles.slotCover, { backgroundColor: colors.accent }]}>
+        <View style={[styles.slotCover, { backgroundColor: colors.coverBadge }]}>
           <Star
             size={iconSizes.sm - 4}
             strokeWidth={iconStrokeWidth}
-            color={colors.onAccent}
-            fill={colors.onAccent}
+            color={colors.onCoverBadge}
+            fill={colors.coverStar}
           />
         </View>
       ) : null}
@@ -342,14 +342,14 @@ export function PhotoManager({
                 accessibilityLabel={t('recipeEditor.isCover')}
               />
             ) : null}
-            <View style={[styles.coverBadge, { backgroundColor: colors.accent }]}>
+            <View style={[styles.coverBadge, { backgroundColor: colors.coverBadge }]}>
               <Star
                 size={iconSizes.sm}
                 strokeWidth={iconStrokeWidth}
-                color={colors.onAccent}
-                fill={colors.onAccent}
+                color={colors.onCoverBadge}
+                fill={colors.coverStar}
               />
-              <AppText variant="caption" style={{ color: colors.onAccent }}>
+              <AppText variant="caption" style={{ color: colors.onCoverBadge }}>
                 {t('recipeEditor.isCover')}
               </AppText>
             </View>
