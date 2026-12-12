@@ -96,8 +96,11 @@ export const en = {
   'units.l': 'l',
   'units.tsp': 'tsp',
   'units.tbsp': 'tbsp',
-  'units.cup': 'cup',
-  'units.pinch': 'pinch',
+  'units.unit': { one: 'unit', other: 'units' },
+  'units.cup': { one: 'cup', other: 'cups' },
+  'units.pinch': { one: 'pinch', other: 'pinches' },
+
+  'pieces.garlic': { one: 'clove', other: 'cloves' },
   'units.toTaste': 'to taste',
 
   'ingredients.olive-oil': 'Olive oil',

@@ -60,6 +60,8 @@ export interface CatalogIngredient {
   labelKey: MessageKey;
   /** Alternative names for future matching — not user-facing yet. */
   aliases: readonly string[];
+  /** Countable-piece noun for 'unit' quantities (e.g. garlic cloves); defaults to the generic unit label. */
+  pieceKey?: MessageKey;
   /** True when a bundled photo exists in the asset registry. */
   hasImage: boolean;
 }
@@ -136,7 +138,13 @@ export const INGREDIENT_CATALOG: readonly CatalogIngredient[] = [
   },
   { id: 'bell-pepper', labelKey: 'ingredients.bell-pepper', aliases: ['pimiento'], hasImage: true },
   { id: 'onion', labelKey: 'ingredients.onion', aliases: ['cebolla'], hasImage: true },
-  { id: 'garlic', labelKey: 'ingredients.garlic', aliases: ['ajo'], hasImage: true },
+  {
+    id: 'garlic',
+    labelKey: 'ingredients.garlic',
+    aliases: ['ajo'],
+    pieceKey: 'pieces.garlic',
+    hasImage: true,
+  },
   { id: 'potato', labelKey: 'ingredients.potato', aliases: ['patata', 'patatas'], hasImage: true },
   {
     id: 'chickpeas',

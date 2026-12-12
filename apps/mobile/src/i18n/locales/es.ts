@@ -93,8 +93,11 @@ export const es: Messages = {
   'units.l': 'l',
   'units.tsp': 'cdta.',
   'units.tbsp': 'cda.',
-  'units.cup': 'taza',
-  'units.pinch': 'pizca',
+  'units.unit': { one: 'unidad', other: 'unidades' },
+  'units.cup': { one: 'taza', other: 'tazas' },
+  'units.pinch': { one: 'pizca', other: 'pizcas' },
+
+  'pieces.garlic': { one: 'diente', other: 'dientes' },
   'units.toTaste': 'al gusto',
 
   'ingredients.olive-oil': 'Aceite de oliva',

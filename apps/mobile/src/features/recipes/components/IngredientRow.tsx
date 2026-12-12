@@ -3,6 +3,7 @@ import { Carrot, CheckCircle2, Circle } from 'lucide-react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, radii, spacing, states } from '@/design-system/tokens';
 import { AppText } from '@/design-system/components';
+import { StrikeText } from './StrikeText';
 import { useI18n } from '@/i18n';
 import { getCatalogIngredient } from '../data/ingredients';
 import { INGREDIENT_IMAGES } from '../data/ingredient-assets';
@@ -11,7 +12,7 @@ import { formatQuantity, scaleQuantity } from '../lib/quantity';
 
 const THUMB = 44;
 
-/** Label key per shared measurement unit — 'unit' means countable pieces (number + name only). */
+/** Abbreviated/plural-aware label key per shared measurement unit. */
 const UNIT_LABEL_KEYS = {
   g: 'units.g',
   kg: 'units.kg',
@@ -19,6 +20,7 @@ const UNIT_LABEL_KEYS = {
   l: 'units.l',
   tsp: 'units.tsp',
   tbsp: 'units.tbsp',
+  unit: 'units.unit',
   cup: 'units.cup',
   pinch: 'units.pinch',
 } as const;
@@ -38,7 +40,7 @@ export interface IngredientRowProps {
  * localized/custom name, scaled quantity + unit, prep note. The whole
  * row is the toggle (a real checkbox role, well over 44 px). Prepared
  * state uses TWO cues, never color alone: the check icon shape changes
- * and the name gets a strikethrough + dim.
+ * and name and quantity get a drawn strikethrough (see StrikeText) + dim.
  */
 export function IngredientRow({
   entry,
@@ -62,8 +64,16 @@ export function IngredientRow({
     const scaled = scaleQuantity(entry.quantity, servings, baseServings);
     if (scaled != null) {
       const formatted = formatQuantity(scaled, locale, entry.unit);
-      // 'unit' = countable pieces — number + name alone ("4 huevos").
-      const unitLabel = entry.unit && entry.unit !== 'unit' ? t(UNIT_LABEL_KEYS[entry.unit]) : '';
+      // Singular up to one whole (¼, ½, 1), plural beyond ("1½ unidades").
+      const count = scaled <= 1 ? 1 : 2;
+      // Countable pieces use the catalog noun when it has one (garlic → cloves).
+      const unitKey =
+        entry.unit === 'unit' && catalog?.pieceKey
+          ? catalog.pieceKey
+          : entry.unit
+            ? UNIT_LABEL_KEYS[entry.unit]
+            : undefined;
+      const unitLabel = unitKey ? t(unitKey, { count }) : '';
       quantityText = unitLabel ? `${formatted} ${unitLabel}` : formatted;
     }
   }
@@ -107,22 +117,27 @@ export function IngredientRow({
         </View>
       )}
       <View style={styles.textBlock}>
-        <AppText
+        <StrikeText
           variant="body"
           color={prepared ? 'textSecondary' : 'text'}
-          style={prepared && styles.preparedText}
+          struck={prepared}
           testID={`ingredient-${entry.id}-name`}
         >
           {name}
-        </AppText>
-        {(quantityText || entry.note) && (
-          <AppText
-            variant="caption"
+        </StrikeText>
+        {quantityText && (
+          <StrikeText
+            variant="label"
             color="textSecondary"
-            style={prepared && styles.preparedText}
+            struck={prepared}
             testID={`ingredient-${entry.id}-qty`}
           >
-            {[quantityText, entry.note].filter(Boolean).join(' · ')}
+            {quantityText}
+          </StrikeText>
+        )}
+        {entry.note && (
+          <AppText variant="caption" color="textSecondary" testID={`ingredient-${entry.id}-note`}>
+            {entry.note}
           </AppText>
         )}
       </View>
@@ -145,5 +160,4 @@ const styles = StyleSheet.create({
   thumb: { width: THUMB, height: THUMB },
   thumbFallback: { alignItems: 'center', justifyContent: 'center' },
   textBlock: { flex: 1, gap: 2 },
-  preparedText: { textDecorationLine: 'line-through' },
 });
