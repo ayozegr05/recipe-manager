@@ -144,7 +144,7 @@ describe('IngredientPickerSheet — submission', () => {
     const onSubmit = await renderSheet();
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'salt');
     await pickCatalog('salt');
-    await setUnit('toTaste');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-toTaste'));
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     const entry = (onSubmit as jest.Mock).mock.calls[0][0] as RecipeIngredient;
     expect(entry.toTaste).toBe(true);
@@ -172,29 +172,29 @@ describe('IngredientPickerSheet — submission', () => {
   });
 });
 
-describe('IngredientPickerSheet — quick fraction buttons', () => {
-  it('writes a bare glyph on an empty field and submits the parsed value', async () => {
+describe('IngredientPickerSheet — quantity entry', () => {
+  it('has no quick-fraction row — fractions are typed into the field', async () => {
+    await renderSheet();
+    await pickCatalog('salt');
+    expect(screen.queryByTestId('ingredient-sheet-fractions')).toBeNull();
+  });
+
+  it('parses a typed ASCII fraction into the stored quantity', async () => {
     const onSubmit = await renderSheet();
     await pickCatalog('salt');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-fraction-½'));
-    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '½');
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '1/2');
     await setUnit('tsp');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ quantity: 0.5 }));
   });
 
-  it('keeps a typed whole number to build mixed quantities', async () => {
-    const onSubmit = await renderSheet();
+  it('shows the friendly quantity placeholder', async () => {
+    await renderSheet();
     await pickCatalog('salt');
-    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '1');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-fraction-¾'));
-    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '1¾');
-    // Pressing another fraction replaces the glyph, keeping the integer.
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-fraction-¼'));
-    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '1¼');
-    await setUnit('cup');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
-    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ quantity: 1.25 }));
+    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp(
+      'placeholder',
+      'Enter a quantity',
+    );
   });
 });
 
@@ -218,29 +218,34 @@ describe('IngredientPickerSheet — piece-noun units', () => {
   });
 });
 
-describe('IngredientPickerSheet — "To taste" as a unit option', () => {
+describe('IngredientPickerSheet — "To taste" checkbox', () => {
   beforeEach(() => {
     mockUuidCounter = 0;
   });
 
-  it('lists "To taste" last in the unit dropdown and has no standalone chip', async () => {
+  it('lives outside the unit dropdown — the options hold only units', async () => {
     await renderSheet();
     await pickCatalog('salt');
-    expect(screen.queryByTestId('ingredient-sheet-toTaste')).toBeNull();
+    expect(screen.getByTestId('ingredient-sheet-toTaste')).toBeTruthy();
     await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
     const options = screen
       .getAllByTestId(/^ingredient-sheet-unit-option-/)
       .map((n) => n.props.testID as string);
-    expect(options[options.length - 1]).toBe('ingredient-sheet-unit-option-toTaste');
-    // 'toTaste' is a UI option only — the model enum is untouched.
-    expect(options.slice(0, -1)).not.toContain('ingredient-sheet-unit-option-toTaste');
+    expect(options).not.toContain('ingredient-sheet-unit-option-toTaste');
   });
 
-  it('disables the quantity and shows a hint when "To taste" is chosen', async () => {
+  it('disables quantity and unit, and shows a hint when checked', async () => {
     await renderSheet();
     await pickCatalog('salt');
-    await setUnit('toTaste');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-toTaste'));
+    expect(screen.getByTestId('ingredient-sheet-toTaste')).toHaveProp('accessibilityState', {
+      checked: true,
+    });
     expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('editable', false);
+    expect(screen.getByTestId('ingredient-sheet-unit-field')).toHaveProp(
+      'accessibilityState',
+      expect.objectContaining({ disabled: true }),
+    );
     expect(screen.getByTestId('ingredient-sheet-toTaste-hint')).toBeTruthy();
     // Note stays available.
     expect(screen.getByTestId('ingredient-sheet-note')).toBeTruthy();
@@ -250,7 +255,7 @@ describe('IngredientPickerSheet — "To taste" as a unit option', () => {
     const onSubmit = await renderSheet();
     await pickCatalog('salt');
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '3');
-    await setUnit('toTaste');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-toTaste'));
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-note'), 'Flaky');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     const entry = (onSubmit as jest.Mock).mock.calls[0][0] as RecipeIngredient;
@@ -261,16 +266,17 @@ describe('IngredientPickerSheet — "To taste" as a unit option', () => {
     expect(entry.unit).toBeUndefined();
   });
 
-  it('switches from "To taste" back to a numeric unit and requires a valid quantity', async () => {
+  it('unchecking re-enables quantity, which then must be valid to submit', async () => {
     const onSubmit = await renderSheet();
     await pickCatalog('salt');
-    await setUnit('toTaste');
-    await setUnit('g');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-toTaste'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-toTaste'));
     expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('editable', true);
     expect(screen.queryByTestId('ingredient-sheet-toTaste-hint')).toBeNull();
-    // Empty quantity with a numeric unit cannot be submitted.
+    // Empty quantity cannot be submitted once toTaste is off.
     expect(screen.getByTestId('ingredient-sheet-submit')).toBeDisabled();
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '0');
+    await setUnit('g');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     expect(onSubmit).not.toHaveBeenCalled();
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '5');
@@ -280,12 +286,12 @@ describe('IngredientPickerSheet — "To taste" as a unit option', () => {
     expect(entry).toEqual(expect.objectContaining({ quantity: 5, unit: 'g' }));
   });
 
-  it('switches from a numeric unit to "To taste" dropping quantity and unit', async () => {
+  it('checking "To taste" drops quantity and unit even if both were set', async () => {
     const onSubmit = await renderSheet();
     await pickCatalog('salt');
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '5');
     await setUnit('g');
-    await setUnit('toTaste');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-toTaste'));
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     const entry = (onSubmit as jest.Mock).mock.calls[0][0] as RecipeIngredient;
     expect(entry.toTaste).toBe(true);
@@ -293,17 +299,11 @@ describe('IngredientPickerSheet — "To taste" as a unit option', () => {
     expect(entry.unit).toBeUndefined();
   });
 
-  it('opens an existing to-taste entry with the option selected and quantity disabled', async () => {
+  it('opens an existing to-taste entry checked with quantity disabled', async () => {
     await renderSheet({ initial: { id: 'x', ingredientId: 'salt', toTaste: true } });
-    expect(screen.getByTestId('ingredient-sheet-unit-value')).toHaveTextContent('To taste');
+    expect(screen.getByTestId('ingredient-sheet-toTaste')).toHaveProp('accessibilityState', {
+      checked: true,
+    });
     expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('editable', false);
-  });
-
-  it('keeps the garlic piece noun alongside the to-taste option', async () => {
-    await renderSheet();
-    await pickCatalog('garlic', 'ajo');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
-    expect(screen.getByTestId('ingredient-sheet-unit-option-unit')).toHaveTextContent('cloves');
-    expect(screen.getByTestId('ingredient-sheet-unit-option-toTaste')).toBeTruthy();
   });
 });

@@ -1,6 +1,5 @@
 import { act, fireEvent, screen } from '@testing-library/react-native';
 import { useState } from 'react';
-import { lastDragListProps } from '@/test-utils/draglist';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { StepsEditor } from '../components/editor/StepsEditor';
 import type { RecipeStep } from '../data/demo-recipes';
@@ -95,11 +94,41 @@ describe('StepsEditor', () => {
     expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Primero');
   });
 
-  it('applies the drag-and-drop result (onReordered) keeping ids and text', async () => {
+  it('reorders via the bounded drag keeping ids and text', async () => {
     const onChange = jest.fn();
     await renderWithProviders(<StepsEditor steps={twoSteps} onChange={onChange} />);
+    // Long-press arms the drag; the list responder then tracks the move
+    // and the release drops the row onto its target slot. PanResponder
+    // maintains its own gestureState from touchHistory, so the simulated
+    // move needs a realistic bank entry.
+    await fireEvent(screen.getByTestId('steps-editor-grip-0'), 'longPress');
+    const list = screen.getByTestId('steps-editor');
+    const evt = (y: number, prevY: number, ts: number) =>
+      ({
+        nativeEvent: { touches: [{ pageX: 0, pageY: y }] },
+        touchHistory: {
+          mostRecentTimeStamp: ts,
+          numberActiveTouches: 1,
+          indexOfSingleActiveTouch: 0,
+          touchBank: [
+            {
+              touchActive: true,
+              currentPageX: 0,
+              currentPageY: y,
+              currentTimeStamp: ts,
+              previousPageX: 0,
+              previousPageY: prevY,
+              previousTimeStamp: ts - 10,
+            },
+          ],
+        },
+      }) as never;
     await act(async () => {
-      lastDragListProps().onReordered(0, 1);
+      list.props.onMoveShouldSetResponderCapture(evt(80, 75, 10));
+      expect(list.props.onMoveShouldSetResponder(evt(80, 75, 10))).toBe(true);
+      list.props.onResponderGrant(evt(80, 75, 10));
+      list.props.onResponderMove(evt(200, 80, 20)); // dy = 120 → past row 1
+      list.props.onResponderRelease(evt(200, 200, 30));
     });
     expect(onChange).toHaveBeenCalledWith([
       { id: 'b', text: 'Segundo' },

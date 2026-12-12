@@ -1,4 +1,4 @@
-import { applyQuickFraction, parseQuantityInput, QUICK_FRACTIONS } from '../lib/quantity-input';
+import { parseQuantityInput } from '../lib/quantity-input';
 
 describe('parseQuantityInput', () => {
   it('parses integers and decimals with dot and comma', () => {
@@ -116,32 +116,6 @@ describe('parseQuantityInput — every supported format normalizes to a number',
       'Infinity',
     ]) {
       expect(parseQuantityInput(raw)).toBeUndefined();
-    }
-  });
-});
-
-describe('applyQuickFraction', () => {
-  it('offers the five quick fractions', () => {
-    expect([...QUICK_FRACTIONS]).toEqual(['¼', '⅓', '½', '⅔', '¾']);
-  });
-
-  it('inserts the glyph on empty text and replaces non-integer text', () => {
-    expect(applyQuickFraction('', '½')).toBe('½');
-    expect(applyQuickFraction('0,5', '¼')).toBe('¼');
-    expect(applyQuickFraction('abc', '¾')).toBe('¾');
-  });
-
-  it('keeps a whole number to build mixed quantities, replacing a prior glyph', () => {
-    expect(applyQuickFraction('1', '½')).toBe('1½');
-    expect(applyQuickFraction('2 ', '¾')).toBe('2¾');
-    expect(applyQuickFraction('1½', '¼')).toBe('1¼');
-  });
-
-  it('always yields something parseQuantityInput accepts', () => {
-    for (const glyph of QUICK_FRACTIONS) {
-      for (const base of ['', '1', '3', '2½']) {
-        expect(parseQuantityInput(applyQuickFraction(base, glyph))).toBeGreaterThan(0);
-      }
     }
   });
 });

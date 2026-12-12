@@ -148,7 +148,7 @@ export const en = {
   'recipeEditor.placeholder.title': 'Enter a name',
   'recipeEditor.placeholder.description': 'Describe your recipe...',
   'recipeEditor.placeholder.note': 'E.g. Finely chopped...',
-  'recipeEditor.placeholder.quantity': 'E.g. 0.5 or 1/2',
+  'recipeEditor.placeholder.quantity': 'Enter a quantity',
   'recipeEditor.toTasteHint': 'No quantity needed',
   'recipeEditor.noResults': 'No ingredients match your search',
   'recipeEditor.editIngredient': 'Edit ingredient',

@@ -9,7 +9,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { ArrowLeft, Carrot, Plus, X } from 'lucide-react-native';
+import { ArrowLeft, Carrot, Check, Plus, X } from 'lucide-react-native';
 import { MEASUREMENT_UNITS, type MeasurementUnit } from '@recipe-manager/shared';
 import { useI18n } from '@/i18n';
 import { en } from '@/i18n/locales/en';
@@ -31,7 +31,7 @@ import { INGREDIENT_CATALOG, type IngredientId } from '../../data/ingredients';
 import { INGREDIENT_IMAGES } from '../../data/ingredient-assets';
 import { UNIT_LABEL_KEYS } from '../IngredientRow';
 import { normalizeText } from '../../lib/filter';
-import { applyQuickFraction, parseQuantityInput, QUICK_FRACTIONS } from '../../lib/quantity-input';
+import { parseQuantityInput } from '../../lib/quantity-input';
 import { createId } from '../../lib/recipe-photos';
 import type { MessageKey } from '@/i18n/locales/en';
 
@@ -44,22 +44,6 @@ export interface IngredientPickerSheetProps {
   testID?: string;
 }
 
-/**
- * UI-only option appended to the unit dropdown. It maps to the existing
- * `toTaste` flag on the model and is never a MeasurementUnit value.
- */
-const TO_TASTE_OPTION = 'toTaste';
-type UnitChoice = MeasurementUnit | typeof TO_TASTE_OPTION;
-
-/** Spoken form of each quick-fraction button (TalkBack reads the glyph poorly). */
-const FRACTION_LABELS: Record<(typeof QUICK_FRACTIONS)[number], string> = {
-  '¼': '1/4',
-  '⅓': '1/3',
-  '½': '1/2',
-  '⅔': '2/3',
-  '¾': '3/4',
-};
-
 /** Side-by-side quantity/unit needs width and a non-enlarged font scale. */
 const TWO_COLUMN_MIN_WIDTH = 360;
 const TWO_COLUMN_MAX_FONT_SCALE = 1.3;
@@ -68,9 +52,9 @@ const TWO_COLUMN_MAX_FONT_SCALE = 1.3;
  * Bottom sheet to add or edit an ingredient, in two states:
  *  A) catalog — accent/case-insensitive EN+ES name/alias search with
  *     bundled photos or fallback, plus the custom-ingredient path.
- *  B) details — quantity, unit dropdown (with "To taste" as its last
- *     option), and a note for the chosen ingredient. Editing an existing
- *     entry opens state B.
+ *  B) details — quantity, unit dropdown, an "to taste" checkbox that
+ *     disables both, and a note for the chosen ingredient. Editing an
+ *     existing entry opens state B.
  * Callers mount a fresh instance per opening (see IngredientsEditor) so
  * no state leaks between sessions. Validation is explicit — catalog XOR
  * custom, quantity+unit XOR toTaste. Custom entries never mutate the
@@ -98,14 +82,12 @@ export function IngredientPickerSheet({
   const [quantityText, setQuantityText] = useState(
     initial?.quantity != null ? String(initial.quantity) : '',
   );
-  const [unitChoice, setUnitChoice] = useState<UnitChoice | null>(
-    initial?.toTaste ? TO_TASTE_OPTION : (initial?.unit ?? null),
-  );
+  const [unitChoice, setUnitChoice] = useState<MeasurementUnit | null>(initial?.unit ?? null);
+  const [toTaste, setToTaste] = useState(initial?.toTaste ?? false);
   const [note, setNote] = useState(initial?.note ?? '');
   const [error, setError] = useState<MessageKey | null>(null);
 
-  const toTaste = unitChoice === TO_TASTE_OPTION;
-  const unit = unitChoice === null || toTaste ? null : unitChoice;
+  const unit = unitChoice;
 
   const results = useMemo(() => {
     const q = normalizeText(query);
@@ -134,7 +116,6 @@ export function IngredientPickerSheet({
             ? t(selectedCatalog.pieceKey, { count: 2 })
             : t(UNIT_LABEL_KEYS[u], { count: 2 }),
       })),
-      { value: TO_TASTE_OPTION as string, label: t('recipeEditor.toTaste') },
     ],
     [selectedCatalog, t],
   );
@@ -340,27 +321,18 @@ export function IngredientPickerSheet({
                         editable={!toTaste}
                         testID={`${testID}-quantity`}
                       />
-                      {toTaste ? (
-                        <AppText
-                          variant="caption"
-                          color="textSecondary"
-                          style={styles.hint}
-                          testID={`${testID}-toTaste-hint`}
-                        >
-                          {t('recipeEditor.toTasteHint')}
-                        </AppText>
-                      ) : null}
                     </View>
                     <View style={twoColumns ? styles.flex1 : undefined}>
                       <Select
                         label={t('recipeEditor.unit')}
-                        required
+                        required={!toTaste}
                         emphasizeLabel
-                        value={unitChoice ?? undefined}
+                        disabled={toTaste}
+                        value={toTaste ? undefined : (unitChoice ?? undefined)}
                         options={unitOptions}
                         onChange={(v) => {
                           setError(null);
-                          setUnitChoice(v as UnitChoice);
+                          setUnitChoice(v as MeasurementUnit);
                         }}
                         placeholder={t('recipeEditor.pickUnit')}
                         testID={`${testID}-unit`}
@@ -368,31 +340,50 @@ export function IngredientPickerSheet({
                     </View>
                   </View>
 
-                  {!toTaste ? (
-                    <View style={styles.fractions} testID={`${testID}-fractions`}>
-                      {QUICK_FRACTIONS.map((glyph) => (
-                        <Pressable
-                          key={glyph}
-                          onPress={() => {
-                            setError(null);
-                            setQuantityText((current) => applyQuickFraction(current, glyph));
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel={FRACTION_LABELS[glyph]}
-                          style={({ pressed }) => [
-                            styles.fraction,
-                            {
-                              backgroundColor: pressed ? colors.surfaceSecondary : colors.surface,
-                              borderColor: colors.borderStrong,
-                            },
-                          ]}
-                          testID={`${testID}-fraction-${glyph}`}
-                        >
-                          <AppText variant="heading">{glyph}</AppText>
-                        </Pressable>
-                      ))}
+                  <Pressable
+                    onPress={() => {
+                      setError(null);
+                      setToTaste((v) => !v);
+                    }}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: toTaste }}
+                    accessibilityLabel={t('recipeEditor.toTaste')}
+                    style={({ pressed }) => [
+                      styles.checkRow,
+                      pressed && { backgroundColor: colors.surfaceSecondary },
+                    ]}
+                    testID={`${testID}-toTaste`}
+                  >
+                    <View
+                      style={[
+                        styles.checkbox,
+                        {
+                          borderColor: toTaste ? colors.primary : colors.borderStrong,
+                          backgroundColor: toTaste ? colors.primary : 'transparent',
+                        },
+                      ]}
+                    >
+                      {toTaste ? (
+                        <Check
+                          size={iconSizes.sm}
+                          strokeWidth={iconStrokeWidth}
+                          color={colors.onPrimary}
+                        />
+                      ) : null}
                     </View>
-                  ) : null}
+                    <View style={styles.flex1}>
+                      <AppText variant="body">{t('recipeEditor.toTaste')}</AppText>
+                      {toTaste ? (
+                        <AppText
+                          variant="caption"
+                          color="textSecondary"
+                          testID={`${testID}-toTaste-hint`}
+                        >
+                          {t('recipeEditor.toTasteHint')}
+                        </AppText>
+                      ) : null}
+                    </View>
+                  </Pressable>
 
                   <TextInput
                     label={t('recipeEditor.note')}
@@ -488,13 +479,19 @@ const styles = StyleSheet.create({
   selectedRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
   pair: { gap: spacing.lg },
   pairRow: { flexDirection: 'row', alignItems: 'flex-start' },
-  hint: { marginTop: spacing.xs, marginLeft: spacing.xs },
-  fractions: { flexDirection: 'row', gap: spacing.sm },
-  fraction: {
-    flex: 1,
+  checkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
     minHeight: states.minTouchTarget,
-    borderWidth: 1,
+    paddingHorizontal: spacing.xs,
     borderRadius: radii.md,
+  },
+  checkbox: {
+    width: 24,
+    height: 24,
+    borderWidth: 2,
+    borderRadius: radii.sm,
     alignItems: 'center',
     justifyContent: 'center',
   },

@@ -51,16 +51,13 @@ export function displayQuantity(scaled: number): number {
   return Math.round(scaled * 1000) / 1000;
 }
 
-/** Discrete culinary units that read naturally as fractions (eggs, spoons, cups). */
-const FRACTIONABLE_UNITS: ReadonlySet<string> = new Set(['unit', 'tsp', 'tbsp', 'cup', 'pinch']);
-
-/** Exact fraction glyphs — matched with a tight epsilon, never approximated. */
-const FRACTION_GLYPHS: ReadonlyArray<readonly [number, string]> = [
-  [0.25, '¼'],
-  [1 / 3, '⅓'],
-  [0.5, '½'],
-  [2 / 3, '⅔'],
-  [0.75, '¾'],
+/** Exact common fractions — matched with a tight epsilon, never approximated. */
+const FRACTIONS: ReadonlyArray<readonly [number, string]> = [
+  [0.25, '1/4'],
+  [1 / 3, '1/3'],
+  [0.5, '1/2'],
+  [2 / 3, '2/3'],
+  [0.75, '3/4'],
 ];
 
 const FRACTION_EPSILON = 1e-6;
@@ -68,30 +65,30 @@ const FRACTION_EPSILON = 1e-6;
 /**
  * Cook-style fraction rendering — only when the scaled value lands
  * exactly on a common fraction (quarters, thirds). Anything else falls
- * back to decimals; we never show an approximation as an exact glyph.
+ * back to decimals; we never show an approximation as an exact fraction.
  */
 function formatFraction(scaled: number): string | undefined {
   const integer = Math.floor(scaled);
   const fraction = scaled - integer;
-  for (const [value, glyph] of FRACTION_GLYPHS) {
+  for (const [value, text] of FRACTIONS) {
     if (Math.abs(fraction - value) < FRACTION_EPSILON) {
-      return integer > 0 ? `${integer}${glyph}` : glyph;
+      return integer > 0 ? `${integer} ${text}` : text;
     }
   }
   return undefined;
 }
 
 /**
- * Format a quantity for the active locale. Discrete culinary units
- * (unit/tsp/tbsp/cup/pinch) prefer exact fraction glyphs (¼, ½, ⅓…);
- * weights and volumes (g/ml…) keep locale-aware decimals via Intl —
- * up to three decimals when needed, no trailing zeros.
- * A positive quantity never renders as zero: values below the display
- * threshold are shown as a localized '<0,001'-style bound.
+ * Format a quantity for the active locale. Exact common fractions
+ * render as "1/2"-style text for every unit (typing "medio" or "1/2"
+ * shows back as a fraction, matching how cooks read it); everything
+ * else keeps locale-aware decimals via Intl — up to three decimals when
+ * needed, no trailing zeros. A positive quantity never renders as zero:
+ * values below the display threshold show a '<0,001'-style bound.
  */
 export function formatQuantity(scaled: number, locale: string, unit?: MeasurementUnit): string {
   if (!Number.isFinite(scaled) || scaled <= 0) return '0';
-  if (unit && FRACTIONABLE_UNITS.has(unit)) {
+  if (unit != null) {
     const fraction = formatFraction(scaled);
     if (fraction) return fraction;
   }

@@ -20,9 +20,6 @@ const GLYPHS: Readonly<Record<string, number>> = {
   '⅞': 0.875,
 };
 
-/** Quick-entry fractions offered as buttons in the ingredient sheet. */
-export const QUICK_FRACTIONS = ['¼', '⅓', '½', '⅔', '¾'] as const;
-
 /**
  * Closed vocabulary of fraction words (accent-stripped, lowercase). Bare
  * "cuarto"/"quarter" are intentionally absent: they need the article.
@@ -121,17 +118,4 @@ export function parseQuantityInput(raw: string): number | undefined {
 
   // ASCII fraction ("1/2") or plain decimal/integer.
   return parseFraction(input) ?? parseDecimal(input);
-}
-
-const INTEGER_WITH_OPTIONAL_GLYPH = new RegExp(`^(\\d+)\\s*[${Object.keys(GLYPHS).join('')}]?$`);
-
-/**
- * Apply a quick-fraction button to the current text: keeps a leading whole
- * number ("1" + ½ → "1½", "1½" + ¾ → "1¾") and otherwise replaces the
- * text with the bare glyph. The result always round-trips through
- * `parseQuantityInput`.
- */
-export function applyQuickFraction(current: string, glyph: string): string {
-  const match = INTEGER_WITH_OPTIONAL_GLYPH.exec(current.trim());
-  return match ? `${match[1]}${glyph}` : glyph;
 }

@@ -1,17 +1,17 @@
 import { useState, type ReactNode } from 'react';
 import { Image, Pressable, StyleSheet, View } from 'react-native';
-import DragList from 'react-native-draglist';
 import { Carrot, Pencil, Trash2 } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, radii, spacing } from '@/design-system/tokens';
-import { AppText, Button, IconButton, useListScroller } from '@/design-system/components';
+import { AppText, Button, IconButton } from '@/design-system/components';
 import type { RecipeIngredient } from '../../data/demo-recipes';
 import { INGREDIENT_IMAGES } from '../../data/ingredient-assets';
 import { getCatalogIngredient } from '../../data/ingredients';
 import { formatQuantity } from '../../lib/quantity';
 import { DragHandle } from './DragHandle';
 import { IngredientPickerSheet } from './IngredientPickerSheet';
+import { SortableList } from './SortableList';
 import { UNIT_LABEL_KEYS } from '../IngredientRow';
 import type { MessageKey } from '@/i18n/locales/en';
 
@@ -38,8 +38,8 @@ function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
  * note (same presentation logic as the detail checklist). Tap opens the
  * sheet in edit mode; trash deletes; the visible grip reorders by
  * long-press drag (or through accessibility actions for screen readers).
- * The DragList is the page's scroll surface so it can auto-scroll while
- * an item is dragged near the edges.
+ * The list is the page's scroll surface so it can auto-scroll while an
+ * item is dragged near the edges.
  */
 export function IngredientsEditor({
   ingredients,
@@ -51,7 +51,6 @@ export function IngredientsEditor({
 }: IngredientsEditorProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const { viewportRef, listRef, onScroll } = useListScroller<RecipeIngredient>();
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editing, setEditing] = useState<RecipeIngredient | undefined>();
   // Each opening mounts a fresh sheet (new key) so search, selection,
@@ -100,17 +99,15 @@ export function IngredientsEditor({
   };
 
   return (
-    <View ref={viewportRef} collapsable={false} style={styles.viewport} testID={testID}>
-      <DragList
-        ref={listRef}
+    <View style={styles.viewport} testID={`${testID}-wrap`}>
+      <SortableList
         data={ingredients}
         keyExtractor={(item) => item.id}
-        onScroll={onScroll}
-        keyboardShouldPersistTaps="handled"
+        onReorder={(from, to) => onChange(moveItem(ingredients, from, to))}
         contentContainerStyle={styles.content}
-        onReordered={(from, to) => onChange(moveItem(ingredients, from, to))}
-        ListHeaderComponent={header ? <View style={styles.header}>{header}</View> : undefined}
-        ListFooterComponent={
+        testID={testID}
+        header={header ? <View style={styles.header}>{header}</View> : undefined}
+        footer={
           <View style={styles.footer}>
             {error ? (
               <AppText variant="caption" color="error" testID={`${testID}-error`}>
@@ -125,7 +122,7 @@ export function IngredientsEditor({
             />
           </View>
         }
-        renderItem={({ item: entry, index, isActive, onDragStart, onDragEnd }) => {
+        renderItem={(entry, index, drag) => {
           const image = entry.ingredientId ? INGREDIENT_IMAGES[entry.ingredientId] : undefined;
           const quantity = quantityFor(entry);
           const name = nameFor(entry);
@@ -134,10 +131,10 @@ export function IngredientsEditor({
               style={[
                 styles.row,
                 {
-                  borderColor: isActive ? colors.primary : colors.border,
-                  backgroundColor: isActive ? colors.surfaceSecondary : colors.surface,
+                  borderColor: drag.isDragging ? colors.primary : colors.border,
+                  backgroundColor: drag.isDragging ? colors.surfaceSecondary : colors.surface,
                 },
-                isActive && styles.lifted,
+                drag.isDragging && styles.lifted,
               ]}
               testID={`${testID}-row-${index}`}
             >
@@ -192,8 +189,8 @@ export function IngredientsEditor({
                 />
                 <DragHandle
                   label={`${t('recipeEditor.reorder')}: ${name}`}
-                  onDragStart={onDragStart}
-                  onDragEnd={onDragEnd}
+                  onDragStart={drag.onDragStart}
+                  onDragEnd={drag.onDragEnd}
                   actions={[
                     ...(index > 0
                       ? [

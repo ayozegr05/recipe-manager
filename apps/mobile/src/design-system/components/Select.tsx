@@ -30,6 +30,8 @@ export interface SelectProps {
   error?: string;
   /** Editor styling: semibold label in the primary text role. */
   emphasizeLabel?: boolean;
+  /** Disabled: dimmed and non-interactive (e.g. unit while "to taste"). */
+  disabled?: boolean;
   /** Marks the field as required with an asterisk on the label. */
   required?: boolean;
   testID?: string;
@@ -95,6 +97,7 @@ export function Select({
   placeholder = '',
   error,
   emphasizeLabel,
+  disabled,
   required,
   testID = 'select',
 }: SelectProps) {
@@ -133,13 +136,15 @@ export function Select({
         collapsable={false}
         accessibilityRole="button"
         accessibilityLabel={label}
-        accessibilityState={{ expanded: open }}
+        accessibilityState={{ expanded: open, disabled: disabled ?? false }}
+        disabled={disabled}
         onPress={openList}
         style={({ pressed }) => [
           styles.field,
           {
             backgroundColor: pressed || open ? colors.surfaceSecondary : colors.surface,
             borderColor: error ? colors.error : open ? colors.primary : colors.borderStrong,
+            opacity: disabled ? 0.5 : 1,
           },
         ]}
         testID={`${testID}-field`}

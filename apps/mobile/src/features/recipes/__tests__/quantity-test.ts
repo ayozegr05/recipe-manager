@@ -100,31 +100,31 @@ describe('formatQuantity', () => {
     expect(formatQuantity(scaleQuantity(6, 3, 4)!, 'en')).toBe('4.5');
   });
 
-  it('renders exact fraction glyphs for discrete culinary units', () => {
-    expect(formatQuantity(0.25, 'en', 'unit')).toBe('¼');
-    expect(formatQuantity(0.5, 'en', 'tbsp')).toBe('½');
-    expect(formatQuantity(0.75, 'en', 'cup')).toBe('¾');
-    expect(formatQuantity(1.5, 'en', 'unit')).toBe('1½');
-    expect(formatQuantity(2.25, 'en', 'tsp')).toBe('2¼');
+  it('renders exact fractions as ASCII for discrete culinary units', () => {
+    expect(formatQuantity(0.25, 'en', 'unit')).toBe('1/4');
+    expect(formatQuantity(0.5, 'en', 'tbsp')).toBe('1/2');
+    expect(formatQuantity(0.75, 'en', 'cup')).toBe('3/4');
+    expect(formatQuantity(1.5, 'en', 'unit')).toBe('1 1/2');
+    expect(formatQuantity(2.25, 'en', 'tsp')).toBe('2 1/4');
   });
 
   it('supports common thirds when mathematically exact', () => {
-    expect(formatQuantity(1 / 3, 'en', 'unit')).toBe('⅓');
-    expect(formatQuantity(2 / 3, 'en', 'unit')).toBe('⅔');
-    expect(formatQuantity(4 / 3, 'en', 'unit')).toBe('1⅓');
+    expect(formatQuantity(1 / 3, 'en', 'unit')).toBe('1/3');
+    expect(formatQuantity(2 / 3, 'en', 'unit')).toBe('2/3');
+    expect(formatQuantity(4 / 3, 'en', 'unit')).toBe('1 1/3');
   });
 
   it('falls back to decimals for non-exact discrete quantities', () => {
-    // 0.4 is not a common fraction — decimal, not an approximated glyph.
+    // 0.4 is not a common fraction — decimal, not an approximated fraction.
     expect(formatQuantity(0.4, 'en', 'unit')).toBe('0.4');
     expect(formatQuantity(1.6, 'en', 'unit')).toBe('1.6');
   });
 
-  it('keeps weights and volumes decimal even on exact fractions', () => {
-    // 0.5 kg must not render as "½ kg" — metric stays numeric.
-    expect(formatQuantity(0.5, 'en', 'kg')).toBe('0.5');
-    expect(formatQuantity(0.5, 'es', 'kg')).toBe('0,5');
-    expect(formatQuantity(0.75, 'en', 'l')).toBe('0.75');
+  it('renders exact fractions for weights and volumes too', () => {
+    // Typing "medio"/"1/2" shows back as a fraction — for any unit.
+    expect(formatQuantity(0.5, 'en', 'kg')).toBe('1/2');
+    expect(formatQuantity(0.5, 'es', 'kg')).toBe('1/2');
+    expect(formatQuantity(0.75, 'en', 'l')).toBe('3/4');
   });
 
   it('preserves metric precision up to three decimals (paella broth)', () => {
@@ -134,9 +134,9 @@ describe('formatQuantity', () => {
     // 3 servings: 1.125 l must not round to 1.1.
     expect(formatQuantity(scaleQuantity(1.5, 3, 4)!, 'en', 'l')).toBe('1.125');
     expect(formatQuantity(scaleQuantity(1.5, 3, 4)!, 'es', 'l')).toBe('1,125');
-    // No trailing zeros when precision is not needed.
-    expect(formatQuantity(1.5, 'en', 'l')).toBe('1.5');
-    expect(formatQuantity(1.5, 'es', 'l')).toBe('1,5');
+    // Exact common fractions render as fractions for every unit.
+    expect(formatQuantity(1.5, 'en', 'l')).toBe('1 1/2');
+    expect(formatQuantity(1.5, 'es', 'l')).toBe('1 1/2');
   });
 
   it('never renders a small positive quantity as zero', () => {
@@ -165,6 +165,6 @@ describe('formatQuantity', () => {
     scaleQuantity(1.5, 1, 4);
     scaleQuantity(1.5, 9, 4);
     expect(scaleQuantity(1.5, 4, 4)).toBe(1.5);
-    expect(formatQuantity(scaleQuantity(1.5, 4, 4)!, 'es', 'l')).toBe('1,5');
+    expect(formatQuantity(scaleQuantity(1.5, 4, 4)!, 'es', 'l')).toBe('1 1/2');
   });
 });

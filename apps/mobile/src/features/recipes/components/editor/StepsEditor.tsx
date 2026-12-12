@@ -1,20 +1,14 @@
 import { useState, type ReactNode } from 'react';
 import { StyleSheet, View } from 'react-native';
-import DragList from 'react-native-draglist';
 import { Trash2 } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { radii, spacing } from '@/design-system/tokens';
-import {
-  AppText,
-  Button,
-  IconButton,
-  TextInput,
-  useListScroller,
-} from '@/design-system/components';
+import { AppText, Button, IconButton, TextInput } from '@/design-system/components';
 import type { RecipeStep } from '../../data/demo-recipes';
 import { createId } from '../../lib/recipe-photos';
 import { DragHandle } from './DragHandle';
+import { SortableList } from './SortableList';
 
 export interface StepsEditorProps {
   steps: RecipeStep[];
@@ -33,13 +27,12 @@ function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
 }
 
 /**
- * Step 3 editor — ordered instruction list. The DragList IS the page's
- * scroll surface (header and footer live inside it), which is what lets
- * it auto-scroll while an item is dragged near the edges. Reordering is
- * by long-press on the visible grip; screen-reader users get the same
- * result through "move up/down" accessibility actions on the grip. Step
- * ids are stable regardless of position; the number is derived from the
- * index.
+ * Step 3 editor — ordered instruction list. The list IS the page's
+ * scroll surface (header and footer live inside it) and auto-scrolls
+ * while an item is dragged near the edges. Reordering is by long-press
+ * on the visible grip; screen-reader users get the same result through
+ * "move up/down" accessibility actions on the grip. Step ids are stable
+ * regardless of position; the number is derived from the index.
  */
 export function StepsEditor({
   steps,
@@ -50,7 +43,6 @@ export function StepsEditor({
 }: StepsEditorProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const { viewportRef, listRef, onScroll } = useListScroller<RecipeStep>();
   const [addBlocked, setAddBlocked] = useState(false);
 
   // A blank step must be filled or removed before growing the list —
@@ -76,16 +68,14 @@ export function StepsEditor({
   };
 
   return (
-    <View ref={viewportRef} collapsable={false} style={styles.viewport} testID={testID}>
-      <DragList
-        ref={listRef}
+    <View style={styles.viewport} testID={`${testID}-wrap`}>
+      <SortableList
         data={steps}
         keyExtractor={(item) => item.id}
-        onScroll={onScroll}
-        keyboardShouldPersistTaps="handled"
+        onReorder={(from, to) => onChange(moveItem(steps, from, to))}
         contentContainerStyle={styles.content}
-        onReordered={(from, to) => onChange(moveItem(steps, from, to))}
-        ListHeaderComponent={
+        testID={testID}
+        header={
           <View style={styles.header}>
             {header}
             <AppText variant="caption" color="textSecondary" accessible={false}>
@@ -93,7 +83,7 @@ export function StepsEditor({
             </AppText>
           </View>
         }
-        ListFooterComponent={
+        footer={
           <View style={styles.footer}>
             {error ? (
               <AppText variant="caption" color="error" testID={`${testID}-error`}>
@@ -113,17 +103,17 @@ export function StepsEditor({
             />
           </View>
         }
-        renderItem={({ item, index, isActive, onDragStart, onDragEnd }) => {
+        renderItem={(item, index, drag) => {
           const label = t('recipeEditor.stepLabel', { n: index + 1 });
           return (
             <View
               style={[
                 styles.row,
                 {
-                  backgroundColor: isActive ? colors.surfaceSecondary : colors.surface,
-                  borderColor: isActive ? colors.primary : colors.border,
+                  backgroundColor: drag.isDragging ? colors.surfaceSecondary : colors.surface,
+                  borderColor: drag.isDragging ? colors.primary : colors.border,
                 },
-                isActive && styles.lifted,
+                drag.isDragging && styles.lifted,
               ]}
               testID={`${testID}-row-${index}`}
             >
@@ -142,8 +132,8 @@ export function StepsEditor({
                   />
                   <DragHandle
                     label={`${t('recipeEditor.reorder')} — ${label}`}
-                    onDragStart={onDragStart}
-                    onDragEnd={onDragEnd}
+                    onDragStart={drag.onDragStart}
+                    onDragEnd={drag.onDragEnd}
                     actions={[
                       ...(index > 0
                         ? [

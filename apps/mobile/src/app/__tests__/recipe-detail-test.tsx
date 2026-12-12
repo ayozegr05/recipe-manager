@@ -186,16 +186,16 @@ describe('RecipeDetailScreen', () => {
     expect(screen.queryByTestId(`ingredient-${entry.id}-qty-strike-0`)).toBeNull();
   });
 
-  it('renders exact fraction glyphs with natural unit labels', async () => {
+  it('renders exact fractions with natural unit labels', async () => {
     await renderWithProviders(<RecipeDetailScreen />);
-    // Cucumber 0.5 unit at base servings → "½ unit" (singular below one).
-    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('½ unit');
+    // Cucumber 0.5 unit at base servings → "1/2 unit" (singular below one).
+    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('1/2 unit');
     await fireEvent.press(screen.getByTestId('serving-increment'));
     await fireEvent.press(screen.getByTestId('serving-increment'));
-    // 6 servings → 0.5 × 6/4 = 0.75 → "¾ unit".
-    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('¾ unit');
+    // 6 servings → 0.5 × 6/4 = 0.75 → "3/4 unit".
+    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('3/4 unit');
     // Garlic uses its own countable noun: 1 → 1.5 cloves (plural past one).
-    expect(screen.getByTestId('ingredient-gaz-garlic-qty').props.children).toBe('1½ cloves');
+    expect(screen.getByTestId('ingredient-gaz-garlic-qty').props.children).toBe('1 1/2 cloves');
   });
 
   it('separates name, quantity and note on their own lines', async () => {

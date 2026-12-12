@@ -147,7 +147,7 @@ export const es: Messages = {
   'recipeEditor.placeholder.title': 'Escribe un nombre',
   'recipeEditor.placeholder.description': 'Describe tu receta...',
   'recipeEditor.placeholder.note': 'Ej. Picada finamente...',
-  'recipeEditor.placeholder.quantity': 'Ej. 0,5 o 1/2',
+  'recipeEditor.placeholder.quantity': 'Pon una cantidad',
   'recipeEditor.toTasteHint': 'No necesita cantidad',
   'recipeEditor.noResults': 'Ningún ingrediente coincide con la búsqueda',
   'recipeEditor.editIngredient': 'Editar ingrediente',
