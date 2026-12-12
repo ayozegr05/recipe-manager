@@ -21,6 +21,8 @@ export interface ColorScheme {
   surfaceSecondary: string;
   /** Primary brand/action color (buttons, active icons, links). */
   primary: string;
+  /** Soft sage fill for progress indicators — ≥3:1 vs the surfaceSecondary track. */
+  progressFill: string;
   /** Content rendered on `primary` surfaces. */
   onPrimary: string;
   /** Decorative accent — do not use for text or functional icons. */
@@ -48,6 +50,7 @@ export const lightColors: ColorScheme = {
   surface: '#FFFFFF',
   surfaceSecondary: '#DDE5D2',
   primary: '#405638',
+  progressFill: '#58774E',
   onPrimary: '#FFFFFF',
   accent: '#C58B60',
   onAccent: '#253025',
@@ -65,6 +68,7 @@ export const darkColors: ColorScheme = {
   surface: '#242A24',
   surfaceSecondary: '#354331',
   primary: '#AFC59A',
+  progressFill: '#7FA373',
   onPrimary: '#171B17',
   accent: '#D8A782',
   onAccent: '#171B17',

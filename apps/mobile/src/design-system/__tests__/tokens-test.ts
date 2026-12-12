@@ -31,6 +31,7 @@ const TEXT_PAIRS: [keyof ColorScheme, keyof ColorScheme][] = [
 const NON_TEXT_PAIRS: [keyof ColorScheme, keyof ColorScheme][] = [
   ['borderStrong', 'background'],
   ['borderStrong', 'surface'],
+  ['progressFill', 'surfaceSecondary'], // progress fill vs its track
 ];
 
 describe.each(Object.keys(THEMES) as ('light' | 'dark')[])('%s theme color tokens', (theme) => {

@@ -13,7 +13,7 @@ export interface ProgressBarProps {
 }
 
 /**
- * Thin determinate progress track — primary fill over the semantic
+ * Thin determinate progress track — progressFill (soft sage) over the semantic
  * secondary-surface track, fully rounded ends. Exposes a real
  * `progressbar` role with a 0–100 accessibility value.
  */
@@ -36,7 +36,7 @@ export function ProgressBar({ value, total, style, testID }: ProgressBarProps) {
         style={[
           styles.fill,
           {
-            backgroundColor: colors.primary,
+            backgroundColor: colors.progressFill,
             borderRadius: TRACK_HEIGHT / 2,
             width: `${ratio * 100}%`,
           },
