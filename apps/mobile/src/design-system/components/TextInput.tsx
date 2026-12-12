@@ -7,6 +7,7 @@ import {
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { radii, spacing, states, textVariants } from '@/design-system/tokens';
 import { AppText } from './AppText';
+import { FieldLabel } from './FieldLabel';
 
 export interface TextInputProps extends RNTextInputProps {
   label?: string;
@@ -14,6 +15,10 @@ export interface TextInputProps extends RNTextInputProps {
   error?: string;
   /** Read-only unit hint rendered inside the field's right edge (e.g. "min"). */
   suffix?: string;
+  /** Editor styling: semibold label in the primary text role. */
+  emphasizeLabel?: boolean;
+  /** Marks the field as required with an asterisk on the label. */
+  required?: boolean;
 }
 
 /**
@@ -22,7 +27,16 @@ export interface TextInputProps extends RNTextInputProps {
  * announced via accessibilityState and rendered as visible text —
  * never color alone.
  */
-export function TextInput({ label, error, suffix, style, editable, ...rest }: TextInputProps) {
+export function TextInput({
+  label,
+  error,
+  suffix,
+  emphasizeLabel,
+  required,
+  style,
+  editable,
+  ...rest
+}: TextInputProps) {
   const { colors } = useTheme();
   const disabled = editable === false;
   const v = textVariants.body;
@@ -33,9 +47,7 @@ export function TextInput({ label, error, suffix, style, editable, ...rest }: Te
         // The visible label is hidden from the screen reader and exposed
         // as the input's accessibilityLabel instead — one announcement,
         // no duplication.
-        <AppText variant="label" color="textSecondary" style={styles.label} accessible={false}>
-          {label}
-        </AppText>
+        <FieldLabel label={label} required={required} emphasis={emphasizeLabel} />
       ) : null}
       <View style={styles.inputWrap}>
         <RNTextInput
@@ -80,7 +92,6 @@ export function TextInput({ label, error, suffix, style, editable, ...rest }: Te
 
 const styles = StyleSheet.create({
   wrapper: { gap: spacing.xs },
-  label: { marginLeft: spacing.xs },
   inputWrap: { justifyContent: 'center' },
   suffix: { position: 'absolute', right: spacing.md },
   input: {

@@ -88,6 +88,13 @@ async function fillGeneralInfo() {
   await fireEvent.press(screen.getByTestId('step-general-difficulty-easy'));
 }
 
+// Photos are added through the source dialog: open it from an add
+// affordance (empty area or empty slot), then choose gallery or camera.
+async function addPhotosVia(opener: string, source: 'gallery' | 'camera' = 'gallery') {
+  await fireEvent.press(screen.getByTestId(opener));
+  await fireEvent.press(screen.getByTestId(`photo-manager-source-${source}`));
+}
+
 async function addOneIngredient() {
   await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
   await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
@@ -197,6 +204,31 @@ describe('RecipeFormScreen — save flow', () => {
   });
 });
 
+describe('RecipeFormScreen — required markers', () => {
+  it('marks required fields with an asterisk and drops "(optional)" labels', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    expect(screen.getByText('Name *')).toBeTruthy();
+    expect(screen.getByText('Category *')).toBeTruthy();
+    expect(screen.getByText('Prep *')).toBeTruthy();
+    expect(screen.getByText('Difficulty *')).toBeTruthy();
+    // Optional fields carry no marker and no "(optional)" suffix.
+    expect(screen.getByText('Description')).toBeTruthy();
+    expect(screen.getByText('Cook')).toBeTruthy();
+    expect(screen.queryByText(/optional/i)).toBeNull();
+  });
+
+  it('shows localized placeholders on the editor fields', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    expect(screen.getByTestId('step-general-title')).toHaveProp('placeholder', 'Enter a name');
+    expect(screen.getByTestId('step-general-description')).toHaveProp(
+      'placeholder',
+      'Describe your recipe...',
+    );
+  });
+});
+
 describe('RecipeFormScreen — servings selector', () => {
   it('starts at the draft value and is bounded between 1 and 12', async () => {
     await renderWithProviders(<RecipeFormScreen />);
@@ -222,7 +254,7 @@ describe('RecipeFormScreen — photos', () => {
     mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
     await renderWithProviders(<RecipeFormScreen />);
     await waitFor(() => screen.getByTestId('photo-manager-empty'));
-    await fireEvent.press(screen.getByTestId('photo-manager-gallery'));
+    await addPhotosVia('photo-manager-empty');
     await waitFor(() => screen.getByTestId('photo-manager-cover'));
     // Two filled slots + one visible empty slot — no scrolling needed.
     expect(screen.getByTestId('photo-manager-item-0')).toBeTruthy();
@@ -235,11 +267,11 @@ describe('RecipeFormScreen — photos', () => {
     mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
     await renderWithProviders(<RecipeFormScreen />);
     await waitFor(() => screen.getByTestId('step-general'));
-    await fireEvent.press(screen.getByTestId('photo-manager-gallery'));
+    await addPhotosVia('photo-manager-empty');
     await waitFor(() => expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('2/3'));
     // Second pick — only 1 slot left; picker returns 2 but the form clamps.
     mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('c'), asset('d')] });
-    await fireEvent.press(screen.getByTestId('photo-manager-gallery'));
+    await addPhotosVia('photo-manager-slot-2');
     await waitFor(() => expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('3/3'));
     expect(mockPick.mock.calls[1][0]).toBe(1); // only the remaining slot offered
   });
@@ -248,7 +280,7 @@ describe('RecipeFormScreen — photos', () => {
     mockPick.mockResolvedValue({ kind: 'denied' });
     await renderWithProviders(<RecipeFormScreen />);
     await waitFor(() => screen.getByTestId('step-general'));
-    await fireEvent.press(screen.getByTestId('photo-manager-gallery'));
+    await addPhotosVia('photo-manager-empty');
     await waitFor(() => screen.getByTestId('photo-manager-notice'));
   });
 
@@ -256,8 +288,48 @@ describe('RecipeFormScreen — photos', () => {
     mockPick.mockResolvedValue({ kind: 'canceled' });
     await renderWithProviders(<RecipeFormScreen />);
     await waitFor(() => screen.getByTestId('step-general'));
-    await fireEvent.press(screen.getByTestId('photo-manager-gallery'));
+    await addPhotosVia('photo-manager-empty');
     await waitFor(() => expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('0/3'));
+  });
+
+  it('offers gallery, camera and cancel in the source dialog', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await fireEvent.press(screen.getByTestId('photo-manager-empty'));
+    expect(screen.getByTestId('photo-manager-source-gallery')).toBeTruthy();
+    expect(screen.getByTestId('photo-manager-source-camera')).toBeTruthy();
+    expect(screen.getByTestId('photo-manager-source-cancel')).toBeTruthy();
+  });
+
+  it('cancels the dialog without touching existing photos or the pickers', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('1/3'));
+    mockPick.mockClear();
+    await fireEvent.press(screen.getByTestId('photo-manager-slot-1'));
+    await fireEvent.press(screen.getByTestId('photo-manager-source-cancel'));
+    expect(mockPick).not.toHaveBeenCalled();
+    expect(mockCapture).not.toHaveBeenCalled();
+    expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('1/3');
+    expect(screen.getByTestId('photo-manager-item-0')).toBeTruthy();
+  });
+
+  it('captures from the camera through the same dialog', async () => {
+    mockCapture.mockResolvedValue({ kind: 'assets', assets: [asset('cam')] });
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty', 'camera');
+    await waitFor(() => expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('1/3'));
+    expect(mockCapture).toHaveBeenCalledTimes(1);
+  });
+
+  it('no longer renders permanent gallery/camera buttons', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    expect(screen.queryByTestId('photo-manager-gallery')).toBeNull();
+    expect(screen.queryByTestId('photo-manager-camera')).toBeNull();
   });
 });
 

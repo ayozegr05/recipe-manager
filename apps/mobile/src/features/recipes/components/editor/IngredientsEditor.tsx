@@ -45,6 +45,9 @@ export function IngredientsEditor({
   const { colors } = useTheme();
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editing, setEditing] = useState<RecipeIngredient | undefined>();
+  // Each opening mounts a fresh sheet (new key) so search, selection,
+  // quantity, unit, note and errors from a previous session never leak.
+  const [sheetSession, setSheetSession] = useState(0);
 
   const nameFor = (entry: RecipeIngredient): string => {
     if (entry.customName) return entry.customName;
@@ -65,10 +68,12 @@ export function IngredientsEditor({
 
   const openAdd = () => {
     setEditing(undefined);
+    setSheetSession((n) => n + 1);
     setSheetOpen(true);
   };
   const openEdit = (entry: RecipeIngredient) => {
     setEditing(entry);
+    setSheetSession((n) => n + 1);
     setSheetOpen(true);
   };
   const submit = (entry: RecipeIngredient) => {
@@ -180,6 +185,7 @@ export function IngredientsEditor({
         testID={`${testID}-add`}
       />
       <IngredientPickerSheet
+        key={sheetSession}
         visible={sheetOpen}
         initial={editing}
         onSubmit={submit}

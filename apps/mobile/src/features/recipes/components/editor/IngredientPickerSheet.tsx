@@ -8,20 +8,20 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { ArrowLeft, Carrot, X } from 'lucide-react-native';
+import { ArrowLeft, Carrot, Plus, X } from 'lucide-react-native';
 import { MEASUREMENT_UNITS, type MeasurementUnit } from '@recipe-manager/shared';
 import { useI18n } from '@/i18n';
 import { en } from '@/i18n/locales/en';
 import { es } from '@/i18n/locales/es';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
-import { iconSizes, iconStrokeWidth, radii, spacing } from '@/design-system/tokens';
+import { iconSizes, iconStrokeWidth, radii, spacing, states } from '@/design-system/tokens';
 import {
   AppText,
   Button,
-  Chip,
   IconButton,
   SearchInput,
   Select,
@@ -46,13 +46,27 @@ export interface IngredientPickerSheetProps {
 }
 
 /**
+ * UI-only option appended to the unit dropdown. It maps to the existing
+ * `toTaste` flag on the model and is never a MeasurementUnit value.
+ */
+const TO_TASTE_OPTION = 'toTaste';
+type UnitChoice = MeasurementUnit | typeof TO_TASTE_OPTION;
+
+/** Side-by-side quantity/unit needs width and a non-enlarged font scale. */
+const TWO_COLUMN_MIN_WIDTH = 360;
+const TWO_COLUMN_MAX_FONT_SCALE = 1.3;
+
+/**
  * Bottom sheet to add or edit an ingredient, in two states:
  *  A) catalog — accent/case-insensitive EN+ES name/alias search with
  *     bundled photos or fallback, plus the custom-ingredient path.
- *  B) details — quantity, unit dropdown, to-taste and note for the
- *     chosen ingredient. Editing an existing entry opens state B.
- * Validation is explicit — catalog XOR custom, quantity+unit XOR
- * toTaste. Custom entries never mutate the catalog.
+ *  B) details — quantity, unit dropdown (with "To taste" as its last
+ *     option), and a note for the chosen ingredient. Editing an existing
+ *     entry opens state B.
+ * Callers mount a fresh instance per opening (see IngredientsEditor) so
+ * no state leaks between sessions. Validation is explicit — catalog XOR
+ * custom, quantity+unit XOR toTaste. Custom entries never mutate the
+ * catalog.
  */
 export function IngredientPickerSheet({
   visible,
@@ -63,6 +77,9 @@ export function IngredientPickerSheet({
 }: IngredientPickerSheetProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
+  const { width, fontScale } = useWindowDimensions();
+  const twoColumns = width >= TWO_COLUMN_MIN_WIDTH && fontScale <= TWO_COLUMN_MAX_FONT_SCALE;
+
   const [mode, setMode] = useState<'pick' | 'details'>(initial ? 'details' : 'pick');
   const [query, setQuery] = useState('');
   const [ingredientId, setIngredientId] = useState<IngredientId | null>(
@@ -73,10 +90,14 @@ export function IngredientPickerSheet({
   const [quantityText, setQuantityText] = useState(
     initial?.quantity != null ? String(initial.quantity) : '',
   );
-  const [unit, setUnit] = useState<MeasurementUnit | null>(initial?.unit ?? null);
-  const [toTaste, setToTaste] = useState(initial?.toTaste === true);
+  const [unitChoice, setUnitChoice] = useState<UnitChoice | null>(
+    initial?.toTaste ? TO_TASTE_OPTION : (initial?.unit ?? null),
+  );
   const [note, setNote] = useState(initial?.note ?? '');
   const [error, setError] = useState<MessageKey | null>(null);
+
+  const toTaste = unitChoice === TO_TASTE_OPTION;
+  const unit = unitChoice === null || toTaste ? null : unitChoice;
 
   const results = useMemo(() => {
     const q = normalizeText(query);
@@ -95,9 +116,9 @@ export function IngredientPickerSheet({
   const canSubmit = selected && (toTaste || (quantityText.trim() !== '' && unit != null));
 
   const unitOptions = useMemo(
-    () =>
-      MEASUREMENT_UNITS.map((u) => ({
-        value: u,
+    () => [
+      ...MEASUREMENT_UNITS.map((u) => ({
+        value: u as string,
         // Countable pieces use the catalog noun (garlic → clove/cloves)
         // while the model keeps the canonical 'unit'.
         label:
@@ -105,6 +126,8 @@ export function IngredientPickerSheet({
             ? t(selectedCatalog.pieceKey, { count: 2 })
             : t(UNIT_LABEL_KEYS[u], { count: 2 }),
       })),
+      { value: TO_TASTE_OPTION as string, label: t('recipeEditor.toTaste') },
+    ],
     [selectedCatalog, t],
   );
 
@@ -163,6 +186,16 @@ export function IngredientPickerSheet({
     );
   };
 
+  const closeButton = (
+    <IconButton
+      icon={X}
+      tone="textSecondary"
+      accessibilityLabel={t('common.close')}
+      onPress={onClose}
+      testID={`${testID}-close`}
+    />
+  );
+
   return (
     <Modal
       visible={visible}
@@ -171,41 +204,42 @@ export function IngredientPickerSheet({
       onRequestClose={onClose}
       testID={testID}
     >
-      <View style={styles.backdrop}>
+      <View style={[styles.backdrop, { backgroundColor: colors.scrim }]}>
         <Pressable style={styles.backdropTap} onPress={onClose} accessibilityRole="button" />
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={styles.sheetWrap}
+          style={mode === 'pick' ? styles.wrapPick : styles.wrapDetails}
         >
           <SafeAreaView
             edges={['bottom']}
-            style={[styles.sheet, { backgroundColor: colors.surface }]}
+            style={[
+              styles.sheet,
+              mode === 'pick' && styles.sheetFill,
+              { backgroundColor: colors.surface },
+            ]}
           >
             {mode === 'pick' ? (
-              <View testID={`${testID}-state-pick`}>
-                <View style={styles.titleRow}>
+              <View style={styles.fill} testID={`${testID}-state-pick`}>
+                <View style={styles.header}>
                   <AppText variant="heading" style={styles.title}>
                     {t('recipeEditor.searchTitle')}
                   </AppText>
-                  <IconButton
-                    icon={X}
-                    tone="textSecondary"
-                    accessibilityLabel={t('common.close')}
-                    onPress={onClose}
-                    testID={`${testID}-close`}
+                  {closeButton}
+                </View>
+                <View style={styles.searchWrap}>
+                  <SearchInput
+                    value={query}
+                    onChangeText={setQuery}
+                    onClear={() => setQuery('')}
+                    placeholder={t('recipeEditor.searchIngredient')}
+                    testID={`${testID}-search`}
                   />
                 </View>
-                <SearchInput
-                  value={query}
-                  onChangeText={setQuery}
-                  onClear={() => setQuery('')}
-                  placeholder={t('recipeEditor.searchIngredient')}
-                  testID={`${testID}-search`}
-                />
                 <FlatList
                   data={results}
                   keyExtractor={(item) => item.id}
-                  style={styles.results}
+                  style={styles.list}
+                  contentContainerStyle={styles.listContent}
                   keyboardShouldPersistTaps="handled"
                   ListEmptyComponent={
                     <AppText variant="caption" color="textSecondary" style={styles.empty}>
@@ -217,11 +251,14 @@ export function IngredientPickerSheet({
                       onPress={() => pick(item.id, false)}
                       accessibilityRole="button"
                       accessibilityLabel={nameFor(item.id)}
-                      style={styles.resultRow}
+                      style={({ pressed }) => [
+                        styles.resultRow,
+                        pressed && { backgroundColor: colors.surfaceSecondary },
+                      ]}
                       testID={`${testID}-option-${item.id}`}
                     >
-                      {thumb(item.id, 36)}
-                      <AppText variant="body" style={styles.resultName}>
+                      {thumb(item.id, 40)}
+                      <AppText variant="body" style={styles.flex1}>
                         {nameFor(item.id)}
                       </AppText>
                     </Pressable>
@@ -231,29 +268,24 @@ export function IngredientPickerSheet({
                   onPress={() => pick(null, true)}
                   accessibilityRole="button"
                   accessibilityLabel={t('recipeEditor.customIngredient')}
-                  style={[styles.customRow, { borderColor: colors.border }]}
+                  style={({ pressed }) => [
+                    styles.customRow,
+                    {
+                      borderColor: colors.primary,
+                      backgroundColor: pressed ? colors.surfaceSecondary : colors.surface,
+                    },
+                  ]}
                   testID={`${testID}-custom`}
                 >
-                  <View
-                    style={[
-                      styles.thumb,
-                      { width: 36, height: 36, backgroundColor: colors.surfaceSecondary },
-                    ]}
-                  >
-                    <Carrot
-                      size={iconSizes.sm}
-                      strokeWidth={iconStrokeWidth}
-                      color={colors.textSecondary}
-                    />
-                  </View>
-                  <AppText variant="body" style={styles.resultName}>
+                  <Plus size={iconSizes.md} strokeWidth={iconStrokeWidth} color={colors.primary} />
+                  <AppText variant="label" color="primary" style={styles.flex1}>
                     {t('recipeEditor.customIngredient')}
                   </AppText>
                 </Pressable>
               </View>
             ) : (
-              <View testID={`${testID}-state-details`}>
-                <View style={styles.titleRow}>
+              <View style={styles.details} testID={`${testID}-state-details`}>
+                <View style={styles.header}>
                   <IconButton
                     icon={ArrowLeft}
                     tone="textSecondary"
@@ -264,58 +296,83 @@ export function IngredientPickerSheet({
                   <AppText variant="heading" style={styles.title}>
                     {t(initial ? 'recipeEditor.editIngredient' : 'recipeEditor.addIngredient')}
                   </AppText>
+                  {closeButton}
                 </View>
 
                 <ScrollView
-                  style={styles.fields}
+                  style={styles.scroll}
+                  contentContainerStyle={styles.fields}
                   keyboardShouldPersistTaps="handled"
                   testID={`${testID}-fields`}
                 >
                   {customMode ? (
                     <TextInput
                       label={t('recipeEditor.customName')}
+                      required
+                      emphasizeLabel
                       value={customName}
                       onChangeText={setCustomName}
                       testID={`${testID}-custom-name`}
                     />
                   ) : ingredientId != null ? (
-                    <View style={styles.selectedRow}>
-                      {thumb(ingredientId, 40)}
-                      <AppText variant="label" style={styles.resultName}>
+                    <View style={styles.selectedRow} testID={`${testID}-selected`}>
+                      {thumb(ingredientId, 56)}
+                      <AppText variant="heading" style={styles.flex1}>
                         {nameFor(ingredientId)}
                       </AppText>
                     </View>
                   ) : null}
 
-                  {!toTaste ? (
-                    <>
+                  <View style={[styles.pair, twoColumns && styles.pairRow]}>
+                    <View style={twoColumns ? styles.flex1 : undefined}>
                       <TextInput
                         label={t('recipeEditor.quantity')}
+                        required={!toTaste}
+                        emphasizeLabel
                         value={quantityText}
                         onChangeText={setQuantityText}
+                        placeholder={t('recipeEditor.placeholder.quantity')}
                         keyboardType="decimal-pad"
+                        editable={!toTaste}
                         testID={`${testID}-quantity`}
                       />
+                      {toTaste ? (
+                        <AppText
+                          variant="caption"
+                          color="textSecondary"
+                          style={styles.hint}
+                          testID={`${testID}-toTaste-hint`}
+                        >
+                          {t('recipeEditor.toTasteHint')}
+                        </AppText>
+                      ) : null}
+                    </View>
+                    <View style={twoColumns ? styles.flex1 : undefined}>
                       <Select
                         label={t('recipeEditor.unit')}
-                        value={unit ?? undefined}
+                        required
+                        emphasizeLabel
+                        value={unitChoice ?? undefined}
                         options={unitOptions}
-                        onChange={(v) => setUnit(v as MeasurementUnit)}
+                        onChange={(v) => {
+                          setError(null);
+                          setUnitChoice(v as UnitChoice);
+                        }}
                         placeholder={t('recipeEditor.pickUnit')}
                         testID={`${testID}-unit`}
                       />
-                    </>
-                  ) : null}
-                  <Chip
-                    label={t('recipeEditor.toTaste')}
-                    selected={toTaste}
-                    onPress={() => setToTaste(!toTaste)}
-                    testID={`${testID}-toTaste`}
-                  />
+                    </View>
+                  </View>
+
                   <TextInput
                     label={t('recipeEditor.note')}
+                    emphasizeLabel
                     value={note}
                     onChangeText={setNote}
+                    placeholder={t('recipeEditor.placeholder.note')}
+                    multiline
+                    textAlignVertical="top"
+                    style={styles.noteInput}
                     testID={`${testID}-note`}
                   />
 
@@ -343,55 +400,61 @@ export function IngredientPickerSheet({
 }
 
 const styles = StyleSheet.create({
-  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'flex-end' },
+  backdrop: { flex: 1, justifyContent: 'flex-end' },
   backdropTap: { flex: 1 },
-  sheetWrap: { maxHeight: '88%' },
+  // State A fills most of the usable height; state B hugs its content up
+  // to a ceiling. Percentages keep both independent of the device.
+  wrapPick: { height: '88%' },
+  wrapDetails: { maxHeight: '85%' },
   sheet: {
     borderTopLeftRadius: radii.xl,
     borderTopRightRadius: radii.xl,
-    padding: spacing.lg,
-    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.lg,
+    flexShrink: 1,
   },
-  titleRow: {
+  sheetFill: { flex: 1 },
+  fill: { flex: 1 },
+  flex1: { flex: 1 },
+  header: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: spacing.xs,
     gap: spacing.sm,
+    marginBottom: spacing.sm,
   },
   title: { flex: 1 },
-  results: { maxHeight: 280 },
+  searchWrap: { marginBottom: spacing.md },
+  list: { flex: 1 },
+  listContent: { paddingVertical: spacing.xs },
   resultRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
-    padding: spacing.xs,
+    gap: spacing.md,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
     borderRadius: radii.md,
-    minHeight: 44,
+    minHeight: states.minTouchTarget + spacing.sm,
   },
   customRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    padding: spacing.xs,
+    borderWidth: 1,
     borderRadius: radii.md,
-    borderTopWidth: 1,
-    marginTop: spacing.xs,
-    minHeight: 44,
+    paddingHorizontal: spacing.md,
+    marginTop: spacing.md,
+    minHeight: states.minTouchTarget,
   },
-  resultName: { flex: 1 },
-  thumb: {
-    borderRadius: radii.sm,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  thumb: { borderRadius: radii.sm, alignItems: 'center', justifyContent: 'center' },
   empty: { paddingVertical: spacing.md },
-  fields: { flexGrow: 0, gap: spacing.sm },
-  selectedRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingVertical: spacing.xs,
-  },
-  submit: { marginTop: spacing.sm },
+  details: { flexShrink: 1 },
+  scroll: { flexGrow: 0, flexShrink: 1 },
+  fields: { gap: spacing.lg, paddingVertical: spacing.xs },
+  selectedRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
+  pair: { gap: spacing.lg },
+  pairRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  hint: { marginTop: spacing.xs, marginLeft: spacing.xs },
+  noteInput: { minHeight: 96 },
+  submit: { marginTop: spacing.lg },
 });

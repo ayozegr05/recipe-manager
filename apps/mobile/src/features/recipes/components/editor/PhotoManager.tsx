@@ -1,21 +1,21 @@
 import { useEffect, useState } from 'react';
+import { useFontsLoaded } from '@/design-system/fonts';
 import { Image, Pressable, StyleSheet, View } from 'react-native';
-import {
-  Camera,
-  ChevronLeft,
-  ChevronRight,
-  ImagePlus,
-  Images,
-  RefreshCw,
-  Star,
-  Trash2,
-} from 'lucide-react-native';
+import { ChevronLeft, ChevronRight, ImagePlus, RefreshCw, Star, Trash2 } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
-import { iconSizes, iconStrokeWidth, radii, spacing } from '@/design-system/tokens';
-import { AppText, Button, IconButton } from '@/design-system/components';
+import {
+  fontFamily,
+  iconSizes,
+  iconStrokeWidth,
+  radii,
+  spacing,
+  states,
+} from '@/design-system/tokens';
+import { AppText, IconButton } from '@/design-system/components';
 import { photoFileUri, MAX_RECIPE_PHOTOS } from '../../data/local-recipe';
 import type { DraftPhoto } from '../../lib/recipe-draft';
+import { PhotoSourceDialog } from './PhotoSourceDialog';
 
 export interface PhotoManagerProps {
   photos: DraftPhoto[];
@@ -57,7 +57,8 @@ export function PhotoManager({
 }: PhotoManagerProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const remaining = MAX_RECIPE_PHOTOS - photos.length;
+  const fontsLoaded = useFontsLoaded();
+  const [sourceOpen, setSourceOpen] = useState(false);
   const coverId = coverPhotoId ?? photos[0]?.id;
   const coverPhoto = photos.find((p) => p.id === coverId) ?? photos[0];
 
@@ -72,12 +73,24 @@ export function PhotoManager({
 
   const selectedIndex = photos.findIndex((p) => p.id === selectedId);
   const selectedPhoto = selectedIndex >= 0 ? photos[selectedIndex] : undefined;
+  const openSource = () => {
+    if (!busy) setSourceOpen(true);
+  };
+  const choose = (action: () => void) => {
+    setSourceOpen(false);
+    action();
+  };
   const slots = Array.from({ length: MAX_RECIPE_PHOTOS }, (_, i) => photos[i]);
 
   return (
     <View testID={testID}>
       <View style={styles.header}>
-        <AppText variant="label">{t('recipeEditor.photos')}</AppText>
+        <AppText
+          variant="label"
+          style={fontsLoaded ? { fontFamily: fontFamily.interSemiBold } : undefined}
+        >
+          {t('recipeEditor.photos')}
+        </AppText>
         <AppText
           variant="caption"
           color="textSecondary"
@@ -93,20 +106,26 @@ export function PhotoManager({
 
       {photos.length === 0 ? (
         <Pressable
-          onPress={onPickGallery}
+          onPress={openSource}
           accessibilityRole="button"
-          accessibilityLabel={t('recipeEditor.addPhotos')}
+          accessibilityLabel={`${t('recipeEditor.addPhotos')}. ${t('recipeEditor.addPhotosHint', { max: MAX_RECIPE_PHOTOS })}`}
           disabled={busy}
-          style={[styles.emptyArea, { borderColor: colors.borderStrong }]}
+          style={({ pressed }) => [
+            styles.emptyArea,
+            { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderStrong },
+            pressed && { opacity: states.pressedOpacity },
+          ]}
           testID={`${testID}-empty`}
         >
-          <ImagePlus
-            size={iconSizes.xl}
-            strokeWidth={iconStrokeWidth}
-            color={colors.textSecondary}
-          />
-          <AppText variant="body" color="textSecondary" style={styles.emptyText}>
+          <ImagePlus size={iconSizes.xl} strokeWidth={iconStrokeWidth} color={colors.primary} />
+          <AppText
+            variant="body"
+            style={[styles.emptyTitle, fontsLoaded && { fontFamily: fontFamily.interSemiBold }]}
+          >
             {t('recipeEditor.addPhotos')}
+          </AppText>
+          <AppText variant="caption" color="textSecondary">
+            {t('recipeEditor.addPhotosHint', { max: MAX_RECIPE_PHOTOS })}
           </AppText>
         </Pressable>
       ) : (
@@ -168,11 +187,15 @@ export function PhotoManager({
               ) : (
                 <Pressable
                   key={`empty-${index}`}
-                  onPress={onPickGallery}
+                  onPress={openSource}
                   accessibilityRole="button"
                   accessibilityLabel={t('recipeEditor.addPhotos')}
                   disabled={busy}
-                  style={[styles.slot, styles.slotEmpty, { borderColor: colors.borderStrong }]}
+                  style={[
+                    styles.slot,
+                    styles.slotEmpty,
+                    { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderStrong },
+                  ]}
                   testID={`${testID}-slot-${index}`}
                 >
                   <ImagePlus
@@ -239,26 +262,13 @@ export function PhotoManager({
         </>
       )}
 
-      <View style={styles.actions}>
-        <Button
-          title={t('recipeEditor.addFromGallery')}
-          icon={Images}
-          variant="secondary"
-          disabled={busy || remaining <= 0}
-          onPress={onPickGallery}
-          style={styles.actionButton}
-          testID={`${testID}-gallery`}
-        />
-        <Button
-          title={t('recipeEditor.takePhoto')}
-          icon={Camera}
-          variant="secondary"
-          disabled={busy || remaining <= 0}
-          onPress={onCaptureCamera}
-          style={styles.actionButton}
-          testID={`${testID}-camera`}
-        />
-      </View>
+      <PhotoSourceDialog
+        visible={sourceOpen}
+        onGallery={() => choose(onPickGallery)}
+        onCamera={() => choose(onCaptureCamera)}
+        onCancel={() => setSourceOpen(false)}
+        testID={`${testID}-source`}
+      />
       {notice ? (
         <AppText variant="caption" color="error" testID={`${testID}-notice`}>
           {notice}
@@ -282,14 +292,13 @@ const styles = StyleSheet.create({
   },
   emptyArea: {
     aspectRatio: 16 / 9,
-    borderWidth: 1.5,
-    borderStyle: 'dashed',
+    borderWidth: 1,
     borderRadius: radii.lg,
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: spacing.sm,
   },
-  emptyText: { marginTop: spacing.xs },
+  emptyTitle: { marginTop: spacing.xs },
   cover: {
     width: '100%',
     aspectRatio: 16 / 9,
@@ -317,7 +326,6 @@ const styles = StyleSheet.create({
   },
   slotImage: { width: '100%', height: '100%' },
   slotEmpty: {
-    borderStyle: 'dashed',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -334,6 +342,4 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
     marginTop: spacing.xs,
   },
-  actions: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm },
-  actionButton: { flex: 1 },
 });

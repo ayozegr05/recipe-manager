@@ -2,7 +2,7 @@ import { StyleSheet, View } from 'react-native';
 import { RECIPE_DIFFICULTIES, type RecipeDifficulty } from '@recipe-manager/shared';
 import { useI18n } from '@/i18n';
 import { spacing } from '@/design-system/tokens';
-import { AppText, Chip, Select, TextInput } from '@/design-system/components';
+import { AppText, Chip, FieldLabel, Select, TextInput } from '@/design-system/components';
 import { CATEGORY_LABEL_KEYS, RECIPE_CATEGORIES, type CategoryId } from '../../data/demo-recipes';
 import { ServingSelector } from '../ServingSelector';
 import type { DraftErrors, RecipeDraft } from '../../lib/recipe-draft';
@@ -76,6 +76,9 @@ export function GeneralInfoStep({
 
       <TextInput
         label={t('recipeEditor.field.title')}
+        required
+        emphasizeLabel
+        placeholder={t('recipeEditor.placeholder.title')}
         value={draft.title}
         onChangeText={(title) => onPatch({ title })}
         error={err('title')}
@@ -83,14 +86,20 @@ export function GeneralInfoStep({
       />
       <TextInput
         label={t('recipeEditor.field.description')}
+        emphasizeLabel
+        placeholder={t('recipeEditor.placeholder.description')}
         value={draft.description}
         onChangeText={(description) => onPatch({ description })}
         multiline
+        textAlignVertical="top"
+        style={styles.multiline}
         testID={`${testID}-description`}
       />
 
       <Select
         label={t('recipeEditor.field.category')}
+        required
+        emphasizeLabel
         value={draft.categoryId ?? undefined}
         options={RECIPE_CATEGORIES.map((id: CategoryId) => ({
           value: id,
@@ -119,6 +128,8 @@ export function GeneralInfoStep({
         <View style={styles.fieldHalf}>
           <TextInput
             label={t('recipeEditor.field.prep')}
+            required
+            emphasizeLabel
             value={draft.prepMinutes}
             onChangeText={(prepMinutes) => onPatch({ prepMinutes })}
             keyboardType="number-pad"
@@ -130,6 +141,7 @@ export function GeneralInfoStep({
         <View style={styles.fieldHalf}>
           <TextInput
             label={t('recipeEditor.field.cook')}
+            emphasizeLabel
             value={draft.cookMinutes}
             onChangeText={(cookMinutes) => onPatch({ cookMinutes })}
             keyboardType="number-pad"
@@ -139,19 +151,15 @@ export function GeneralInfoStep({
           />
         </View>
       </View>
-      <View>
-        <AppText variant="label" color="textSecondary" style={styles.fieldLabel}>
-          {t('recipeEditor.field.total')}
-        </AppText>
+      <View style={styles.group}>
+        <FieldLabel label={t('recipeEditor.field.total')} emphasis />
         <AppText variant="body" testID={`${testID}-total`}>
           {total > 0 ? t('recipes.minutes', { count: total }) : '—'}
         </AppText>
       </View>
 
-      <View>
-        <AppText variant="label" color="textSecondary" style={styles.fieldLabel}>
-          {t('recipeEditor.field.difficulty')}
-        </AppText>
+      <View style={styles.group}>
+        <FieldLabel label={t('recipeEditor.field.difficulty')} required emphasis />
         <View style={styles.chips}>
           {RECIPE_DIFFICULTIES.map((d: RecipeDifficulty) => (
             <View key={d} style={styles.chipSlot}>
@@ -177,7 +185,8 @@ export function GeneralInfoStep({
 
 const styles = StyleSheet.create({
   stack: { gap: spacing.md },
-  fieldLabel: { marginBottom: spacing.xs, marginLeft: spacing.xs },
+  group: { gap: spacing.xs },
+  multiline: { minHeight: 120 },
   chips: { flexDirection: 'row', gap: spacing.sm },
   chipSlot: { flex: 1 },
   chipFill: { width: '100%', alignItems: 'center', justifyContent: 'center' },
