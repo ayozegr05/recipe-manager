@@ -146,11 +146,19 @@ and verified** — ticking a box requires code + tests, not intent.
       multiple asynchronous favorites writes are outstanding (rapid
       toggles under real storage latency); writes must settle to the
       latest in-memory state, not resolve out of order.
-- [ ] **Validate ingredient model field combinations (Phase 2D/4)** —
-      when editable recipes land, explicitly validate the ingredient
-      entry contract (catalog ref vs `customName`, numeric `quantity` +
-      `unit` vs `toTaste`, optional `note`) so malformed combinations
-      are rejected instead of degrading silently in the UI.
+- [x] ~~**Validate ingredient model field combinations (Phase 2D/4)**~~ —
+      implemented in Phase 2D: `validateIngredientEntry`
+      (`lib/recipe-draft.ts`) enforces catalog-ref XOR `customName`,
+      `quantity`+`unit` XOR `toTaste`, positive finite quantities and
+      optional `note`; the same contract is re-validated on storage
+      hydration (`validateStoredRecipe`). Covered by unit tests.
+- [ ] **Real-device editor verification (Phase 2E)** — exercise the
+      recipe editor on device: drag-and-drop reorder vs vertical scroll
+      and keyboard, accessible arrow reordering, camera/gallery
+      permission prompts (granted/denied/canceled), bottom-sheet
+      dismissal via Android back, and the unsaved-changes guard on
+      navigation and Android back. Prop-level tests cover structure;
+      gesture and permission flows need physical verification.
 - [ ] **Decide and document cooking-session persistence (Phase 4)** —
       the detail screen's servings/prepared/done state is intentionally
       in-memory in Phase 2C. Decide whether it should survive app
