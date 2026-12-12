@@ -1,0 +1,195 @@
+import type { ImageSourcePropType } from 'react-native';
+import { File, Paths } from 'expo-file-system';
+import {
+  RECIPE_DIFFICULTIES,
+  MEASUREMENT_UNITS,
+  type RecipeDifficulty,
+} from '@recipe-manager/shared';
+import {
+  RECIPE_CATEGORIES,
+  type CategoryId,
+  type DemoRecipe,
+  type RecipeIngredient,
+  type RecipeStep,
+} from './demo-recipes';
+import { isIngredientId } from './ingredients';
+
+/**
+ * User-authored local recipes — the provisional, offline-only counterpart
+ * of the bundled demo dataset. Persisted through `local-recipe-store`;
+ * a Phase 4 store will honor the same `RecipeStore` contract against the
+ * authenticated API.
+ *
+ * Photo references are RELATIVE paths inside the app-owned document
+ * directory (`recipe-photos/<file>.jpg`), never picker temporaries — the
+ * app sandbox survives updates, and relative names keep stored records
+ * independent of absolute path changes.
+ */
+
+/** Local ids are namespaced — they can never collide with demo slugs. */
+export const LOCAL_RECIPE_ID_PREFIX = 'local-';
+
+/** App-owned directory (relative to the document dir) for recipe photos. */
+export const RECIPE_PHOTOS_DIR = 'recipe-photos';
+
+export const MAX_RECIPE_PHOTOS = 3;
+
+export interface LocalRecipePhoto {
+  /** Stable photo id within the recipe. */
+  id: string;
+  /** File name under RECIPE_PHOTOS_DIR (relative reference). */
+  fileName: string;
+}
+
+export interface LocalRecipe {
+  /** `local-<uuid>` — guaranteed unique vs demo slugs. */
+  id: string;
+  title: string;
+  description?: string;
+  categoryId: CategoryId;
+  prepMinutes: number;
+  cookMinutes?: number;
+  minutes: number;
+  difficulty: RecipeDifficulty;
+  servings: number;
+  /** Ordered gallery — the array order is the carousel order. */
+  photos: LocalRecipePhoto[];
+  /** Photo used for lists/cards; defaults to the first photo. */
+  coverPhotoId?: string;
+  ingredients: RecipeIngredient[];
+  steps: RecipeStep[];
+  /** Local recipes carry no demo tags; kept for Recipe shape parity. */
+  tags: readonly string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type Recipe = DemoRecipe | LocalRecipe;
+
+export function isLocalRecipe(recipe: Recipe): recipe is LocalRecipe {
+  return recipe.id.startsWith(LOCAL_RECIPE_ID_PREFIX);
+}
+
+/** Absolute file URI for a stored photo file name. */
+export function photoFileUri(fileName: string): string {
+  return new File(Paths.document, RECIPE_PHOTOS_DIR, fileName).uri;
+}
+
+/** Cover image for lists/cards: bundled asset or the stored cover photo. */
+export function recipeCoverSource(recipe: Recipe): ImageSourcePropType | undefined {
+  if (isLocalRecipe(recipe)) {
+    const cover = recipe.photos.find((p) => p.id === recipe.coverPhotoId) ?? recipe.photos[0];
+    return cover ? { uri: photoFileUri(cover.fileName) } : undefined;
+  }
+  return recipe.image;
+}
+
+/** All photos for the detail hero: bundled asset or the ordered gallery. */
+export function recipePhotoSources(recipe: Recipe): ImageSourcePropType[] {
+  if (isLocalRecipe(recipe)) {
+    return recipe.photos.map((p) => ({ uri: photoFileUri(p.fileName) }));
+  }
+  return [recipe.image];
+}
+
+// ─── Stored-record validation ────────────────────────────────────────────
+// Structural validation for records coming back from AsyncStorage: a
+// corrupt write or a hand-edited file must never reach the UI.
+
+const UNITS = new Set<string>(MEASUREMENT_UNITS);
+const DIFFICULTIES = new Set<string>(RECIPE_DIFFICULTIES);
+const CATEGORIES = new Set<string>(RECIPE_CATEGORIES);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidIngredient(value: unknown): value is RecipeIngredient {
+  if (!isRecord(value) || typeof value.id !== 'string' || value.id === '') return false;
+  const hasCatalogRef =
+    typeof value.ingredientId === 'string' && isIngredientId(value.ingredientId);
+  const hasCustomName = typeof value.customName === 'string' && value.customName.trim() !== '';
+  // Exactly one of catalog ref / custom name.
+  if (hasCatalogRef === hasCustomName) return false;
+  const hasQuantity = typeof value.quantity === 'number';
+  const hasUnit = typeof value.unit === 'string' && UNITS.has(value.unit);
+  const toTaste = value.toTaste === true;
+  // quantity+unit XOR toTaste; quantity must be a positive finite number.
+  if (toTaste && (hasQuantity || hasUnit)) return false;
+  if (!toTaste && !(hasQuantity && hasUnit)) return false;
+  if (hasQuantity && (!Number.isFinite(value.quantity) || (value.quantity as number) <= 0)) {
+    return false;
+  }
+  if (value.note != null && typeof value.note !== 'string') return false;
+  return true;
+}
+
+function isValidStep(value: unknown): value is RecipeStep {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    value.id !== '' &&
+    typeof value.text === 'string' &&
+    value.text.trim() !== '' &&
+    (value.heading == null || typeof value.heading === 'string')
+  );
+}
+
+function isValidPhoto(value: unknown): value is LocalRecipePhoto {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    value.id !== '' &&
+    typeof value.fileName === 'string' &&
+    /^[\w.-]+$/.test(value.fileName)
+  );
+}
+
+/** Returns the record when valid, null when it should be discarded. */
+export function validateStoredRecipe(value: unknown): LocalRecipe | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.id !== 'string' ||
+    !value.id.startsWith(LOCAL_RECIPE_ID_PREFIX) ||
+    typeof value.title !== 'string' ||
+    value.title.trim() === '' ||
+    (value.description != null && typeof value.description !== 'string') ||
+    typeof value.categoryId !== 'string' ||
+    !CATEGORIES.has(value.categoryId) ||
+    typeof value.prepMinutes !== 'number' ||
+    !Number.isFinite(value.prepMinutes) ||
+    value.prepMinutes < 0 ||
+    (value.cookMinutes != null &&
+      (typeof value.cookMinutes !== 'number' ||
+        !Number.isFinite(value.cookMinutes) ||
+        value.cookMinutes < 0)) ||
+    typeof value.minutes !== 'number' ||
+    !Number.isFinite(value.minutes) ||
+    typeof value.difficulty !== 'string' ||
+    !DIFFICULTIES.has(value.difficulty) ||
+    typeof value.servings !== 'number' ||
+    !Number.isFinite(value.servings) ||
+    value.servings < 1 ||
+    !Array.isArray(value.photos) ||
+    value.photos.length > MAX_RECIPE_PHOTOS ||
+    !value.photos.every(isValidPhoto) ||
+    !Array.isArray(value.ingredients) ||
+    !value.ingredients.every(isValidIngredient) ||
+    !Array.isArray(value.steps) ||
+    value.steps.length === 0 ||
+    !value.steps.every(isValidStep) ||
+    typeof value.createdAt !== 'string' ||
+    typeof value.updatedAt !== 'string'
+  ) {
+    return null;
+  }
+  const coverPhotoId = value.coverPhotoId;
+  if (
+    coverPhotoId != null &&
+    (typeof coverPhotoId !== 'string' ||
+      !(value.photos as LocalRecipePhoto[]).some((p) => p.id === coverPhotoId))
+  ) {
+    return null;
+  }
+  return value as unknown as LocalRecipe;
+}
