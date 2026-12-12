@@ -39,15 +39,16 @@ export function scaleQuantity(
 
 /**
  * Round a scaled quantity for display: integers and simple fractions
- * stay exact (0.5, 0.25, 0.75, thirds…), everything else goes to one
- * decimal. Never returns NaN/Infinity/negative.
+ * stay exact (0.5, 0.25, 0.75, thirds…), everything else keeps up to three
+ * decimals so metric amounts stay accurate (1.5 l / 4 → 0.375 l).
+ * Never returns NaN/Infinity/negative.
  */
 export function displayQuantity(scaled: number): number {
   if (!Number.isFinite(scaled) || scaled <= 0) return 0;
   const quarter = Math.round(scaled * 4) / 4;
   // Prefer quarter-unit precision when it matches (0.5, 1.25, 2.75…).
   if (Math.abs(quarter - scaled) < 1e-9) return quarter;
-  return Math.round(scaled * 10) / 10;
+  return Math.round(scaled * 1000) / 1000;
 }
 
 /** Discrete culinary units that read naturally as fractions (eggs, spoons, cups). */
@@ -83,9 +84,10 @@ function formatFraction(scaled: number): string | undefined {
 /**
  * Format a quantity for the active locale. Discrete culinary units
  * (unit/tsp/tbsp/cup/pinch) prefer exact fraction glyphs (¼, ½, ⅓…);
- * weights and volumes (g/ml…) keep locale-aware decimals via Intl.
- * A positive quantity never renders as zero — tiny values fall back to
- * two decimals.
+ * weights and volumes (g/ml…) keep locale-aware decimals via Intl —
+ * up to three decimals when needed, no trailing zeros.
+ * A positive quantity never renders as zero: values below the display
+ * threshold are shown as a localized '<0,001'-style bound.
  */
 export function formatQuantity(scaled: number, locale: string, unit?: MeasurementUnit): string {
   if (!Number.isFinite(scaled) || scaled <= 0) return '0';
@@ -93,10 +95,9 @@ export function formatQuantity(scaled: number, locale: string, unit?: Measuremen
     const fraction = formatFraction(scaled);
     if (fraction) return fraction;
   }
+  const formatter = new Intl.NumberFormat(locale, { maximumFractionDigits: 3 });
   const display = displayQuantity(scaled);
-  if (display > 0) {
-    return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(display);
-  }
-  // Positive but below one-decimal rounding — keep it visible.
-  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(scaled);
+  if (display > 0) return formatter.format(display);
+  // Positive but below 0.0005 — show an upper bound, never '0'.
+  return '<' + formatter.format(0.001);
 }

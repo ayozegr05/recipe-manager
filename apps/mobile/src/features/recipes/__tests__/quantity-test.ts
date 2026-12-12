@@ -59,11 +59,13 @@ describe('displayQuantity', () => {
     expect(displayQuantity(2.75)).toBe(2.75);
   });
 
-  it('rounds awkward fractions to one decimal', () => {
-    expect(displayQuantity(1 / 3)).toBeCloseTo(0.3);
+  it('keeps up to three decimals for non-exact fractions', () => {
+    expect(displayQuantity(1 / 3)).toBeCloseTo(0.333);
     expect(displayQuantity(0.3)).toBe(0.3); // 60ml * 2 /4... no fp noise
     expect(displayQuantity(0.30000000000000004)).toBe(0.3);
-    expect(displayQuantity(1.6666667)).toBeCloseTo(1.7);
+    expect(displayQuantity(1.6666667)).toBeCloseTo(1.667);
+    expect(displayQuantity(0.375)).toBe(0.375);
+    expect(displayQuantity(1.125)).toBe(1.125);
   });
 
   it('never produces NaN, Infinity or negative values', () => {
@@ -125,9 +127,32 @@ describe('formatQuantity', () => {
     expect(formatQuantity(0.75, 'en', 'l')).toBe('0.75');
   });
 
+  it('preserves metric precision up to three decimals (paella broth)', () => {
+    // 1.5 l at 4 servings → 1 serving: 0.375 l must not round to 0.4.
+    expect(formatQuantity(scaleQuantity(1.5, 1, 4)!, 'en', 'l')).toBe('0.375');
+    expect(formatQuantity(scaleQuantity(1.5, 1, 4)!, 'es', 'l')).toBe('0,375');
+    // 3 servings: 1.125 l must not round to 1.1.
+    expect(formatQuantity(scaleQuantity(1.5, 3, 4)!, 'en', 'l')).toBe('1.125');
+    expect(formatQuantity(scaleQuantity(1.5, 3, 4)!, 'es', 'l')).toBe('1,125');
+    // No trailing zeros when precision is not needed.
+    expect(formatQuantity(1.5, 'en', 'l')).toBe('1.5');
+    expect(formatQuantity(1.5, 'es', 'l')).toBe('1,5');
+  });
+
   it('never renders a small positive quantity as zero', () => {
     expect(formatQuantity(0.04, 'en')).toBe('0.04');
     expect(formatQuantity(0.04, 'es')).toBe('0,04');
+    expect(formatQuantity(0.004, 'en')).toBe('0.004');
+    expect(formatQuantity(0.004, 'es')).toBe('0,004');
+  });
+
+  it('shows a localized bound for quantities below the display threshold', () => {
+    // Tiny positives must stay visible — never '0'.
+    expect(formatQuantity(0.0004, 'en')).toBe('<0.001');
+    expect(formatQuantity(0.0004, 'es')).toBe('<0,001');
+    expect(formatQuantity(0.0001, 'en')).toBe('<0.001');
+    // …but the bound is only used below 0.0005.
+    expect(formatQuantity(0.0009, 'en')).toBe('0.001');
   });
 
   it('restores exact base quantities after scaling out and back', () => {
@@ -136,5 +161,10 @@ describe('formatQuantity', () => {
     scaleQuantity(60, 7, 4);
     expect(scaleQuantity(60, 4, 4)).toBe(60);
     expect(formatQuantity(scaleQuantity(60, 4, 4)!, 'en', 'ml')).toBe('60');
+    // 1.5 l broth: out to 1 serving (0.375) and back to base.
+    scaleQuantity(1.5, 1, 4);
+    scaleQuantity(1.5, 9, 4);
+    expect(scaleQuantity(1.5, 4, 4)).toBe(1.5);
+    expect(formatQuantity(scaleQuantity(1.5, 4, 4)!, 'es', 'l')).toBe('1,5');
   });
 });
