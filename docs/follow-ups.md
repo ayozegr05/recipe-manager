@@ -29,6 +29,15 @@ and verified** — ticking a box requires code + tests, not intent.
       coverage across the catalog. Every replacement must keep full
       provenance: author, source, license, license URL, modifications and
       attribution in the folder's `CREDITS.json`.
+- [ ] **TalkBack coverage for ingredient rows (Phase 2E)** — verify on a
+      real device that each prepared-ingredient row announces its name,
+      quantity, preparation note and checked/prepared state in the right
+      order. The three-line layout plus drawn strikethrough must not
+      fragment or drop announcements.
+- [ ] **Verify unknown-authorship image credits (Phase 2E)** — audit
+      `assets/demo/ingredients/CREDITS.json` (and the recipes registry)
+      for entries whose author or provenance cannot be confirmed, and
+      replace those images when attribution cannot be verified.
 - [ ] **Extend the custom-font fallback beyond `AppText`** — `FontsProvider`
       currently degrades `AppText` to system fonts when Inter/Lora fail to
       load, but `TextInput` (and any future typography consumer) still
@@ -137,6 +146,16 @@ and verified** — ticking a box requires code + tests, not intent.
       multiple asynchronous favorites writes are outstanding (rapid
       toggles under real storage latency); writes must settle to the
       latest in-memory state, not resolve out of order.
+- [ ] **Validate ingredient model field combinations (Phase 2D/4)** —
+      when editable recipes land, explicitly validate the ingredient
+      entry contract (catalog ref vs `customName`, numeric `quantity` +
+      `unit` vs `toTaste`, optional `note`) so malformed combinations
+      are rejected instead of degrading silently in the UI.
+- [ ] **Decide and document cooking-session persistence (Phase 4)** —
+      the detail screen's servings/prepared/done state is intentionally
+      in-memory in Phase 2C. Decide whether it should survive app
+      restarts or recipe switching, and document the choice. This is
+      independent of the two favorites-persistence items above.
 
 ## Phase 6 — Social import
 
