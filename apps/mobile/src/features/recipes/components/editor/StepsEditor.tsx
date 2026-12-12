@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import DragList from 'react-native-draglist';
 import { ArrowDown, ArrowUp, GripVertical, Trash2 } from 'lucide-react-native';
@@ -32,11 +33,23 @@ function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
 export function StepsEditor({ steps, onChange, error, testID = 'steps-editor' }: StepsEditorProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
+  const [addBlocked, setAddBlocked] = useState(false);
 
-  const addStep = () => onChange([...steps, { id: createId(), text: '' }]);
+  // A blank step must be filled or removed before growing the list —
+  // prevents chains of empty steps without losing ids or content.
+  const addStep = () => {
+    if (steps.some((s) => s.text.trim() === '')) {
+      setAddBlocked(true);
+      return;
+    }
+    setAddBlocked(false);
+    onChange([...steps, { id: createId(), text: '' }]);
+  };
   const removeStep = (id: string) => onChange(steps.filter((s) => s.id !== id));
-  const updateText = (id: string, text: string) =>
+  const updateText = (id: string, text: string) => {
+    if (text.trim() !== '') setAddBlocked(false);
     onChange(steps.map((s) => (s.id === id ? { ...s, text } : s)));
+  };
   const move = (id: string, direction: -1 | 1) => {
     const index = steps.findIndex((s) => s.id === id);
     const target = index + direction;
@@ -126,6 +139,11 @@ export function StepsEditor({ steps, onChange, error, testID = 'steps-editor' }:
       {error ? (
         <AppText variant="caption" color="error" testID={`${testID}-error`}>
           {error}
+        </AppText>
+      ) : null}
+      {addBlocked ? (
+        <AppText variant="caption" color="error" testID={`${testID}-empty-warning`}>
+          {t('recipeEditor.errors.stepPending')}
         </AppText>
       ) : null}
       <Button

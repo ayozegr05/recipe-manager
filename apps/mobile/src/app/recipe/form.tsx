@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, StyleSheet, View } from 'react-native';
+import { Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View } from 'react-native';
 import {
   Stack,
   router,
@@ -175,6 +175,30 @@ export default function RecipeFormScreen() {
     updateDraft({ photos });
   };
 
+  const replacePhoto = async (photoId: string) => {
+    const outcome = await pickPhotosFromGallery(1);
+    if (outcome.kind === 'denied') {
+      setPhotoNotice('recipeEditor.photoDenied');
+      return;
+    }
+    if (outcome.kind !== 'assets' || outcome.assets.length === 0) return;
+    setPhotosBusy(true);
+    setPhotoNotice(null);
+    try {
+      const fileName = await persistPickedPhoto(outcome.assets[0]!);
+      const photos = draft.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        // Same draft id — cover flag and position are preserved; the old
+        // file is cleaned now when staged, or post-save when stored.
+        if (p.isNew) deletePhotoFile(p.fileName);
+        return { ...p, fileName, isNew: true };
+      });
+      updateDraft({ photos });
+    } finally {
+      setPhotosBusy(false);
+    }
+  };
+
   const removePhoto = (photoId: string) => {
     const photo = draft.photos.find((p) => p.id === photoId);
     // New staged files are deleted now; files referenced by the stored
@@ -226,53 +250,68 @@ export default function RecipeFormScreen() {
   };
 
   return (
-    <Screen scroll edges={['left', 'right', 'bottom']}>
+    <Screen edges={['left', 'right', 'bottom']}>
       <Stack.Screen
         options={{ title: t(sourceRecipe ? 'recipeEditor.editTitle' : 'recipeEditor.title') }}
       />
-      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <View style={styles.stack}>
-          <StepIndicator current={step} stepKeys={STEP_KEYS} />
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={styles.flex}
+      >
+        <ScrollView
+          style={styles.flex}
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+        >
+          <View style={styles.stack}>
+            <StepIndicator current={step} stepKeys={STEP_KEYS} />
 
-          {step === 0 ? (
-            <GeneralInfoStep
-              draft={draft}
-              errors={errors}
-              onPatch={updateDraft}
-              photoHandlers={{
-                onPickGallery: () =>
-                  void pickPhotosFromGallery(MAX_RECIPE_PHOTOS - draft.photos.length).then(ingest),
-                onCaptureCamera: () => void capturePhotoFromCamera().then(ingest),
-                onSetCover: (photoId) => updateDraft({ coverPhotoId: photoId }),
-                onRemove: removePhoto,
-                onMove: movePhoto,
-                notice: photoNotice ? t(photoNotice) : undefined,
-                busy: photosBusy,
-              }}
-            />
-          ) : null}
-          {step === 1 ? (
-            <IngredientsEditor
-              ingredients={draft.ingredients}
-              onChange={(ingredients) => updateDraft({ ingredients })}
-              locale={locale}
-              error={err('ingredients')}
-            />
-          ) : null}
-          {step === 2 ? (
-            <StepsEditor
-              steps={draft.steps}
-              onChange={(steps) => updateDraft({ steps })}
-              error={err('steps')}
-            />
-          ) : null}
+            {step === 0 ? (
+              <GeneralInfoStep
+                draft={draft}
+                errors={errors}
+                onPatch={updateDraft}
+                photoHandlers={{
+                  onPickGallery: () =>
+                    void pickPhotosFromGallery(MAX_RECIPE_PHOTOS - draft.photos.length).then(
+                      ingest,
+                    ),
+                  onCaptureCamera: () => void capturePhotoFromCamera().then(ingest),
+                  onSetCover: (photoId) => updateDraft({ coverPhotoId: photoId }),
+                  onRemove: removePhoto,
+                  onReplace: (photoId) => void replacePhoto(photoId),
+                  onMove: movePhoto,
+                  notice: photoNotice ? t(photoNotice) : undefined,
+                  busy: photosBusy,
+                }}
+              />
+            ) : null}
+            {step === 1 ? (
+              <IngredientsEditor
+                ingredients={draft.ingredients}
+                onChange={(ingredients) => updateDraft({ ingredients })}
+                locale={locale}
+                error={err('ingredients')}
+              />
+            ) : null}
+            {step === 2 ? (
+              <StepsEditor
+                steps={draft.steps}
+                onChange={(steps) => updateDraft({ steps })}
+                error={err('steps')}
+              />
+            ) : null}
+          </View>
+        </ScrollView>
 
+        {/* Footer stays pinned above the system nav bar and the keyboard
+            — navigation actions are never scrolled out of reach. */}
+        <View style={styles.footer}>
           {saveFailed ? (
             <AppText variant="caption" color="error" testID="form-save-error">
               {t('recipeEditor.saveError')}
             </AppText>
           ) : null}
-
           <View style={styles.navRow}>
             {step > 0 ? (
               <Button
@@ -307,7 +346,10 @@ export default function RecipeFormScreen() {
 }
 
 const styles = StyleSheet.create({
-  stack: { gap: spacing.lg, paddingBottom: spacing.xl },
+  flex: { flex: 1 },
+  scrollContent: { flexGrow: 1 },
+  stack: { gap: spacing.lg, paddingBottom: spacing.lg },
+  footer: { paddingTop: spacing.sm },
   navRow: { flexDirection: 'row', gap: spacing.sm, alignItems: 'center' },
   navSpacer: { flex: 1 },
 });

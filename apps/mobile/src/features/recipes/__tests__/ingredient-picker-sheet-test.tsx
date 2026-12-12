@@ -22,9 +22,29 @@ async function renderSheet(props?: {
   return onSubmit;
 }
 
-describe('IngredientPickerSheet — search', () => {
+// State A → state B: search first (FlatList virtualization keeps later
+// catalog rows out of the initial window), then tap the row to move to
+// the details state.
+async function pickCatalog(id: string, query = id) {
+  await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), query);
+  await fireEvent.press(screen.getByTestId(`ingredient-sheet-option-${id}`));
+  return screen.getByTestId('ingredient-sheet-state-details');
+}
+
+async function setUnit(unit: string) {
+  await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+  await fireEvent.press(screen.getByTestId(`ingredient-sheet-unit-option-${unit}`));
+}
+
+describe('IngredientPickerSheet — catalog state', () => {
   beforeEach(() => {
     mockUuidCounter = 0;
+  });
+
+  it('opens on the pick state for a new ingredient', async () => {
+    await renderSheet();
+    expect(screen.getByTestId('ingredient-sheet-state-pick')).toBeTruthy();
+    expect(screen.queryByTestId('ingredient-sheet-state-details')).toBeNull();
   });
 
   it('matches catalog names case- and accent-insensitively', async () => {
@@ -52,6 +72,43 @@ describe('IngredientPickerSheet — search', () => {
   });
 });
 
+describe('IngredientPickerSheet — two-state navigation', () => {
+  beforeEach(() => {
+    mockUuidCounter = 0;
+  });
+
+  it('moves to the details state after picking a catalog row', async () => {
+    await renderSheet();
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
+    await pickCatalog('egg');
+    expect(screen.queryByTestId('ingredient-sheet-search')).toBeNull();
+  });
+
+  it('moves to details in custom mode via the custom-ingredient option', async () => {
+    await renderSheet();
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-custom'));
+    expect(screen.getByTestId('ingredient-sheet-state-details')).toBeTruthy();
+    expect(screen.getByTestId('ingredient-sheet-custom-name')).toBeTruthy();
+  });
+
+  it('returns to the catalog from the details state', async () => {
+    await renderSheet();
+    await pickCatalog('egg');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-back'));
+    expect(screen.getByTestId('ingredient-sheet-state-pick')).toBeTruthy();
+    expect(screen.getByTestId('ingredient-sheet-search')).toBeTruthy();
+  });
+
+  it('opens directly on the details state when editing', async () => {
+    await renderSheet({
+      initial: { id: 'keep-me', ingredientId: 'egg', quantity: 2, unit: 'unit' },
+    });
+    expect(screen.getByTestId('ingredient-sheet-state-details')).toBeTruthy();
+    expect(screen.queryByTestId('ingredient-sheet-state-pick')).toBeNull();
+    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '2');
+  });
+});
+
 describe('IngredientPickerSheet — submission', () => {
   beforeEach(() => {
     mockUuidCounter = 0;
@@ -60,9 +117,9 @@ describe('IngredientPickerSheet — submission', () => {
   it('submits a catalog entry with parsed quantity and unit', async () => {
     const onSubmit = await renderSheet();
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-egg'));
+    await pickCatalog('egg');
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '1½');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-unit'));
+    await setUnit('unit');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     expect(onSubmit).toHaveBeenCalledWith(
       expect.objectContaining({ ingredientId: 'egg', quantity: 1.5, unit: 'unit' }),
@@ -74,7 +131,7 @@ describe('IngredientPickerSheet — submission', () => {
     await fireEvent.press(screen.getByTestId('ingredient-sheet-custom'));
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-custom-name'), 'Cardamomo');
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '0,25');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-tsp'));
+    await setUnit('tsp');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     expect(onSubmit).toHaveBeenCalledWith(
       expect.objectContaining({ customName: 'Cardamomo', quantity: 0.25, unit: 'tsp' }),
@@ -86,7 +143,7 @@ describe('IngredientPickerSheet — submission', () => {
   it('submits a to-taste entry with no quantity or unit', async () => {
     const onSubmit = await renderSheet();
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'salt');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-salt'));
+    await pickCatalog('salt');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-toTaste'));
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     const entry = (onSubmit as jest.Mock).mock.calls[0][0] as RecipeIngredient;
@@ -97,10 +154,9 @@ describe('IngredientPickerSheet — submission', () => {
 
   it('rejects invalid quantities and does not submit', async () => {
     const onSubmit = await renderSheet();
-    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-egg'));
+    await pickCatalog('egg');
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '0');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-unit'));
+    await setUnit('unit');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     expect(onSubmit).not.toHaveBeenCalled();
     expect(screen.getByTestId('ingredient-sheet-error')).toBeTruthy();
@@ -113,5 +169,25 @@ describe('IngredientPickerSheet — submission', () => {
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     const entry = (onSubmit as jest.Mock).mock.calls[0][0] as RecipeIngredient;
     expect(entry.id).toBe('keep-me');
+  });
+});
+
+describe('IngredientPickerSheet — piece-noun units', () => {
+  it('labels the unit option with the catalog piece noun (garlic → cloves)', async () => {
+    await renderSheet();
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'ajo');
+    await pickCatalog('garlic');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    const option = screen.getByTestId('ingredient-sheet-unit-option-unit');
+    expect(option).toHaveTextContent('cloves');
+  });
+
+  it('keeps the generic unit label for ingredients without a piece noun', async () => {
+    await renderSheet();
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'rice');
+    await pickCatalog('rice');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    const option = screen.getByTestId('ingredient-sheet-unit-option-unit');
+    expect(option).toHaveTextContent('units');
   });
 });

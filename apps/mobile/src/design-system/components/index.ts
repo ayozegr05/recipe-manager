@@ -5,6 +5,7 @@ export { TextInput, type TextInputProps } from './TextInput';
 export { SearchInput, type SearchInputProps } from './SearchInput';
 export { Card, type CardProps } from './Card';
 export { Chip, type ChipProps } from './Chip';
+export { Select, type SelectProps, type SelectOption } from './Select';
 export { Badge, type BadgeProps } from './Badge';
 export { ProgressBar, type ProgressBarProps } from './ProgressBar';
 export { Screen, type ScreenProps } from './Screen';

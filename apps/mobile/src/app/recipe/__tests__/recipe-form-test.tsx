@@ -82,7 +82,8 @@ const asset = (uri: string) => ({
 // RNTL 14: render and every fireEvent are async — always await them.
 async function fillGeneralInfo() {
   await fireEvent.changeText(screen.getByTestId('step-general-title'), 'Mi receta');
-  await fireEvent.press(screen.getByTestId('step-general-category-mains'));
+  await fireEvent.press(screen.getByTestId('step-general-category-field'));
+  await fireEvent.press(screen.getByTestId('step-general-category-option-mains'));
   await fireEvent.changeText(screen.getByTestId('step-general-prep'), '10');
   await fireEvent.press(screen.getByTestId('step-general-difficulty-easy'));
 }
@@ -92,7 +93,8 @@ async function addOneIngredient() {
   await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
   await fireEvent.press(screen.getByTestId('ingredient-sheet-option-egg'));
   await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '2');
-  await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-unit'));
+  await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+  await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-unit'));
   await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
   await waitFor(() => screen.getByTestId('ingredients-editor-row-0'));
 }
@@ -195,7 +197,40 @@ describe('RecipeFormScreen — save flow', () => {
   });
 });
 
+describe('RecipeFormScreen — servings selector', () => {
+  it('starts at the draft value and is bounded between 1 and 12', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    expect(screen.getByTestId('serving-count')).toHaveTextContent('4');
+    // Decrement to the lower bound — control disables, value clamps.
+    for (let i = 0; i < 5; i++) {
+      await fireEvent.press(screen.getByTestId('serving-decrement'));
+    }
+    await waitFor(() => expect(screen.getByTestId('serving-count')).toHaveTextContent('1'));
+    expect(screen.getByTestId('serving-decrement')).toBeDisabled();
+    // Increment to the upper bound.
+    for (let i = 0; i < 15; i++) {
+      await fireEvent.press(screen.getByTestId('serving-increment'));
+    }
+    await waitFor(() => expect(screen.getByTestId('serving-count')).toHaveTextContent('12'));
+    expect(screen.getByTestId('serving-increment')).toBeDisabled();
+  });
+});
+
 describe('RecipeFormScreen — photos', () => {
+  it('shows the empty add area before any photo, then cover + slots', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await fireEvent.press(screen.getByTestId('photo-manager-gallery'));
+    await waitFor(() => screen.getByTestId('photo-manager-cover'));
+    // Two filled slots + one visible empty slot — no scrolling needed.
+    expect(screen.getByTestId('photo-manager-item-0')).toBeTruthy();
+    expect(screen.getByTestId('photo-manager-item-1')).toBeTruthy();
+    expect(screen.getByTestId('photo-manager-slot-2')).toBeTruthy();
+    expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('2/3');
+  });
+
   it('caps at three photos even across consecutive picks', async () => {
     mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
     await renderWithProviders(<RecipeFormScreen />);

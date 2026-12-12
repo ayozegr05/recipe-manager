@@ -35,7 +35,8 @@ describe('IngredientsEditor', () => {
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'chicken');
     await fireEvent.press(screen.getByTestId('ingredient-sheet-option-chicken'));
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '200');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-g'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-g'));
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     // Row now exists in the list.
     expect(screen.getByTestId('ingredients-editor-row-0')).toBeTruthy();
@@ -47,7 +48,8 @@ describe('IngredientsEditor', () => {
     await fireEvent.press(screen.getByTestId('ingredient-sheet-custom'));
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-custom-name'), 'Tamarindo');
     await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '1/2');
-    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-cup'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-cup'));
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
     expect(screen.getByTestId('ingredients-editor-row-0')).toBeTruthy();
   });

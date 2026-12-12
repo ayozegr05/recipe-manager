@@ -12,6 +12,8 @@ export interface TextInputProps extends RNTextInputProps {
   label?: string;
   /** Error message — renders under the field and marks it invalid. */
   error?: string;
+  /** Read-only unit hint rendered inside the field's right edge (e.g. "min"). */
+  suffix?: string;
 }
 
 /**
@@ -20,7 +22,7 @@ export interface TextInputProps extends RNTextInputProps {
  * announced via accessibilityState and rendered as visible text —
  * never color alone.
  */
-export function TextInput({ label, error, style, editable, ...rest }: TextInputProps) {
+export function TextInput({ label, error, suffix, style, editable, ...rest }: TextInputProps) {
   const { colors } = useTheme();
   const disabled = editable === false;
   const v = textVariants.body;
@@ -35,25 +37,33 @@ export function TextInput({ label, error, style, editable, ...rest }: TextInputP
           {label}
         </AppText>
       ) : null}
-      <RNTextInput
-        {...rest}
-        editable={editable}
-        accessibilityLabel={rest.accessibilityLabel ?? label}
-        accessibilityState={{ disabled }}
-        placeholderTextColor={colors.textSecondary}
-        style={[
-          styles.input,
-          {
-            backgroundColor: colors.surface,
-            borderColor: error ? colors.error : colors.borderStrong,
-            color: colors.text,
-            fontFamily: v.fontFamily,
-            fontSize: v.fontSize,
-          },
-          error && { borderColor: colors.error },
-          style,
-        ]}
-      />
+      <View style={styles.inputWrap}>
+        <RNTextInput
+          {...rest}
+          editable={editable}
+          accessibilityLabel={rest.accessibilityLabel ?? label}
+          accessibilityState={{ disabled }}
+          placeholderTextColor={colors.textSecondary}
+          style={[
+            styles.input,
+            {
+              backgroundColor: colors.surface,
+              borderColor: error ? colors.error : colors.borderStrong,
+              color: colors.text,
+              fontFamily: v.fontFamily,
+              fontSize: v.fontSize,
+            },
+            suffix ? { paddingRight: spacing.xl + spacing.md } : null,
+            error && { borderColor: colors.error },
+            style,
+          ]}
+        />
+        {suffix ? (
+          <AppText variant="body" color="textSecondary" style={styles.suffix} accessible={false}>
+            {suffix}
+          </AppText>
+        ) : null}
+      </View>
       {error ? (
         <AppText
           variant="caption"
@@ -71,6 +81,8 @@ export function TextInput({ label, error, style, editable, ...rest }: TextInputP
 const styles = StyleSheet.create({
   wrapper: { gap: spacing.xs },
   label: { marginLeft: spacing.xs },
+  inputWrap: { justifyContent: 'center' },
+  suffix: { position: 'absolute', right: spacing.md },
   input: {
     minHeight: states.minTouchTarget,
     borderWidth: 1,

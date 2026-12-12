@@ -2,10 +2,11 @@ import { StyleSheet, View } from 'react-native';
 import { RECIPE_DIFFICULTIES, type RecipeDifficulty } from '@recipe-manager/shared';
 import { useI18n } from '@/i18n';
 import { spacing } from '@/design-system/tokens';
-import { AppText, Chip, TextInput } from '@/design-system/components';
+import { AppText, Chip, Select, TextInput } from '@/design-system/components';
 import { CATEGORY_LABEL_KEYS, RECIPE_CATEGORIES, type CategoryId } from '../../data/demo-recipes';
+import { ServingSelector } from '../ServingSelector';
 import type { DraftErrors, RecipeDraft } from '../../lib/recipe-draft';
-import { MIN_SERVINGS, MAX_SERVINGS } from '../../lib/quantity';
+import { clampServings, MIN_SERVINGS, MAX_SERVINGS } from '../../lib/quantity';
 import { PhotoManager } from './PhotoManager';
 import type { MessageKey } from '@/i18n/locales/en';
 
@@ -18,6 +19,7 @@ export interface GeneralInfoStepProps {
     onCaptureCamera: () => void;
     onSetCover: (id: string) => void;
     onRemove: (id: string) => void;
+    onReplace: (id: string) => void;
     onMove: (id: string, direction: -1 | 1) => void;
     notice?: string;
     busy?: boolean;
@@ -32,8 +34,9 @@ function parseMinutes(raw: string): number | undefined {
 }
 
 /**
- * Step 1 — general info: photos, name, description, category, servings,
- * prep/cook minutes with an auto-computed total, and difficulty.
+ * Step 1 — general info: photos, name, description, category (dropdown),
+ * servings (stepper), prep/cook minutes in two columns with an
+ * auto-computed total row, and evenly distributed difficulty chips.
  * Inputs keep raw text; numeric validation happens on Next/save.
  */
 export function GeneralInfoStep({
@@ -50,6 +53,10 @@ export function GeneralInfoStep({
   const prep = parseMinutes(draft.prepMinutes);
   const cook = parseMinutes(draft.cookMinutes);
   const total = (prep ?? 0) + (cook ?? 0);
+  const servings = clampServings(Number(draft.servings) || MIN_SERVINGS);
+
+  const categoryError = err('category');
+  const difficultyError = err('difficulty');
 
   return (
     <View style={styles.stack} testID={testID}>
@@ -60,6 +67,7 @@ export function GeneralInfoStep({
         onCaptureCamera={photoHandlers.onCaptureCamera}
         onSetCover={photoHandlers.onSetCover}
         onRemove={photoHandlers.onRemove}
+        onReplace={photoHandlers.onReplace}
         onMove={photoHandlers.onMove}
         notice={photoHandlers.notice}
         busy={photoHandlers.busy}
@@ -81,69 +89,63 @@ export function GeneralInfoStep({
         testID={`${testID}-description`}
       />
 
-      <View>
-        <AppText variant="label" color="textSecondary" style={styles.fieldLabel}>
-          {t('recipeEditor.field.category')}
+      <Select
+        label={t('recipeEditor.field.category')}
+        value={draft.categoryId ?? undefined}
+        options={RECIPE_CATEGORIES.map((id: CategoryId) => ({
+          value: id,
+          label: t(CATEGORY_LABEL_KEYS[id] as MessageKey),
+        }))}
+        onChange={(categoryId) => onPatch({ categoryId: categoryId as CategoryId })}
+        placeholder={t('recipeEditor.pickCategory')}
+        error={categoryError}
+        testID={`${testID}-category`}
+      />
+
+      <ServingSelector
+        servings={servings}
+        minServings={MIN_SERVINGS}
+        maxServings={MAX_SERVINGS}
+        onDecrement={() => onPatch({ servings: String(clampServings(servings - 1)) })}
+        onIncrement={() => onPatch({ servings: String(clampServings(servings + 1)) })}
+      />
+      {errors.servings ? (
+        <AppText variant="caption" color="error" testID={`${testID}-servings-error`}>
+          {err('servings', { min: MIN_SERVINGS, max: MAX_SERVINGS })}
         </AppText>
-        <View style={styles.chips}>
-          {RECIPE_CATEGORIES.map((id: CategoryId) => (
-            <Chip
-              key={id}
-              label={t(CATEGORY_LABEL_KEYS[id] as MessageKey)}
-              selected={draft.categoryId === id}
-              onPress={() => onPatch({ categoryId: id })}
-              testID={`${testID}-category-${id}`}
-            />
-          ))}
-        </View>
-        {errors.category ? (
-          <AppText variant="caption" color="error" testID={`${testID}-category-error`}>
-            {err('category')}
-          </AppText>
-        ) : null}
-      </View>
+      ) : null}
 
       <View style={styles.rowFields}>
-        <View style={styles.fieldHalf}>
-          <TextInput
-            label={t('recipeEditor.field.servings')}
-            value={draft.servings}
-            onChangeText={(servings) => onPatch({ servings })}
-            keyboardType="number-pad"
-            error={err('servings', { min: MIN_SERVINGS, max: MAX_SERVINGS })}
-            testID={`${testID}-servings`}
-          />
-        </View>
         <View style={styles.fieldHalf}>
           <TextInput
             label={t('recipeEditor.field.prep')}
             value={draft.prepMinutes}
             onChangeText={(prepMinutes) => onPatch({ prepMinutes })}
             keyboardType="number-pad"
+            suffix={t('recipeEditor.minShort')}
             error={err('prepMinutes')}
             testID={`${testID}-prep`}
           />
         </View>
-      </View>
-      <View style={styles.rowFields}>
         <View style={styles.fieldHalf}>
           <TextInput
             label={t('recipeEditor.field.cook')}
             value={draft.cookMinutes}
             onChangeText={(cookMinutes) => onPatch({ cookMinutes })}
             keyboardType="number-pad"
+            suffix={t('recipeEditor.minShort')}
             error={err('cookMinutes')}
             testID={`${testID}-cook`}
           />
         </View>
-        <View style={styles.fieldHalf}>
-          <AppText variant="label" color="textSecondary" style={styles.fieldLabel}>
-            {t('recipeEditor.field.total')}
-          </AppText>
-          <AppText variant="body" testID={`${testID}-total`}>
-            {total > 0 ? t('recipes.minutes', { count: total }) : '—'}
-          </AppText>
-        </View>
+      </View>
+      <View>
+        <AppText variant="label" color="textSecondary" style={styles.fieldLabel}>
+          {t('recipeEditor.field.total')}
+        </AppText>
+        <AppText variant="body" testID={`${testID}-total`}>
+          {total > 0 ? t('recipes.minutes', { count: total }) : '—'}
+        </AppText>
       </View>
 
       <View>
@@ -152,18 +154,20 @@ export function GeneralInfoStep({
         </AppText>
         <View style={styles.chips}>
           {RECIPE_DIFFICULTIES.map((d: RecipeDifficulty) => (
-            <Chip
-              key={d}
-              label={t(`recipeDetail.difficulty.${d}` as MessageKey)}
-              selected={draft.difficulty === d}
-              onPress={() => onPatch({ difficulty: d })}
-              testID={`${testID}-difficulty-${d}`}
-            />
+            <View key={d} style={styles.chipSlot}>
+              <Chip
+                label={t(`recipeDetail.difficulty.${d}` as MessageKey)}
+                selected={draft.difficulty === d}
+                onPress={() => onPatch({ difficulty: d })}
+                style={styles.chipFill}
+                testID={`${testID}-difficulty-${d}`}
+              />
+            </View>
           ))}
         </View>
         {errors.difficulty ? (
           <AppText variant="caption" color="error" testID={`${testID}-difficulty-error`}>
-            {err('difficulty')}
+            {difficultyError}
           </AppText>
         ) : null}
       </View>
@@ -173,8 +177,10 @@ export function GeneralInfoStep({
 
 const styles = StyleSheet.create({
   stack: { gap: spacing.md },
-  fieldLabel: { marginBottom: spacing.xs },
-  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  fieldLabel: { marginBottom: spacing.xs, marginLeft: spacing.xs },
+  chips: { flexDirection: 'row', gap: spacing.sm },
+  chipSlot: { flex: 1 },
+  chipFill: { width: '100%', alignItems: 'center', justifyContent: 'center' },
   rowFields: { flexDirection: 'row', gap: spacing.sm },
   fieldHalf: { flex: 1 },
 });

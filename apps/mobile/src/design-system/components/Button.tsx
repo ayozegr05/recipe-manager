@@ -7,8 +7,10 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
-import { radii, spacing, states } from '@/design-system/tokens';
+import { iconSizes, iconStrokeWidth, radii, spacing, states } from '@/design-system/tokens';
 import { AppText } from './AppText';
+import type { ComponentType } from 'react';
+import type { SvgProps } from 'react-native-svg';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
 export type ButtonSize = 'md' | 'lg';
@@ -17,6 +19,8 @@ export interface ButtonProps extends Omit<PressableProps, 'style' | 'children'> 
   title: string;
   variant?: ButtonVariant;
   size?: ButtonSize;
+  /** Optional leading icon, tinted with the variant's text color. */
+  icon?: ComponentType<SvgProps & { size?: number; strokeWidth?: number }>;
   loading?: boolean;
   style?: StyleProp<ViewStyle>;
 }
@@ -30,6 +34,7 @@ export function Button({
   title,
   variant = 'primary',
   size = 'md',
+  icon: Icon,
   loading = false,
   disabled,
   style,
@@ -71,9 +76,19 @@ export function Button({
       {loading ? (
         <ActivityIndicator color={palette.fg} accessibilityLabel={title} />
       ) : (
-        <AppText variant="label" style={{ color: palette.fg }}>
-          {title}
-        </AppText>
+        <>
+          {Icon ? (
+            <Icon
+              size={iconSizes.sm}
+              strokeWidth={iconStrokeWidth}
+              color={palette.fg}
+              style={styles.icon}
+            />
+          ) : null}
+          <AppText variant="label" style={{ color: palette.fg }}>
+            {title}
+          </AppText>
+        </>
       )}
     </Pressable>
   );
@@ -84,10 +99,12 @@ const styles = StyleSheet.create({
     minHeight: states.minTouchTarget,
     borderRadius: radii.md,
     borderWidth: 1,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.sm,
   },
+  icon: { marginRight: spacing.xs },
   lg: { minHeight: 52, paddingHorizontal: spacing.xl },
 });

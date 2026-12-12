@@ -51,6 +51,25 @@ describe('StepsEditor', () => {
     mockUuidCounter = 0;
   });
 
+  it('blocks adding a new step while an empty one exists', async () => {
+    await renderWithProviders(<Harness initial={[{ id: 'a', text: 'Primero' }]} />);
+    await fireEvent.press(screen.getByTestId('steps-editor-add')); // creates row 1 (empty)
+    await fireEvent.press(screen.getByTestId('steps-editor-add')); // blocked
+    expect(screen.getByTestId('steps-editor-empty-warning')).toBeTruthy();
+    expect(screen.queryByTestId('steps-editor-row-2')).toBeNull();
+    // Filling the empty step unblocks the add action.
+    await fireEvent.changeText(screen.getByTestId('steps-editor-text-1'), 'Segundo');
+    await fireEvent.press(screen.getByTestId('steps-editor-add'));
+    expect(screen.getByTestId('steps-editor-row-2')).toBeTruthy();
+  });
+
+  it('treats whitespace-only steps as empty for the add guard', async () => {
+    await renderWithProviders(<Harness initial={[{ id: 'a', text: '   ' }]} />);
+    await fireEvent.press(screen.getByTestId('steps-editor-add'));
+    expect(screen.getByTestId('steps-editor-empty-warning')).toBeTruthy();
+    expect(screen.queryByTestId('steps-editor-row-1')).toBeNull();
+  });
+
   it('renders numbered steps and edits text', async () => {
     await renderWithProviders(<Harness initial={twoSteps} />);
     expect(screen.getByTestId('steps-editor-num-0')).toHaveTextContent('Step 1');
