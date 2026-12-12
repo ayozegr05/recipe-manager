@@ -1,8 +1,26 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { act, fireEvent, screen, within } from '@testing-library/react-native';
 import { StyleSheet } from 'react-native';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
+import { lightColors } from '@/design-system/tokens';
 import RecipeDetailScreen from '../recipe/[id]';
+
+const LANGUAGE_KEY = '@recipme/language-preference';
+
+/** Android reports one entry per rendered line — simulate that for the strike overlay. */
+const layoutLines = (lines: { x: number; y: number; width: number; height: number }[]) => ({
+  nativeEvent: {
+    lines: lines.map((l) => ({
+      ...l,
+      ascender: 14,
+      descender: 4,
+      capHeight: 10,
+      xHeight: 7,
+      text: '',
+    })),
+  },
+});
 
 let mockParams: Record<string, string> = { id: 'gazpacho' };
 jest.mock('expo-router', () => ({
@@ -19,8 +37,9 @@ jest.mock('expo-router', () => ({
 const gazpacho = DEMO_RECIPES.find((item) => item.id === 'gazpacho')!;
 
 describe('RecipeDetailScreen', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     mockParams = { id: 'gazpacho' };
+    await AsyncStorage.setItem(LANGUAGE_KEY, 'en');
   });
 
   it('renders title, description, category badge and metadata', async () => {
@@ -35,11 +54,8 @@ describe('RecipeDetailScreen', () => {
     expect(screen.queryByTestId('meta-cook')).toBeNull();
     // Full title is not truncated on the detail screen.
     expect(screen.getByTestId('detail-title').props.numberOfLines).toBeUndefined();
-    // Metadata distributes in equal-width columns.
-    const widths = ['meta-prep', 'meta-total', 'meta-difficulty'].map(
-      (id) => StyleSheet.flatten(screen.getByTestId(id).props.style).flexBasis,
-    );
-    expect(new Set(widths).size).toBe(1);
+    // Three items share one row of equal-flex columns (approved layout).
+    expect(screen.getAllByTestId(/^meta-row-/)).toHaveLength(1);
   });
 
   it('renders the cook-time row when the recipe has one', async () => {
@@ -124,28 +140,104 @@ describe('RecipeDetailScreen', () => {
     expect(screen.getByTestId('ingredients-progressbar').props.accessibilityValue?.now).toBe(0);
   });
 
-  it('strikes through the prepared ingredient name AND quantity', async () => {
+  it('draws the strike on name AND quantity across repeated check/uncheck cycles', async () => {
     await renderWithProviders(<RecipeDetailScreen />);
     const entry = gazpacho.ingredients[0];
-    await fireEvent.press(screen.getByTestId(`ingredient-${entry.id}`));
-    const nameStyle = StyleSheet.flatten(
-      screen.getByTestId(`ingredient-${entry.id}-name`).props.style,
+    const row = () => screen.getByTestId(`ingredient-${entry.id}`);
+    const name = () => screen.getByTestId(`ingredient-${entry.id}-name`);
+    const qty = () => screen.getByTestId(`ingredient-${entry.id}-qty`);
+    // Native layout reports the real glyph geometry; the name wraps to two lines.
+    await fireEvent(
+      name(),
+      'textLayout',
+      layoutLines([
+        { x: 0, y: 0, width: 120, height: 20 },
+        { x: 0, y: 20, width: 60, height: 20 },
+      ]),
     );
-    const qtyStyle = StyleSheet.flatten(
-      screen.getByTestId(`ingredient-${entry.id}-qty`).props.style,
-    );
-    expect(nameStyle.textDecorationLine).toBe('line-through');
-    expect(qtyStyle.textDecorationLine).toBe('line-through');
+    await fireEvent(qty(), 'textLayout', layoutLines([{ x: 0, y: 0, width: 48, height: 16 }]));
+
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      expect(screen.queryByTestId(`ingredient-${entry.id}-name-strike-0`)).toBeNull();
+      expect(row().props.accessibilityState?.checked).toBe(false);
+
+      await fireEvent.press(row());
+      expect(row().props.accessibilityState?.checked).toBe(true);
+      // One bar per rendered line, as wide as the glyphs — name (2 lines) and quantity (1).
+      const first = StyleSheet.flatten(
+        screen.getByTestId(`ingredient-${entry.id}-name-strike-0`).props.style,
+      );
+      const second = StyleSheet.flatten(
+        screen.getByTestId(`ingredient-${entry.id}-name-strike-1`).props.style,
+      );
+      expect(first.width).toBe(120);
+      expect(second.width).toBe(60);
+      expect(second.top).toBeGreaterThan(first.top);
+      expect(
+        StyleSheet.flatten(screen.getByTestId(`ingredient-${entry.id}-qty-strike-0`).props.style)
+          .width,
+      ).toBe(48);
+      // No reliance on the native decoration prop.
+      expect(StyleSheet.flatten(name().props.style).textDecorationLine).toBeUndefined();
+
+      await fireEvent.press(row());
+      expect(row().props.accessibilityState?.checked).toBe(false);
+    }
+    expect(screen.queryByTestId(`ingredient-${entry.id}-qty-strike-0`)).toBeNull();
   });
 
-  it('renders exact fraction glyphs for discrete units', async () => {
+  it('renders exact fraction glyphs with natural unit labels', async () => {
     await renderWithProviders(<RecipeDetailScreen />);
-    // Cucumber 0.5 unit at base servings → "½"; bell pepper 0.5 → "½".
-    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('½');
+    // Cucumber 0.5 unit at base servings → "½ unit" (singular below one).
+    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('½ unit');
     await fireEvent.press(screen.getByTestId('serving-increment'));
     await fireEvent.press(screen.getByTestId('serving-increment'));
-    // 6 servings → 0.5 × 6/4 = 0.75 → "¾".
-    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('¾');
+    // 6 servings → 0.5 × 6/4 = 0.75 → "¾ unit".
+    expect(screen.getByTestId('ingredient-gaz-cucumber-qty').props.children).toBe('¾ unit');
+    // Garlic uses its own countable noun: 1 → 1.5 cloves (plural past one).
+    expect(screen.getByTestId('ingredient-gaz-garlic-qty').props.children).toBe('1½ cloves');
+  });
+
+  it('separates name, quantity and note on their own lines', async () => {
+    mockParams = { id: 'hummus' };
+    await renderWithProviders(<RecipeDetailScreen />);
+    expect(screen.getByTestId('ingredient-hum-lemon-name').props.children).toBe('Lemon');
+    expect(screen.getByTestId('ingredient-hum-lemon-qty').props.children).toBe('1 unit');
+    expect(screen.getByTestId('ingredient-hum-lemon-note').props.children).toBe('Solo el zumo');
+    expect(screen.getByTestId('ingredient-hum-garlic-qty').props.children).toBe('1 clove');
+    // No middle-dot concatenation anywhere in the list.
+    expect(within(screen.getByTestId('ingredient-list')).queryByText(/·/)).toBeNull();
+    // Entries without a note reserve no note line; "to taste" keeps its own line.
+    expect(screen.queryByTestId('ingredient-hum-oil-note')).toBeNull();
+    expect(screen.getByTestId('ingredient-hum-salt-qty').props.children).toBe('to taste');
+  });
+
+  it('localizes units and pluralization without translating recipe notes', async () => {
+    await AsyncStorage.setItem(LANGUAGE_KEY, 'es');
+    mockParams = { id: 'ratatouille' };
+    await renderWithProviders(<RecipeDetailScreen />);
+    // 3 garlic cloves, base servings.
+    expect(screen.getByTestId('ingredient-rat-garlic-qty').props.children).toBe('3 dientes');
+    expect(screen.getByTestId('ingredient-rat-garlic-note').props.children).toBe('Picados');
+    expect(screen.getByTestId('ingredient-rat-eggplant-qty').props.children).toBe('1 unidad');
+    expect(screen.getByTestId('ingredient-rat-zucchini-qty').props.children).toBe('2 unidades');
+  });
+
+  it('fills progress bars with the soft progressFill token, not primary', async () => {
+    await renderWithProviders(<RecipeDetailScreen />);
+    for (const id of ['ingredients-progressbar-fill', 'steps-progressbar-fill']) {
+      const { backgroundColor } = StyleSheet.flatten(screen.getByTestId(id).props.style);
+      expect(backgroundColor).toBe(lightColors.progressFill);
+      expect(backgroundColor).not.toBe(lightColors.primary);
+    }
+  });
+
+  it('lays four metadata items out as 4 columns or 2×2 — never 3+1', async () => {
+    mockParams = { id: 'paella-valenciana' };
+    await renderWithProviders(<RecipeDetailScreen />);
+    // Default jest window (750 wide) fits four columns: one row of four.
+    const rows = screen.getAllByTestId(/^meta-row-/);
+    expect(rows.map((r) => within(r).queryAllByTestId(/^meta-/).length)).not.toContain(1);
   });
 
   it('keeps checked ingredients when servings change', async () => {
