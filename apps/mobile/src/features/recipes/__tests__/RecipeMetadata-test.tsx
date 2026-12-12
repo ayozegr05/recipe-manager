@@ -1,0 +1,72 @@
+import { screen, within } from '@testing-library/react-native';
+import { renderWithProviders } from '@/test-utils/renderWithProviders';
+import { DEMO_RECIPES } from '../data/demo-recipes';
+import { RecipeMetadata, metadataColumns } from '../components/RecipeMetadata';
+
+let mockWindow = { width: 392, height: 800, scale: 3, fontScale: 1 };
+jest.mock('react-native/Libraries/Utilities/useWindowDimensions', () => ({
+  __esModule: true,
+  default: () => mockWindow,
+}));
+
+const withCook = DEMO_RECIPES.find((r) => r.cookMinutes != null)!;
+const withoutCook = DEMO_RECIPES.find((r) => r.cookMinutes == null)!;
+
+const rowSizes = () =>
+  screen
+    .getAllByTestId(/^meta-row-\d+$/)
+    .map((row) => within(row).queryAllByTestId(/^meta-(?!row)/).length);
+
+describe('metadataColumns', () => {
+  it('keeps three items on a single row at any width or font scale', () => {
+    expect(metadataColumns(3, 200, 1)).toBe(3);
+    expect(metadataColumns(3, 360, 2)).toBe(3);
+  });
+
+  it('uses four equal columns when each fits at the current font scale', () => {
+    expect(metadataColumns(4, 360, 1)).toBe(4);
+    expect(metadataColumns(4, 328, 1)).toBe(4);
+  });
+
+  it('falls back to an explicit 2×2 when narrow or font-scaled', () => {
+    expect(metadataColumns(4, 300, 1)).toBe(2);
+    expect(metadataColumns(4, 360, 1.3)).toBe(2);
+    expect(metadataColumns(4, 360, 2)).toBe(2);
+  });
+
+  it('never yields a 3+1 split', () => {
+    for (let width = 150; width <= 800; width += 10) {
+      for (const scale of [0.85, 1, 1.15, 1.3, 1.5, 2]) {
+        expect([2, 4]).toContain(metadataColumns(4, width, scale));
+      }
+    }
+  });
+});
+
+describe('RecipeMetadata layout', () => {
+  beforeEach(() => {
+    mockWindow = { width: 392, height: 800, scale: 3, fontScale: 1 };
+  });
+
+  it('renders three items as one row of three', async () => {
+    await renderWithProviders(<RecipeMetadata recipe={withoutCook} />);
+    expect(rowSizes()).toEqual([3]);
+  });
+
+  it('renders four items as one row of four when there is room', async () => {
+    await renderWithProviders(<RecipeMetadata recipe={withCook} />);
+    expect(rowSizes()).toEqual([4]);
+  });
+
+  it('renders four items as 2×2 on a narrow window', async () => {
+    mockWindow = { ...mockWindow, width: 320 };
+    await renderWithProviders(<RecipeMetadata recipe={withCook} />);
+    expect(rowSizes()).toEqual([2, 2]);
+  });
+
+  it('renders four items as 2×2 under a large font scale', async () => {
+    mockWindow = { ...mockWindow, fontScale: 1.5 };
+    await renderWithProviders(<RecipeMetadata recipe={withCook} />);
+    expect(rowSizes()).toEqual([2, 2]);
+  });
+});

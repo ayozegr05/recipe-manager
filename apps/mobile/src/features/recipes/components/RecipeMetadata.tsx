@@ -1,4 +1,5 @@
-import { StyleSheet, View } from 'react-native';
+import { useState } from 'react';
+import { StyleSheet, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
 import { Clock, Flame, Gauge } from 'lucide-react-native';
 import type { ComponentType } from 'react';
 import type { SvgProps } from 'react-native-svg';
@@ -10,16 +11,34 @@ import type { DemoRecipe } from '../data/demo-recipes';
 
 type IconComponent = ComponentType<SvgProps & { size?: number; strokeWidth?: number }>;
 
+/** Minimum comfortable column width (dp) at font scale 1 — grows with the font scale. */
+const MIN_COLUMN_WIDTH = 76;
+/** Assumed horizontal page gutters until the row is measured. */
+const FALLBACK_GUTTER = 32;
+
+/**
+ * Column count for the metadata grid. Three items always share one row
+ * (approved layout); four items use four equal columns only when each
+ * column fits comfortably at the current font scale, otherwise an
+ * explicit 2×2 — never 3+1. Pure so the rule is directly testable.
+ */
+export function metadataColumns(count: number, availableWidth: number, fontScale: number): number {
+  if (count <= 3) return Math.max(1, count);
+  const needed = MIN_COLUMN_WIDTH * Math.max(1, fontScale);
+  return availableWidth / count >= needed ? count : Math.ceil(count / 2);
+}
+
 /**
  * Time + difficulty facts under the hero — equal-width centered columns
- * (icon, label, value stacked). Four items fill the row as quarters on
- * wide layouts and wrap to a 2×2 grid when narrow or font-scaled;
- * three items (no cook time) split the width in thirds. Times are never
- * scaled by the serving multiplier.
+ * (icon, label, value stacked). Rows are built explicitly from the
+ * measured width and font scale instead of relying on flexWrap. Times
+ * are never scaled by the serving multiplier.
  */
 export function RecipeMetadata({ recipe }: { recipe: DemoRecipe }) {
   const { colors } = useTheme();
   const { t } = useI18n();
+  const { width: windowWidth, fontScale } = useWindowDimensions();
+  const [measured, setMeasured] = useState<number>();
 
   const items: { icon: IconComponent; label: string; value: string; testID: string }[] = [
     {
@@ -52,17 +71,36 @@ export function RecipeMetadata({ recipe }: { recipe: DemoRecipe }) {
     },
   );
 
+  const columns = metadataColumns(
+    items.length,
+    measured ?? windowWidth - FALLBACK_GUTTER,
+    fontScale,
+  );
+  const rows: (typeof items)[] = [];
+  for (let start = 0; start < items.length; start += columns) {
+    rows.push(items.slice(start, start + columns));
+  }
+
+  const handleLayout = (event: LayoutChangeEvent) => {
+    const next = event.nativeEvent.layout.width;
+    if (next > 0 && next !== measured) setMeasured(next);
+  };
+
   return (
-    <View style={styles.row} testID="recipe-metadata">
-      {items.map((item) => (
-        <View key={item.testID} style={styles.item} testID={item.testID}>
-          <item.icon size={iconSizes.md} strokeWidth={iconStrokeWidth} color={colors.primary} />
-          <AppText variant="caption" color="textSecondary" style={styles.itemLabel}>
-            {item.label}
-          </AppText>
-          <AppText variant="label" style={styles.itemValue}>
-            {item.value}
-          </AppText>
+    <View style={styles.grid} onLayout={handleLayout} testID="recipe-metadata">
+      {rows.map((row, rowIndex) => (
+        <View key={rowIndex} style={styles.row} testID={`meta-row-${rowIndex}`}>
+          {row.map((item) => (
+            <View key={item.testID} style={styles.item} testID={item.testID}>
+              <item.icon size={iconSizes.md} strokeWidth={iconStrokeWidth} color={colors.primary} />
+              <AppText variant="caption" color="textSecondary" style={styles.itemLabel}>
+                {item.label}
+              </AppText>
+              <AppText variant="label" style={styles.itemValue}>
+                {item.value}
+              </AppText>
+            </View>
+          ))}
         </View>
       ))}
     </View>
@@ -70,20 +108,10 @@ export function RecipeMetadata({ recipe }: { recipe: DemoRecipe }) {
 }
 
 const styles = StyleSheet.create({
-  row: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    rowGap: spacing.lg,
-  },
-  item: {
-    flexGrow: 1,
-    // minWidth forces a 2×2 grid for four items on phone widths while
-    // equal basis+grow keep every column the same size.
-    flexBasis: 90,
-    minWidth: 90,
-    alignItems: 'center',
-    gap: spacing.xxs,
-  },
+  grid: { rowGap: spacing.lg },
+  row: { flexDirection: 'row' },
+  // Every column in a row shares the width equally (flex 1 / basis 0).
+  item: { flex: 1, flexBasis: 0, alignItems: 'center', gap: spacing.xxs },
   itemLabel: { textAlign: 'center' },
   itemValue: { textAlign: 'center' },
 });
