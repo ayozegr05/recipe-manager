@@ -7,6 +7,7 @@ import {
   type Theme as NavigationTheme,
 } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import {
   Inter_400Regular,
   Inter_500Medium,
@@ -92,16 +93,18 @@ function RootShell() {
 
 export default function RootLayout() {
   return (
-    <ThemeProvider>
-      <I18nProvider>
-        <FavoritesProvider>
-          <RecipesProvider>
-            <RecipeDraftProvider>
-              <RootShell />
-            </RecipeDraftProvider>
-          </RecipesProvider>
-        </FavoritesProvider>
-      </I18nProvider>
-    </ThemeProvider>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <ThemeProvider>
+        <I18nProvider>
+          <FavoritesProvider>
+            <RecipesProvider>
+              <RecipeDraftProvider>
+                <RootShell />
+              </RecipeDraftProvider>
+            </RecipesProvider>
+          </FavoritesProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    </GestureHandlerRootView>
   );
 }

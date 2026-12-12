@@ -1,6 +1,26 @@
 import { act, fireEvent, screen } from '@testing-library/react-native';
 import { Text } from 'react-native';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('react-native-reanimated', () => require('@/test-utils/reanimated-mock'));
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('react-native-gesture-handler', () => require('@/test-utils/gesture-handler-mock'));
+
+import { __gestureRegistry } from '@/test-utils/gesture-handler-mock';
+import { __reanimatedRegistry } from '@/test-utils/reanimated-mock';
+
+/** The captured pan-gesture config — drives the RNGH pipeline in tests. */
+const pan = () => __gestureRegistry.pan as Record<string, (e: object) => void>;
+
+const touch = () => ({ handlerTag: 1, allTouches: [], changedTouches: [] });
+const move = (dy: number, absY: number) => ({
+  handlerTag: 1,
+  translationY: dy,
+  absoluteY: absY,
+  x: 0,
+  y: 0,
+});
 import {
   autoScrollSpeed,
   clampScrollY,
@@ -132,27 +152,6 @@ describe('clampScrollY', () => {
 describe('gesture rendering', () => {
   const items = Array.from({ length: 20 }, (_, i) => ({ id: `r${i}` }));
 
-  const evt = (y: number, prevY: number, ts: number) =>
-    ({
-      nativeEvent: { touches: [{ pageX: 0, pageY: y }] },
-      touchHistory: {
-        mostRecentTimeStamp: ts,
-        numberActiveTouches: 1,
-        indexOfSingleActiveTouch: 0,
-        touchBank: [
-          {
-            touchActive: true,
-            currentPageX: 0,
-            currentPageY: y,
-            currentTimeStamp: ts,
-            previousPageX: 0,
-            previousPageY: prevY,
-            previousTimeStamp: ts - 10,
-          },
-        ],
-      },
-    }) as never;
-
   it('performs zero React renders while the gesture moves', async () => {
     let renderCalls = 0;
     const renderItem = (item: { id: string }, _index: number, drag: SortableRowDrag) => {
@@ -174,20 +173,18 @@ describe('gesture rendering', () => {
     );
     // Arm the drag on row 0 — one state update, one render batch.
     await fireEvent(screen.getByTestId('row-r0'), 'longPress');
-    const list = screen.getByTestId('sortable-list');
     const baseline = renderCalls;
-    // Fifty move events — the Animated translate does all the work.
+    // Fifty move events — the shared-value translate does all the work.
     await act(async () => {
-      list.props.onMoveShouldSetResponderCapture(evt(80, 75, 10));
-      list.props.onMoveShouldSetResponder(evt(80, 75, 10));
-      list.props.onResponderGrant(evt(80, 75, 10));
+      pan().onTouchesMove(touch());
+      pan().onActivate(touch());
       for (let i = 1; i <= 50; i++) {
-        list.props.onResponderMove(evt(80 + i * 4, 76 + i * 4, 10 + i));
+        pan().onUpdate(move(i * 4, 80 + i * 4));
       }
     });
     expect(renderCalls).toBe(baseline);
     // Release commits the order — the drop index math still governs.
-    await act(async () => list.props.onResponderRelease(evt(280, 270, 70)));
+    await act(async () => pan().onFinalize({ handlerTag: 1, canceled: false }));
   });
 
   it('still commits the boundary-crossing drop on release', async () => {
@@ -207,15 +204,77 @@ describe('gesture rendering', () => {
       />,
     );
     await fireEvent(screen.getByTestId('row-r0'), 'longPress');
-    const list = screen.getByTestId('sortable-list');
     await act(async () => {
-      list.props.onMoveShouldSetResponderCapture(evt(80, 75, 10));
-      list.props.onMoveShouldSetResponder(evt(80, 75, 10));
-      list.props.onResponderGrant(evt(80, 75, 10));
-      list.props.onResponderMove(evt(200, 80, 20)); // dy=120 → center past row 2's top
-      list.props.onResponderRelease(evt(200, 200, 30));
+      pan().onTouchesMove(touch());
+      pan().onActivate(touch());
+      pan().onUpdate(move(120, 200)); // dy=120 → center past row 2's top
+      pan().onFinalize({ handlerTag: 1, canceled: false });
     });
-    // dy=120 on 64px rows: center lands past tops[2]=128? 120+32=152 > 128.
+    // dy=120 on 64px rows: center lands at 152 > tops[2]=128.
     expect(onReorder).toHaveBeenCalledWith(0, 2);
+  });
+
+  it('a cancelled gesture applies no reorder and resets state', async () => {
+    const onReorder = jest.fn();
+    const renderItem = (item: { id: string }, _index: number, drag: SortableRowDrag) => (
+      <Text testID={`row-${item.id}`} onLongPress={drag.onDragStart}>
+        {item.id}
+      </Text>
+    );
+    await renderWithProviders(
+      <SortableList
+        data={items.slice(0, 3)}
+        keyExtractor={(i) => i.id}
+        renderItem={renderItem}
+        onReorder={onReorder}
+        testID="sortable-list"
+      />,
+    );
+    await fireEvent(screen.getByTestId('row-r0'), 'longPress');
+    await act(async () => {
+      pan().onTouchesMove(touch());
+      pan().onActivate(touch());
+      pan().onUpdate(move(120, 200));
+      pan().onFinalize({ handlerTag: 1, canceled: true });
+    });
+    expect(onReorder).not.toHaveBeenCalled();
+  });
+
+  it('auto-scroll tick only scrolls while the pan is active', async () => {
+    const renderItem = (item: { id: string }, _index: number, drag: SortableRowDrag) => (
+      <Text testID={`row-${item.id}`} onLongPress={drag.onDragStart}>
+        {item.id}
+      </Text>
+    );
+    await renderWithProviders(
+      <SortableList
+        data={items.slice(0, 3)}
+        keyExtractor={(i) => i.id}
+        renderItem={renderItem}
+        onReorder={jest.fn()}
+        testID="sortable-list"
+      />,
+    );
+    __reanimatedRegistry.scrollToCalls.length = 0;
+    expect(__reanimatedRegistry.frameCallback).toBeTruthy();
+    // Give the list a real scrollable extent (Yoga never runs in tests).
+    await act(async () => {
+      screen.getByTestId('sortable-list-scroll').props.onContentSizeChange(800, 5000);
+    });
+    // Idle → the frame callback is a no-op.
+    __reanimatedRegistry.frameCallback!();
+    expect(__reanimatedRegistry.scrollToCalls).toHaveLength(0);
+    // Arm + activate + park the finger inside the bottom edge zone.
+    await fireEvent(screen.getByTestId('row-r0'), 'longPress');
+    await act(async () => {
+      pan().onTouchesMove(touch());
+      pan().onActivate(touch());
+      pan().onUpdate(move(10, 999999)); // absoluteY far below viewport bottom
+    });
+    // Viewport height stays 0 in tests (no measureInWindow), so relY > 0
+    // lands in the bottom edge zone and the tick issues scrollTo.
+    await act(async () => __reanimatedRegistry.frameCallback!());
+    expect(__reanimatedRegistry.scrollToCalls.length).toBeGreaterThan(0);
+    await act(async () => pan().onFinalize({ handlerTag: 1, canceled: false }));
   });
 });

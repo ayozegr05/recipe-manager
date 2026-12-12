@@ -6,6 +6,15 @@ import type { RecipeIngredient } from '../data/demo-recipes';
 
 let mockUuidCounter = 0;
 jest.mock('expo-crypto', () => ({ randomUUID: () => `new-${++mockUuidCounter}` }));
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('react-native-reanimated', () => require('@/test-utils/reanimated-mock'));
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('react-native-gesture-handler', () => require('@/test-utils/gesture-handler-mock'));
+
+import { __gestureRegistry } from '@/test-utils/gesture-handler-mock';
+
+/** The captured pan-gesture config — drives the RNGH pipeline in tests. */
+const pan = () => __gestureRegistry.pan as Record<string, (e: object) => void>;
 
 function Harness({ initial }: { initial: RecipeIngredient[] }) {
   const [ingredients, setIngredients] = useState(initial);
@@ -132,38 +141,15 @@ describe('IngredientsEditor', () => {
     await renderWithProviders(
       <IngredientsEditor ingredients={twoItems} onChange={onChange} locale="en" />,
     );
-    // Long-press arms the drag; the list responder then tracks the move
-    // and the release drops the row onto its target slot. PanResponder
-    // maintains its own gestureState from touchHistory, so the simulated
-    // move needs a realistic bank entry.
+    // Long-press arms the drag; the container pan activates, tracks the
+    // move and the finalize drops the row onto its target slot.
     await fireEvent(screen.getByTestId('ingredients-editor-grip-1'), 'longPress');
-    const list = screen.getByTestId('ingredients-editor');
-    const evt = (y: number, prevY: number, ts: number) =>
-      ({
-        nativeEvent: { touches: [{ pageX: 0, pageY: y }] },
-        touchHistory: {
-          mostRecentTimeStamp: ts,
-          numberActiveTouches: 1,
-          indexOfSingleActiveTouch: 0,
-          touchBank: [
-            {
-              touchActive: true,
-              currentPageX: 0,
-              currentPageY: y,
-              currentTimeStamp: ts,
-              previousPageX: 0,
-              previousPageY: prevY,
-              previousTimeStamp: ts - 10,
-            },
-          ],
-        },
-      }) as never;
+    const touch = () => ({ handlerTag: 1, allTouches: [], changedTouches: [] });
     await act(async () => {
-      list.props.onMoveShouldSetResponderCapture(evt(300, 290, 10));
-      expect(list.props.onMoveShouldSetResponder(evt(300, 290, 10))).toBe(true);
-      list.props.onResponderGrant(evt(300, 290, 10));
-      list.props.onResponderMove(evt(200, 300, 20)); // dy = -100 → past row 0
-      list.props.onResponderRelease(evt(200, 200, 30));
+      pan().onTouchesMove(touch());
+      pan().onActivate(touch());
+      pan().onUpdate({ handlerTag: 1, translationY: -100, absoluteY: 200, x: 0, y: 0 });
+      pan().onFinalize({ handlerTag: 1, canceled: false });
     });
     expect(onChange).toHaveBeenCalledWith([twoItems[1], twoItems[0]]);
   });

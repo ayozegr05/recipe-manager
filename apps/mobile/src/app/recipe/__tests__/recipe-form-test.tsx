@@ -47,6 +47,10 @@ jest.mock('@/features/recipes/lib/recipe-photos', () => ({
   cleanupOrphanPhotos: jest.fn(),
   createId: () => `test-${Math.random().toString(36).slice(2)}`,
 }));
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('react-native-reanimated', () => require('@/test-utils/reanimated-mock'));
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('react-native-gesture-handler', () => require('@/test-utils/gesture-handler-mock'));
 
 const asset = (uri: string) => ({
   uri,
