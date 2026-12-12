@@ -21,6 +21,14 @@ and verified** — ticking a box requires code + tests, not intent.
       order and real touch interaction. Simulator checks and prop-level
       tests do not cover gesture navigation, screen-reader traversal or
       clipped text at 200 % font scale.
+- [ ] **Ingredient photo quality pass (Phase 2E)** — homogenize the visual
+      quality of the bundled ingredient photographs. Replace weak or
+      unrepresentative shots — the chickpeas, avocado and rice photos in
+      particular — prioritizing recognizable subjects, clean framing and
+      visually consistent backgrounds. Progressively extend photographic
+      coverage across the catalog. Every replacement must keep full
+      provenance: author, source, license, license URL, modifications and
+      attribution in the folder's `CREDITS.json`.
 - [ ] **Extend the custom-font fallback beyond `AppText`** — `FontsProvider`
       currently degrades `AppText` to system fonts when Inter/Lora fail to
       load, but `TextInput` (and any future typography consumer) still
