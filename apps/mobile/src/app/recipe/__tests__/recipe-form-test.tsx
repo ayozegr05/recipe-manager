@@ -1,6 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { lastDragListProps } from '@/test-utils/draglist';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { LOCAL_RECIPES_STORAGE_KEY } from '@/features/recipes/lib/local-recipe-store';
 import type { LocalRecipe } from '@/features/recipes/data/local-recipe';
@@ -380,7 +379,7 @@ describe('RecipeFormScreen — photos', () => {
     expect(screen.queryByTestId('photo-manager-camera')).toBeNull();
   });
 
-  it('reorders thumbnails via the drag result, keeping the designated cover', async () => {
+  it('reorders thumbnails via the long-press drag, keeping the designated cover', async () => {
     mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
     await renderWithProviders(<RecipeFormScreen />);
     await waitFor(() => screen.getByTestId('photo-manager-empty'));
@@ -396,8 +395,39 @@ describe('RecipeFormScreen — photos', () => {
     expect(uri('photo-manager-image-1')).toMatch(/b\.jpg$/);
     // Cover hero = first picked photo.
     expect(coverUri()).toMatch(/a\.jpg$/);
+
+    // Long-press arms the drag; the row's responder then tracks the move
+    // and the release drops the thumb onto its target slot. PanResponder
+    // maintains its own gestureState from touchHistory, so the simulated
+    // move needs a realistic bank entry.
+    await fireEvent(screen.getByTestId('photo-manager-item-0'), 'longPress');
+    const slots = screen.getByTestId('photo-manager-slots');
+    const evt = (x: number, prevX: number, ts: number) =>
+      ({
+        nativeEvent: { touches: [{ pageX: x, pageY: 0 }] },
+        touchHistory: {
+          mostRecentTimeStamp: ts,
+          numberActiveTouches: 1,
+          indexOfSingleActiveTouch: 0,
+          touchBank: [
+            {
+              touchActive: true,
+              currentPageX: x,
+              currentPageY: 0,
+              currentTimeStamp: ts,
+              previousPageX: prevX,
+              previousPageY: 0,
+              previousTimeStamp: ts - 10,
+            },
+          ],
+        },
+      }) as never;
     await act(async () => {
-      lastDragListProps().onReordered(0, 1);
+      slots.props.onMoveShouldSetResponderCapture(evt(10, 0, 10));
+      expect(slots.props.onMoveShouldSetResponder(evt(10, 0, 10))).toBe(true);
+      slots.props.onResponderGrant(evt(10, 0, 10));
+      slots.props.onResponderMove(evt(500, 10, 20));
+      slots.props.onResponderRelease(evt(500, 500, 30));
     });
     expect(uri('photo-manager-image-0')).toMatch(/b\.jpg$/);
     expect(uri('photo-manager-image-1')).toMatch(/a\.jpg$/);

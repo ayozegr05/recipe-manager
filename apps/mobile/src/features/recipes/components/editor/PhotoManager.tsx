@@ -1,7 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useFontsLoaded } from '@/design-system/fonts';
-import { Image, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
-import DragList from 'react-native-draglist';
+import {
+  Image,
+  PanResponder,
+  Pressable,
+  StyleSheet,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 import { GripVertical, ImagePlus, RefreshCw, Star, Trash2 } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
@@ -14,10 +20,10 @@ import {
   spacing,
   states,
 } from '@/design-system/tokens';
-import { AppText, IconButton } from '@/design-system/components';
+import { AppText, IconButton, useKeyboardAvoidance } from '@/design-system/components';
 import { photoFileUri, MAX_RECIPE_PHOTOS } from '../../data/local-recipe';
 import type { DraftPhoto } from '../../lib/recipe-draft';
-import { reorderAccessibility, useLongPressDrag } from './DragHandle';
+import { DRAG_LONG_PRESS_MS, reorderAccessibility } from './DragHandle';
 import { PhotoSourceDialog } from './PhotoSourceDialog';
 
 export interface PhotoManagerProps {
@@ -40,6 +46,20 @@ export interface PhotoManagerProps {
 
 const SLOT_GAP = spacing.sm;
 
+/**
+ * Target slot for a horizontal drop. The dragged thumb is clamped to the
+ * row, so the result is always a valid index — rounding is enough.
+ */
+export function computePhotoDropIndex(
+  fromIndex: number,
+  dx: number,
+  stride: number,
+  total: number,
+): number {
+  const raw = fromIndex + dx / stride;
+  return Math.min(Math.max(Math.round(raw), 0), total - 1);
+}
+
 interface PhotoThumbProps {
   photo: DraftPhoto;
   index: number;
@@ -50,8 +70,9 @@ interface PhotoThumbProps {
   isActive: boolean;
   onSelect: () => void;
   onMove: (direction: -1 | 1) => void;
-  onDragStart: () => void;
-  onDragEnd: () => void;
+  /** Long-press begins the drag; release without moving cancels it. */
+  onLongPress: () => void;
+  onPressOut: () => void;
   testID: string;
 }
 
@@ -70,13 +91,12 @@ function PhotoThumb({
   isActive,
   onSelect,
   onMove,
-  onDragStart,
-  onDragEnd,
+  onLongPress,
+  onPressOut,
   testID,
 }: PhotoThumbProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const drag = useLongPressDrag(onDragStart, onDragEnd);
   const actions = [
     ...(index > 0
       ? [{ name: 'moveLeft', label: t('recipeEditor.moveLeft'), onPerform: () => onMove(-1) }]
@@ -87,7 +107,9 @@ function PhotoThumb({
   ];
   return (
     <Pressable
-      {...drag}
+      delayLongPress={DRAG_LONG_PRESS_MS}
+      onLongPress={onLongPress}
+      onPressOut={onPressOut}
       {...reorderAccessibility(actions)}
       onPress={onSelect}
       accessibilityRole="button"
@@ -162,6 +184,7 @@ export function PhotoManager({
   const { t } = useI18n();
   const { colors } = useTheme();
   const fontsLoaded = useFontsLoaded();
+  const kb = useKeyboardAvoidance();
   const { width: windowWidth } = useWindowDimensions();
   const [sourceOpen, setSourceOpen] = useState(false);
   // Thumbnail width derives from the measured row (window width minus the
@@ -170,6 +193,78 @@ export function PhotoManager({
   const slotWidth = Math.floor((rowWidth - SLOT_GAP * (MAX_RECIPE_PHOTOS - 1)) / MAX_RECIPE_PHOTOS);
   const emptySlots = Array.from({ length: MAX_RECIPE_PHOTOS - photos.length });
   const coverId = coverPhotoId ?? photos[0]?.id;
+
+  // ── Bounded drag-and-drop ──────────────────────────────────────────
+  // react-native-draglist's live horizontal reorder proved unreliable on
+  // device (cells escaping the row, siblings landing off by the
+  // separator width). With at most three thumbnails a dedicated
+  // long-press → pan gesture is simpler and fully clamped: the active
+  // thumb can never leave the row and drops always compute a valid
+  // index. The gap is folded into each cell so slide distances are exact.
+  const stride = slotWidth + SLOT_GAP;
+  const [drag, setDrag] = useState<{ index: number; dx: number } | null>(null);
+  const dragRef = useRef<{ index: number; dx: number } | null>(null);
+  const panActiveRef = useRef(false);
+  const geomRef = useRef({ stride, total: photos.length });
+  geomRef.current = { stride, total: photos.length };
+
+  const beginDrag = (index: number) => {
+    kb?.setScrollLocked(true);
+    dragRef.current = { index, dx: 0 };
+    setDrag({ index, dx: 0 });
+  };
+
+  const finishDrag = () => {
+    const d = dragRef.current;
+    panActiveRef.current = false;
+    if (d) {
+      const target = computePhotoDropIndex(
+        d.index,
+        d.dx,
+        geomRef.current.stride,
+        geomRef.current.total,
+      );
+      if (target !== d.index) onReorder(d.index, target);
+    }
+    dragRef.current = null;
+    setDrag(null);
+    kb?.setScrollLocked(false);
+  };
+  const finishDragRef = useRef(finishDrag);
+  finishDragRef.current = finishDrag;
+
+  const panResponder = useRef(
+    PanResponder.create({
+      // Moves only become a drag after a long-press armed one — taps,
+      // selects and scroll swipes stay free. shouldSet also marks the
+      // pan active BEFORE the thumb's onPressOut fires on the steal.
+      onMoveShouldSetPanResponder: (_e, g) => {
+        if (dragRef.current != null && Math.abs(g.dx) > 4) {
+          panActiveRef.current = true;
+          return true;
+        }
+        return false;
+      },
+      onPanResponderGrant: () => {
+        panActiveRef.current = true;
+      },
+      onPanResponderMove: (_e, g) => {
+        const d = dragRef.current;
+        if (!d) return;
+        const { stride: s, total } = geomRef.current;
+        // Clamp: the thumb's leading/trailing edge never leaves the row.
+        const dx = Math.min(Math.max(g.dx, -d.index * s), (total - 1 - d.index) * s);
+        dragRef.current = { index: d.index, dx };
+        setDrag({ index: d.index, dx });
+      },
+      onPanResponderRelease: () => finishDragRef.current(),
+      onPanResponderTerminate: () => finishDragRef.current(),
+      onPanResponderTerminationRequest: () => false,
+    }),
+  ).current;
+
+  const targetIndex =
+    drag == null ? -1 : computePhotoDropIndex(drag.index, drag.dx, stride, photos.length);
   const coverPhoto = photos.find((p) => p.id === coverId) ?? photos[0];
 
   // The action bar targets the selected thumbnail; it follows the cover
@@ -263,42 +358,51 @@ export function PhotoManager({
           <View
             style={styles.slots}
             onLayout={(e) => setRowWidth(e.nativeEvent.layout.width)}
+            {...panResponder.panHandlers}
             testID={`${testID}-slots`}
           >
-            <DragList
-              horizontal
-              scrollEnabled={false}
-              data={photos}
-              keyExtractor={(photo) => photo.id}
-              onReordered={onReorder}
-              containerStyle={{
-                width: photos.length * slotWidth + (photos.length - 1) * SLOT_GAP,
-                flexGrow: 0,
-              }}
-              renderItem={({ item, index, isActive, onDragStart, onDragEnd }) => (
-                // No ItemSeparatorComponent: separators are invisible to
-                // draglist's cell measurements, which skews slide targets
-                // and makes thumbnails overlap mid-drag. The gap folds
-                // into the cell so its measured extent equals the real
-                // distance between positions.
-                <View style={{ width: slotWidth + (index < photos.length - 1 ? SLOT_GAP : 0) }}>
+            {photos.map((photo, index) => {
+              const isDragging = drag?.index === index;
+              let offset = 0;
+              if (drag != null) {
+                if (isDragging) {
+                  offset = drag.dx;
+                } else if (index > drag.index && index <= targetIndex) {
+                  offset = -stride; // make room on the drop side
+                } else if (index >= targetIndex && index < drag.index) {
+                  offset = stride;
+                }
+              }
+              return (
+                <View
+                  key={photo.id}
+                  style={{
+                    width: slotWidth + (index < photos.length - 1 ? SLOT_GAP : 0),
+                    transform: [{ translateX: offset }],
+                    zIndex: isDragging ? 10 : 0,
+                  }}
+                >
                   <PhotoThumb
-                    photo={item}
+                    photo={photo}
                     index={index}
                     total={photos.length}
                     width={slotWidth}
-                    isCover={item.id === coverId}
-                    isSelected={item.id === selectedId}
-                    isActive={isActive}
-                    onSelect={() => setSelectedId(item.id)}
-                    onMove={(direction) => onMove(item.id, direction)}
-                    onDragStart={onDragStart}
-                    onDragEnd={onDragEnd}
+                    isCover={photo.id === coverId}
+                    isSelected={photo.id === selectedId}
+                    isActive={isDragging}
+                    onSelect={() => setSelectedId(photo.id)}
+                    onMove={(direction) => onMove(photo.id, direction)}
+                    onLongPress={() => beginDrag(index)}
+                    // When the pan responder stole the move this release
+                    // is only a cancel — the real end comes from release.
+                    onPressOut={() => {
+                      if (!panActiveRef.current) finishDrag();
+                    }}
                     testID={`${testID}-item-${index}`}
                   />
                 </View>
-              )}
-            />
+              );
+            })}
             {emptySlots.map((_, k) => {
               const index = photos.length + k;
               return (

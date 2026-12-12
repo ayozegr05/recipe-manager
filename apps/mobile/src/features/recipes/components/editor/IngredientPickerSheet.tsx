@@ -63,6 +63,8 @@ const FRACTION_LABELS: Record<(typeof QUICK_FRACTIONS)[number], string> = {
 /** Side-by-side quantity/unit needs width and a non-enlarged font scale. */
 const TWO_COLUMN_MIN_WIDTH = 360;
 const TWO_COLUMN_MAX_FONT_SCALE = 1.3;
+/** Header + submit button + paddings+safe area around the fields area. */
+const SHEET_CHROME_ESTIMATE = 210;
 
 /**
  * Bottom sheet to add or edit an ingredient, in two states:
@@ -85,8 +87,13 @@ export function IngredientPickerSheet({
 }: IngredientPickerSheetProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const { width, fontScale } = useWindowDimensions();
+  const { width, height: windowHeight, fontScale } = useWindowDimensions();
   const twoColumns = width >= TWO_COLUMN_MIN_WIDTH && fontScale <= TWO_COLUMN_MAX_FONT_SCALE;
+  // Yoga cannot reliably measure a ScrollView's intrinsic height inside
+  // a hug-to-content sheet, so the fields height is measured from the
+  // content itself and applied explicitly (capped by the sheet's 85%).
+  const [fieldsHeight, setFieldsHeight] = useState<number | null>(null);
+  const fieldsMax = Math.max(240, windowHeight * 0.85 - SHEET_CHROME_ESTIMATE);
 
   const [mode, setMode] = useState<'pick' | 'details'>(initial ? 'details' : 'pick');
   const [query, setQuery] = useState('');
@@ -307,8 +314,12 @@ export function IngredientPickerSheet({
                 </View>
 
                 <KeyboardScrollView
-                  viewportStyle={styles.scroll}
+                  viewportStyle={[
+                    styles.scroll,
+                    fieldsHeight != null ? { height: Math.min(fieldsHeight, fieldsMax) } : null,
+                  ]}
                   contentContainerStyle={styles.fields}
+                  onContentSizeChange={(_w, h) => setFieldsHeight(h)}
                   testID={`${testID}-fields`}
                 >
                   {customMode ? (
