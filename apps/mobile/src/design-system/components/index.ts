@@ -6,6 +6,7 @@ export { SearchInput, type SearchInputProps } from './SearchInput';
 export { Card, type CardProps } from './Card';
 export { Chip, type ChipProps } from './Chip';
 export { Badge, type BadgeProps } from './Badge';
+export { ProgressBar, type ProgressBarProps } from './ProgressBar';
 export { Screen, type ScreenProps } from './Screen';
 export { Divider, type DividerProps } from './Divider';
 export { LoadingState, EmptyState, ErrorState } from './states';

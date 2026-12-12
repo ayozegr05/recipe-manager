@@ -21,6 +21,23 @@ and verified** — ticking a box requires code + tests, not intent.
       order and real touch interaction. Simulator checks and prop-level
       tests do not cover gesture navigation, screen-reader traversal or
       clipped text at 200 % font scale.
+- [ ] **Ingredient photo quality pass (Phase 2E)** — homogenize the visual
+      quality of the bundled ingredient photographs. Replace weak or
+      unrepresentative shots — the chickpeas, avocado and rice photos in
+      particular — prioritizing recognizable subjects, clean framing and
+      visually consistent backgrounds. Progressively extend photographic
+      coverage across the catalog. Every replacement must keep full
+      provenance: author, source, license, license URL, modifications and
+      attribution in the folder's `CREDITS.json`.
+- [ ] **TalkBack coverage for ingredient rows (Phase 2E)** — verify on a
+      real device that each prepared-ingredient row announces its name,
+      quantity, preparation note and checked/prepared state in the right
+      order. The three-line layout plus drawn strikethrough must not
+      fragment or drop announcements.
+- [ ] **Verify unknown-authorship image credits (Phase 2E)** — audit
+      `assets/demo/ingredients/CREDITS.json` (and the recipes registry)
+      for entries whose author or provenance cannot be confirmed, and
+      replace those images when attribution cannot be verified.
 - [ ] **Extend the custom-font fallback beyond `AppText`** — `FontsProvider`
       currently degrades `AppText` to system fonts when Inter/Lora fail to
       load, but `TextInput` (and any future typography consumer) still
@@ -115,6 +132,30 @@ and verified** — ticking a box requires code + tests, not intent.
       user-authored and imported recipe content must not be tied to the
       application's display language; store content language separately
       so a Spanish user can keep recipes in English and vice versa.
+- [ ] **User-preferred serving count (Phase 5)** — optionally scale
+      recipes to a preferred number of servings on opening, while
+      preserving their original serving count and base quantities.
+- [ ] **Favorites hydration failure must not clobber persisted data
+      (Phase 4 persistence)** — a failed or timed-out favorites read
+      currently resolves to an empty set; once `isReady` flips, the
+      persist effect would write that empty state over previously
+      stored favorites. Real persistence must distinguish "no stored
+      data" from "read failed" and skip writes after a failed hydration.
+- [ ] **Ordering of concurrent persistence writes (Phase 4
+      persistence)** — verify ordering and final-state consistency when
+      multiple asynchronous favorites writes are outstanding (rapid
+      toggles under real storage latency); writes must settle to the
+      latest in-memory state, not resolve out of order.
+- [ ] **Validate ingredient model field combinations (Phase 2D/4)** —
+      when editable recipes land, explicitly validate the ingredient
+      entry contract (catalog ref vs `customName`, numeric `quantity` +
+      `unit` vs `toTaste`, optional `note`) so malformed combinations
+      are rejected instead of degrading silently in the UI.
+- [ ] **Decide and document cooking-session persistence (Phase 4)** —
+      the detail screen's servings/prepared/done state is intentionally
+      in-memory in Phase 2C. Decide whether it should survive app
+      restarts or recipe switching, and document the choice. This is
+      independent of the two favorites-persistence items above.
 
 ## Phase 6 — Social import
 
@@ -180,11 +221,13 @@ and verified** — ticking a box requires code + tests, not intent.
       follow-ups**: npm audit state, Dependabot backlog, residual
       advisories, and override debt.
 - [ ] **Surface demo photo attribution in-app before public
-      distribution** — `assets/demo/recipes/CREDITS.json` records
-      author, source, license + link and modifications per photo. CC BY /
-      CC BY-SA assets require visible attribution (author, license,
-      license link) — e.g. a credits entry under Settings — and BY-SA
-      derivatives (the resized bundles) remain under their same license.
-      Remove or replace if the demo dataset is dropped before release.
+      distribution** — `assets/demo/recipes/CREDITS.json` and
+      `assets/demo/ingredients/CREDITS.json` record author, source,
+      license + link and modifications per photo. CC BY / CC BY-SA
+      assets require visible attribution (author, license, license
+      link) — e.g. a credits entry under Settings — and BY-SA
+      derivatives (the resized bundles) remain under their same
+      license. Remove or replace if the demo dataset is dropped before
+      release.
 - [ ] **Gate:** no unresolved critical or high-severity issues may remain
       before public distribution.
