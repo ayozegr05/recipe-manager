@@ -43,12 +43,15 @@ export function RecipeDetailView({
 
   return (
     <>
-      <RecipePhotoCarousel
-        sources={sources}
-        aspectRatio={HERO_ASPECT}
-        borderRadius={radii.lg}
-        testID="detail-image"
-      />
+      {/* 12 dp of air between the header divider and the hero photo. */}
+      <View style={styles.hero}>
+        <RecipePhotoCarousel
+          sources={sources}
+          aspectRatio={HERO_ASPECT}
+          borderRadius={radii.lg}
+          testID="detail-image"
+        />
+      </View>
       <View style={styles.body}>
         <Badge label={t(CATEGORY_LABEL_KEYS[recipe.categoryId])} variant="accent" />
         <AppText variant="display" testID="detail-title">
@@ -88,5 +91,6 @@ export function RecipeDetailView({
 }
 
 const styles = StyleSheet.create({
+  hero: { marginTop: spacing.md },
   body: { marginTop: spacing.lg, gap: spacing.lg, paddingBottom: spacing.xl },
 });

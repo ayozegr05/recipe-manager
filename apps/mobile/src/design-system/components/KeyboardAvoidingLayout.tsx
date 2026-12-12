@@ -117,8 +117,11 @@ export interface KeyboardAvoidingLayoutProps extends PropsWithChildren {
  * real window geometry (so it works with edge-to-edge Android windows
  * that no longer resize, and does nothing extra when the window does
  * resize), padding the bottom of the container so pinned footers and the
- * scroll surface stay above the keyboard. `reveal` then scrolls the
- * focused input into the visible region — no device-specific offsets.
+ * scroll surface stay above the keyboard. A constant spacing.md gutter
+ * keeps bottom chrome (nav rows, pinned add bars, sheet buttons) clear
+ * of the system navigation area — one place for every screen on the
+ * layout. `reveal` then scrolls the focused input into the visible
+ * region — no device-specific offsets.
  */
 export function KeyboardAvoidingLayout({ children, style }: KeyboardAvoidingLayoutProps) {
   const containerRef = useRef<HostInstance>(null);
@@ -180,7 +183,7 @@ export function KeyboardAvoidingLayout({ children, style }: KeyboardAvoidingLayo
       <View
         ref={containerRef}
         collapsable={false}
-        style={[styles.container, { paddingBottom: overlap }, style]}
+        style={[styles.container, { paddingBottom: overlap + spacing.md }, style]}
       >
         {children}
       </View>
