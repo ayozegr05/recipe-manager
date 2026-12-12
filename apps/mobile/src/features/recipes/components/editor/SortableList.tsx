@@ -349,7 +349,11 @@ export function SortableList<T>({
       tops,
       heights,
       i,
-      shared.gestureDy.value + (shared.scroll.value - shared.scroll0.value),
+      // Compensate with the COMMANDED offset, not the reported one:
+      // scrollTo commands and this transform land in the same vsync,
+      // while the reported offset always trails by one frame — mixing
+      // the two renders the row `speed` px off and visibly stutters.
+      shared.gestureDy.value + (shared.scrollCmd.value - shared.scroll0.value),
     );
     shared.translate.value = translate;
     const next = computeDropIndex(tops, heights, i, translate);
@@ -368,6 +372,12 @@ export function SortableList<T>({
   const scrollHandler = useAnimatedScrollHandler((e) => {
     'worklet';
     shared.scroll.value = e.contentOffset.y;
+    // Resync safeguard: if the painted offset ever diverges far from
+    // what was commanded (native clamp, dropped command), adopt the
+    // real value — otherwise the row would drift away from the finger.
+    if (shared.active.value && Math.abs(e.contentOffset.y - shared.scrollCmd.value) > 24) {
+      shared.scrollCmd.value = e.contentOffset.y;
+    }
   });
 
   // Auto-scroll ticks on the UI thread, once per frame while the pan is
@@ -382,11 +392,11 @@ export function SortableList<T>({
     );
     if (speed === 0) return;
     const next = clampScrollY(
-      shared.scroll.value + speed,
+      shared.scrollCmd.value + speed,
       shared.contentHeight.value,
       shared.wrapHeight.value,
     );
-    if (next === shared.scroll.value) return;
+    if (next === shared.scrollCmd.value) return;
     shared.scrollCmd.value = next;
     scrollTo(scrollRef, 0, next, false);
     applyDragPosition();
@@ -514,7 +524,7 @@ export function SortableList<T>({
       'worklet';
       shared.active.value = true;
       // Freshest possible scroll origin — measured at activation, not arm.
-      shared.scroll0.value = shared.scroll.value;
+      shared.scroll0.value = shared.scrollCmd.value;
     },
     onUpdate: (e) => {
       'worklet';
