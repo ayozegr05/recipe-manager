@@ -122,6 +122,7 @@ export const es: Messages = {
   'recipeEditor.addPhotosHint': 'Hasta %{max} imágenes por receta',
   'recipeEditor.photoDenied':
     'Permiso denegado — actívalo en los ajustes del sistema para añadir fotos.',
+  'recipeEditor.photoError': 'No se pudo añadir la foto — inténtalo de nuevo.',
   'recipeEditor.setCover': 'Marcar como portada',
   'recipeEditor.isCover': 'Foto de portada',
   'recipeEditor.removePhoto': 'Eliminar foto',

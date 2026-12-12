@@ -34,6 +34,9 @@ export const RECIPE_PHOTOS_DIR = 'recipe-photos';
 
 export const MAX_RECIPE_PHOTOS = 3;
 
+/** Upper bound for prep/cook minutes — shared with the form's validation. */
+export const RECIPE_MAX_MINUTES = 24 * 60;
+
 export interface LocalRecipePhoto {
   /** Stable photo id within the recipe. */
   id: string;
@@ -100,8 +103,28 @@ const UNITS = new Set<string>(MEASUREMENT_UNITS);
 const DIFFICULTIES = new Set<string>(RECIPE_DIFFICULTIES);
 const CATEGORIES = new Set<string>(RECIPE_CATEGORIES);
 
+/** Serving bounds — identical to the editor's (see lib/quantity). */
+const MIN_STORED_SERVINGS = 1;
+const MAX_STORED_SERVINGS = 12;
+
+/** Only file names this app itself produces are accepted. */
+const STORED_PHOTO_FILE_NAME =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/i;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPositiveInt(value: unknown, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max;
+}
+
+function isValidIsoDate(value: unknown): value is string {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value));
+}
+
+function hasUniqueIds(items: { id: string }[]): boolean {
+  return new Set(items.map((item) => item.id)).size === items.length;
 }
 
 function isValidIngredient(value: unknown): value is RecipeIngredient {
@@ -111,6 +134,7 @@ function isValidIngredient(value: unknown): value is RecipeIngredient {
   const hasCustomName = typeof value.customName === 'string' && value.customName.trim() !== '';
   // Exactly one of catalog ref / custom name.
   if (hasCatalogRef === hasCustomName) return false;
+  if (value.toTaste != null && typeof value.toTaste !== 'boolean') return false;
   const hasQuantity = typeof value.quantity === 'number';
   const hasUnit = typeof value.unit === 'string' && UNITS.has(value.unit);
   const toTaste = value.toTaste === true;
@@ -141,7 +165,7 @@ function isValidPhoto(value: unknown): value is LocalRecipePhoto {
     typeof value.id === 'string' &&
     value.id !== '' &&
     typeof value.fileName === 'string' &&
-    /^[\w.-]+$/.test(value.fileName)
+    STORED_PHOTO_FILE_NAME.test(value.fileName)
   );
 }
 
@@ -156,30 +180,32 @@ export function validateStoredRecipe(value: unknown): LocalRecipe | null {
     (value.description != null && typeof value.description !== 'string') ||
     typeof value.categoryId !== 'string' ||
     !CATEGORIES.has(value.categoryId) ||
-    typeof value.prepMinutes !== 'number' ||
-    !Number.isFinite(value.prepMinutes) ||
-    value.prepMinutes < 0 ||
-    (value.cookMinutes != null &&
-      (typeof value.cookMinutes !== 'number' ||
-        !Number.isFinite(value.cookMinutes) ||
-        value.cookMinutes < 0)) ||
+    !isPositiveInt(value.prepMinutes, RECIPE_MAX_MINUTES) ||
+    (value.cookMinutes != null && !isPositiveInt(value.cookMinutes, RECIPE_MAX_MINUTES)) ||
     typeof value.minutes !== 'number' ||
     !Number.isFinite(value.minutes) ||
+    // Stored totals must be consistent with their parts.
+    value.minutes !== value.prepMinutes + ((value.cookMinutes as number | undefined) ?? 0) ||
     typeof value.difficulty !== 'string' ||
     !DIFFICULTIES.has(value.difficulty) ||
-    typeof value.servings !== 'number' ||
-    !Number.isFinite(value.servings) ||
-    value.servings < 1 ||
+    !isPositiveInt(value.servings, MAX_STORED_SERVINGS) ||
+    (value.servings as number) < MIN_STORED_SERVINGS ||
     !Array.isArray(value.photos) ||
     value.photos.length > MAX_RECIPE_PHOTOS ||
     !value.photos.every(isValidPhoto) ||
+    !hasUniqueIds(value.photos as LocalRecipePhoto[]) ||
+    !Array.isArray(value.tags) ||
+    !value.tags.every((tag) => typeof tag === 'string') ||
     !Array.isArray(value.ingredients) ||
+    value.ingredients.length === 0 ||
     !value.ingredients.every(isValidIngredient) ||
+    !hasUniqueIds(value.ingredients as RecipeIngredient[]) ||
     !Array.isArray(value.steps) ||
     value.steps.length === 0 ||
     !value.steps.every(isValidStep) ||
-    typeof value.createdAt !== 'string' ||
-    typeof value.updatedAt !== 'string'
+    !hasUniqueIds(value.steps as RecipeStep[]) ||
+    !isValidIsoDate(value.createdAt) ||
+    !isValidIsoDate(value.updatedAt)
   ) {
     return null;
   }

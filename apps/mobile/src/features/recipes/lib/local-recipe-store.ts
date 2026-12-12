@@ -10,14 +10,17 @@ import { validateStoredRecipe, type LocalRecipe } from '../data/local-recipe';
  *  - Versioned payload (`{version, recipes}`) so future migrations can
  *    transform or reject older formats.
  *  - Hydration distinguishes 'empty' (nothing stored — writes allowed),
- *    'corrupt' (a payload exists but fails validation) and 'error' (the
- *    read itself failed/timed out). Only 'empty'/'ready' permit writes:
- *    a failed hydration must never clobber persisted data.
+ *    'ready', 'corrupt' (a payload exists but fails validation),
+ *    'timeout' (the read never settled) and 'error' (the read threw).
+ *    Only 'empty'/'ready' permit writes: a failed hydration must never
+ *    clobber persisted data.
  *  - Writes are serialized through a promise queue — rapid consecutive
  *    saves settle in order and the persisted file always matches the
  *    final in-memory state.
- *  - `save` performs a read-modify-write over the in-memory cache —
- *    no duplicate ids, last write wins per recipe.
+ *  - `save` persists a candidate snapshot and only commits it to the
+ *    in-memory cache AFTER the write succeeds — a failed save never
+ *    contaminates the data handed to later writes. The queue itself
+ *    stays alive across errors.
  *
  * Migration path (Phase 4): swap this AsyncStorage implementation for an
  * API-backed `RecipeStore`; the provider contract and storage semantics
@@ -32,7 +35,7 @@ const LOAD_TIMEOUT_MS = 2_000;
 export type HydrationResult =
   | { status: 'empty'; recipes: LocalRecipe[] }
   | { status: 'ready'; recipes: LocalRecipe[] }
-  | { status: 'corrupt' | 'error'; recipes: [] };
+  | { status: 'timeout' | 'corrupt' | 'error'; recipes: [] };
 
 export interface RecipeStore {
   hydrate(): Promise<HydrationResult>;
@@ -60,6 +63,12 @@ interface StoredFile {
   recipes: unknown[];
 }
 
+/**
+ * Sentinel for a timed-out read — deliberately NOT null, so a hung
+ * AsyncStorage call can never masquerade as "nothing stored".
+ */
+const LOAD_TIMEOUT = Symbol('load-timeout');
+
 export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): RecipeStore {
   let hydrated = false;
   let writeAllowed = false;
@@ -67,22 +76,33 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
   // Serializes every mutation — ordering guaranteed under concurrency.
   let queue: Promise<void> = Promise.resolve();
 
-  async function persist(): Promise<void> {
-    const payload: StoredFile = { version: STORAGE_VERSION, recipes: cache };
+  async function persist(recipes: LocalRecipe[]): Promise<void> {
+    const payload: StoredFile = { version: STORAGE_VERSION, recipes };
     await storage.setItem(LOCAL_RECIPES_STORAGE_KEY, JSON.stringify(payload));
   }
 
   return {
     async hydrate() {
-      let raw: string | null;
+      let raw: string | null | typeof LOAD_TIMEOUT;
       try {
-        raw = await withTimeout(storage.getItem(LOCAL_RECIPES_STORAGE_KEY), LOAD_TIMEOUT_MS, null);
+        raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
+          storage.getItem(LOCAL_RECIPES_STORAGE_KEY),
+          LOAD_TIMEOUT_MS,
+          LOAD_TIMEOUT,
+        );
       } catch {
         hydrated = true;
         writeAllowed = false;
         return { status: 'error', recipes: [] };
       }
       hydrated = true;
+      if (raw === LOAD_TIMEOUT) {
+        // The abandoned read may still settle — nothing subscribes to
+        // it, so a late resolution can neither touch the cache nor flip
+        // write access. Writes stay refused: storage state is unknown.
+        writeAllowed = false;
+        return { status: 'timeout', recipes: [] };
+      }
       if (raw == null) {
         writeAllowed = true;
         cache = [];
@@ -95,7 +115,9 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           parsed === null ||
           parsed.version !== STORAGE_VERSION ||
           !Array.isArray(parsed.recipes) ||
-          !parsed.recipes.every((r) => validateStoredRecipe(r) !== null)
+          !parsed.recipes.every((r) => validateStoredRecipe(r) !== null) ||
+          // Duplicate recipe ids would silently overwrite each other.
+          new Set(parsed.recipes.map((r) => (r as LocalRecipe).id)).size !== parsed.recipes.length
         ) {
           writeAllowed = false;
           return { status: 'corrupt', recipes: [] };
@@ -127,12 +149,15 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       }
       const run = queue.then(async () => {
         const index = cache.findIndex((r) => r.id === recipe.id);
-        if (index === -1) {
-          cache = [...cache, recipe];
-        } else {
-          cache = cache.map((r) => (r.id === recipe.id ? recipe : r));
-        }
-        await persist();
+        // Candidate snapshot: the committed cache is replaced only AFTER
+        // persistence succeeds, so a failed write can never contaminate
+        // the base of later saves. An ambiguous failure (error raised
+        // after bytes landed) is superseded by the next successful
+        // persist — the file is always a full snapshot, never an append.
+        const candidate =
+          index === -1 ? [...cache, recipe] : cache.map((r) => (r.id === recipe.id ? recipe : r));
+        await persist(candidate);
+        cache = candidate;
       });
       // Keep the queue alive after failures: swallow for the chain,
       // surface the real error to this caller only.

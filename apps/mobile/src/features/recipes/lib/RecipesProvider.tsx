@@ -15,6 +15,7 @@ import {
   type HydrationResult,
   type RecipeStore,
 } from './local-recipe-store';
+import { cleanupOrphanPhotos } from './recipe-photos';
 
 /**
  * Unified recipe collection — bundled demo recipes (read-only) plus the
@@ -55,6 +56,15 @@ export function RecipesProvider({
       if (cancelled) return;
       setStatus(result.status);
       setLocalRecipes(result.recipes);
+      // Orphan cleanup runs only on a CLEAN hydration — never after
+      // error/corrupt/timeout, where the keep-set cannot reflect
+      // committed data. Safe against drafts: the form waits for
+      // status !== 'loading' before starting one, so no draft (and its
+      // staged photo files) can exist while this runs.
+      if (result.status === 'ready' || result.status === 'empty') {
+        const keep = new Set(result.recipes.flatMap((r) => r.photos.map((p) => p.fileName)));
+        cleanupOrphanPhotos(keep);
+      }
     });
     return () => {
       cancelled = true;

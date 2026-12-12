@@ -89,6 +89,101 @@ describe('local-recipe-store', () => {
     expect(storage.setItem).not.toHaveBeenCalled();
   });
 
+  it('treats a read timeout as a failure — writes refused, data intact', async () => {
+    jest.useFakeTimers();
+    try {
+      const stored = JSON.stringify({ version: STORAGE_VERSION, recipes: [validRecipe()] });
+      const storage = fakeStorage(stored);
+      storage.getItem.mockImplementation(() => new Promise(() => {})); // never settles
+      const store = createLocalRecipeStore(storage);
+      const hydration = store.hydrate();
+      await jest.advanceTimersByTimeAsync(2_100);
+      const result = await hydration;
+      expect(result.status).toBe('timeout');
+      // A timeout must NEVER enable writes or touch persisted data.
+      await expect(store.save(validRecipe('local-b'))).rejects.toThrow('hydration failed');
+      expect(storage.setItem).not.toHaveBeenCalled();
+      expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBe(stored);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a late read resolution cannot flip the post-timeout state', async () => {
+    jest.useFakeTimers();
+    try {
+      const stored = JSON.stringify({ version: STORAGE_VERSION, recipes: [validRecipe()] });
+      let resolveRead: ((value: string | null) => void) | undefined;
+      const storage = fakeStorage(stored);
+      storage.getItem.mockImplementation(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveRead = resolve;
+          }),
+      );
+      const store = createLocalRecipeStore(storage);
+      const hydration = store.hydrate();
+      await jest.advanceTimersByTimeAsync(2_100);
+      expect((await hydration).status).toBe('timeout');
+      // The abandoned read settles late — nothing subscribes to it, so
+      // the store stays in its timeout state and writes stay refused.
+      resolveRead?.(stored);
+      await jest.advanceTimersByTimeAsync(0);
+      await expect(store.save(validRecipe('local-b'))).rejects.toThrow();
+      expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBe(stored);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('rejects a file with duplicate recipe ids as corrupt', async () => {
+    const a = validRecipe('local-dup');
+    const payload = JSON.stringify({ version: STORAGE_VERSION, recipes: [a, { ...a }] });
+    const storage = fakeStorage(payload);
+    const store = createLocalRecipeStore(storage);
+    expect((await store.hydrate()).status).toBe('corrupt');
+    await expect(store.save(validRecipe('local-b'))).rejects.toThrow();
+    expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBe(payload);
+  });
+
+  it('a failed save does not leak into the committed cache or later writes', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    storage.setItem.mockRejectedValueOnce(new Error('disk full'));
+    await expect(store.save(validRecipe('local-bad'))).rejects.toThrow('disk full');
+    // The failed recipe was never committed — a later successful write
+    // persists a snapshot that does not contain it.
+    await store.save(validRecipe('local-good'));
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes.map((r: LocalRecipe) => r.id)).toEqual(['local-good']);
+  });
+
+  it('keeps the queue alive across a failed write — retry then succeed', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    storage.setItem.mockRejectedValueOnce(new Error('transient'));
+    await expect(store.save(validRecipe('local-a'))).rejects.toThrow('transient');
+    // Same recipe retried — the queue recovered and commits cleanly.
+    await expect(store.save(validRecipe('local-a'))).resolves.toMatchObject({ id: 'local-a' });
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(1);
+  });
+
+  it('a failed edit leaves the previously committed record untouched', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    storage.setItem.mockRejectedValueOnce(new Error('io'));
+    await expect(store.save({ ...validRecipe('local-a'), title: 'Edit rota' })).rejects.toThrow(
+      'io',
+    );
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes[0].title).toBe('Mi receta'); // committed version
+  });
+
   it('rejects saves before hydration', async () => {
     const store = createLocalRecipeStore(fakeStorage());
     await expect(store.save(validRecipe())).rejects.toThrow('before hydrate');

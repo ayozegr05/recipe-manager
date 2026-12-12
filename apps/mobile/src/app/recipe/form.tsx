@@ -71,8 +71,15 @@ export default function RecipeFormScreen() {
   const { t, locale } = useI18n();
   const { id } = useLocalSearchParams<{ id?: string }>();
   const { getRecipe, saveLocalRecipe, status } = useRecipes();
-  const { draft, sourceRecipe, startNewDraft, startEditDraft, updateDraft, clearDraft } =
-    useRecipeDraft();
+  const {
+    draft,
+    sourceRecipe,
+    startNewDraft,
+    startEditDraft,
+    updateDraft,
+    clearDraft,
+    getDraftSession,
+  } = useRecipeDraft();
 
   const [step, setStep] = useState(0);
   // Errors are always derived from the live draft, but only the keys the
@@ -86,6 +93,11 @@ export default function RecipeFormScreen() {
   // The form initializes once per editing session — returning from the
   // preview must not reset the draft.
   const initializedFor = useRef<string | null>(null);
+  // Synchronous re-entry guards — React state lags a frame, refs do not.
+  const savingRef = useRef(false);
+  const photoBusyRef = useRef(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
 
   useFocusEffect(
     useCallback(() => {
@@ -114,8 +126,14 @@ export default function RecipeFormScreen() {
         text: t('recipeEditor.discard.confirm'),
         style: 'destructive',
         onPress: () => {
+          // A write or photo pipeline in flight owns the draft — the
+          // discard is refused so a late resolution can't land on a
+          // cleared (or foreign) editing session.
+          if (savingRef.current || photoBusyRef.current) return;
           // Cancel cleans only NEW photo files never referenced elsewhere.
-          draft?.photos.filter((p) => p.isNew).forEach((p) => deletePhotoFile(p.fileName));
+          draftRef.current?.photos
+            .filter((p) => p.isNew)
+            .forEach((p) => deletePhotoFile(p.fileName));
           clearDraft();
           navigation.dispatch(data.action);
         },
@@ -155,28 +173,70 @@ export default function RecipeFormScreen() {
 
   const goBack = () => setStep(Math.max(0, step - 1));
 
-  const ingest = async (outcome: Awaited<ReturnType<typeof pickPhotosFromGallery>>) => {
+  /**
+   * Runs one photo pipeline at a time (synchronous guard) and folds its
+   * outcome into the draft. `ingest` commits nothing on failure: files
+   * written during a failed/partial batch are deleted, and a resolution
+   * landing after the draft was discarded or replaced is dropped.
+   */
+  const ingest = async (
+    outcome: Awaited<ReturnType<typeof pickPhotosFromGallery>>,
+    session: number,
+  ) => {
     if (outcome.kind === 'denied') {
       setPhotoNotice('recipeEditor.photoDenied');
       return;
     }
+    if (outcome.kind === 'error') {
+      setPhotoNotice('recipeEditor.photoError');
+      return;
+    }
     if (outcome.kind !== 'assets') return;
-    setPhotosBusy(true);
-    setPhotoNotice(null);
+    // Files created by THIS attempt — removed wholesale if the batch
+    // fails partway or the draft session moved on meanwhile.
+    const created: string[] = [];
     try {
       const slots = MAX_RECIPE_PHOTOS - draft.photos.length;
-      const added = [];
       for (const asset of outcome.assets.slice(0, slots)) {
-        const fileName = await persistPickedPhoto(asset);
-        added.push({ id: createId(), fileName, isNew: true });
+        created.push(await persistPickedPhoto(asset));
       }
+      const current = draftRef.current;
+      if (getDraftSession() !== session || current == null) {
+        created.forEach(deletePhotoFile);
+        return;
+      }
+      // Re-check room against the live draft — photos may have changed
+      // while the pipeline ran (e.g. a removal).
+      const room = MAX_RECIPE_PHOTOS - current.photos.length;
+      const added = created.slice(0, room).map((fileName) => ({
+        id: createId(),
+        fileName,
+        isNew: true,
+      }));
+      created.slice(room).forEach(deletePhotoFile);
       if (added.length > 0) {
-        const photos = [...draft.photos, ...added];
-        updateDraft({ photos, coverPhotoId: draft.coverPhotoId ?? photos[0]?.id ?? null });
+        const photos = [...current.photos, ...added];
+        updateDraft({ photos, coverPhotoId: current.coverPhotoId ?? photos[0]?.id ?? null });
       }
-    } finally {
-      setPhotosBusy(false);
+    } catch {
+      created.forEach(deletePhotoFile);
+      setPhotoNotice('recipeEditor.photoError');
     }
+  };
+
+  const runPhotoOp = (op: () => ReturnType<typeof pickPhotosFromGallery>) => {
+    if (photoBusyRef.current) return; // one pipeline at a time
+    photoBusyRef.current = true;
+    setPhotosBusy(true);
+    setPhotoNotice(null);
+    const session = getDraftSession();
+    op()
+      .then((outcome) => ingest(outcome, session))
+      .catch(() => setPhotoNotice('recipeEditor.photoError'))
+      .finally(() => {
+        photoBusyRef.current = false;
+        setPhotosBusy(false);
+      });
   };
 
   const reorderPhotos = (from: number, to: number) => {
@@ -200,17 +260,37 @@ export default function RecipeFormScreen() {
   };
 
   const replacePhoto = async (photoId: string) => {
-    const outcome = await pickPhotosFromGallery(1);
-    if (outcome.kind === 'denied') {
-      setPhotoNotice('recipeEditor.photoDenied');
-      return;
-    }
-    if (outcome.kind !== 'assets' || outcome.assets.length === 0) return;
+    if (photoBusyRef.current) return;
+    photoBusyRef.current = true;
     setPhotosBusy(true);
     setPhotoNotice(null);
+    const session = getDraftSession();
     try {
-      const fileName = await persistPickedPhoto(outcome.assets[0]!);
-      const photos = draft.photos.map((p) => {
+      const outcome = await pickPhotosFromGallery(1);
+      if (outcome.kind === 'denied') {
+        setPhotoNotice('recipeEditor.photoDenied');
+        return;
+      }
+      if (outcome.kind === 'error') {
+        setPhotoNotice('recipeEditor.photoError');
+        return;
+      }
+      if (outcome.kind !== 'assets' || outcome.assets.length === 0) return;
+      let fileName: string;
+      try {
+        fileName = await persistPickedPhoto(outcome.assets[0]!);
+      } catch {
+        // Old photo stays exactly where it was — nothing swapped.
+        setPhotoNotice('recipeEditor.photoError');
+        return;
+      }
+      const current = draftRef.current;
+      if (getDraftSession() !== session || current == null) {
+        // Stale resolution — the brand-new file is unreferenced.
+        deletePhotoFile(fileName);
+        return;
+      }
+      const photos = current.photos.map((p) => {
         if (p.id !== photoId) return p;
         // Same draft id — cover flag and position are preserved; the old
         // file is cleaned now when staged, or post-save when stored.
@@ -219,6 +299,7 @@ export default function RecipeFormScreen() {
       });
       updateDraft({ photos });
     } finally {
+      photoBusyRef.current = false;
       setPhotosBusy(false);
     }
   };
@@ -235,7 +316,9 @@ export default function RecipeFormScreen() {
   };
 
   const onSave = async () => {
-    if (saving) return; // duplicate-tap guard
+    // Synchronous guards — a pending photo pipeline or an in-flight
+    // write owns the draft; no second save may start.
+    if (savingRef.current || photoBusyRef.current) return;
     const all = validateDraft(draft);
     if (!isDraftValid(all)) {
       // A failed save reveals every step's errors and jumps to the first.
@@ -244,6 +327,7 @@ export default function RecipeFormScreen() {
       if (firstBad >= 0) setStep(firstBad);
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     setSaveFailed(false);
     try {
@@ -270,6 +354,7 @@ export default function RecipeFormScreen() {
     } catch {
       setSaveFailed(true); // draft untouched — the user can retry
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -292,10 +377,10 @@ export default function RecipeFormScreen() {
                 onPatch={updateDraft}
                 photoHandlers={{
                   onPickGallery: () =>
-                    void pickPhotosFromGallery(MAX_RECIPE_PHOTOS - draft.photos.length).then(
-                      ingest,
+                    runPhotoOp(() =>
+                      pickPhotosFromGallery(MAX_RECIPE_PHOTOS - draft.photos.length),
                     ),
-                  onCaptureCamera: () => void capturePhotoFromCamera().then(ingest),
+                  onCaptureCamera: () => runPhotoOp(capturePhotoFromCamera),
                   onSetCover: (photoId) => updateDraft({ coverPhotoId: photoId }),
                   onRemove: removePhoto,
                   onReplace: (photoId) => void replacePhoto(photoId),
@@ -356,6 +441,7 @@ export default function RecipeFormScreen() {
               <Button
                 title={saving ? t('recipeEditor.saving') : t('recipeEditor.save')}
                 loading={saving}
+                disabled={photosBusy}
                 onPress={onSave}
                 testID="form-save"
               />

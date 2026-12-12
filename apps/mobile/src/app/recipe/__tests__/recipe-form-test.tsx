@@ -1,8 +1,10 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
+import { Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { LOCAL_RECIPES_STORAGE_KEY } from '@/features/recipes/lib/local-recipe-store';
 import type { LocalRecipe } from '@/features/recipes/data/local-recipe';
+import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
 import RecipeFormScreen from '../form';
 
 // expo-router — screens exercise real navigation via mocks.
@@ -39,6 +41,7 @@ jest.mock('@/features/recipes/lib/recipe-photos', () => ({
   capturePhotoFromCamera: () => mockCapture(),
   persistPickedPhoto: (a: { uri: string }) => mockPersist(a),
   deletePhotoFile: (name: string) => mockDeleteFile(name),
+  cleanupOrphanPhotos: jest.fn(),
   createId: () => `test-${Math.random().toString(36).slice(2)}`,
 }));
 
@@ -497,8 +500,8 @@ describe('RecipeFormScreen — edit mode', () => {
       ingredients: [{ id: 'i', customName: 'X', quantity: 1, unit: 'unit' }],
       steps: [{ id: 's', text: 'Do.' }],
       tags: [],
-      createdAt: 't',
-      updatedAt: 't',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
     };
     await AsyncStorage.setItem(
       LOCAL_RECIPES_STORAGE_KEY,
@@ -512,5 +515,146 @@ describe('RecipeFormScreen — edit mode', () => {
     expect(screen.getByTestId('step-general-prep')).toHaveProp('value', '5');
     // Pristine edit — no unsaved changes yet.
     expect(preventRemoveCalls.every((c) => !c.condition)).toBe(true);
+  });
+});
+
+describe('RecipeFormScreen — audit concurrency & photo failure', () => {
+  it('shows the localized error notice when the picker itself fails', async () => {
+    mockPick.mockResolvedValue({ kind: 'error' });
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => screen.getByTestId('photo-manager-notice'));
+    expect(screen.getByTestId('photo-manager-notice')).toHaveTextContent(/could not be added/);
+    expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('0/3');
+  });
+
+  it('rolls back every file when a multi-pick fails partway', async () => {
+    mockPick.mockResolvedValue({
+      kind: 'assets',
+      assets: [asset('a'), asset('b'), asset('c')],
+    });
+    mockPersist.mockResolvedValueOnce('a.jpg').mockRejectedValueOnce(new Error('decode'));
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => screen.getByTestId('photo-manager-notice'));
+    // 'a.jpg' was written before the failure — rolled back; nothing added.
+    expect(mockDeleteFile).toHaveBeenCalledWith('a.jpg');
+    expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('0/3');
+  });
+
+  it('keeps the existing photo when a replace fails mid-pipeline', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('1/3'));
+    const before = String(screen.getByTestId('photo-manager-image-0').props.source?.uri);
+    mockPersist.mockRejectedValueOnce(new Error('fs gone'));
+    await fireEvent.press(screen.getByTestId('photo-manager-item-0'));
+    await fireEvent.press(screen.getByTestId('photo-manager-replace'));
+    await waitFor(() => screen.getByTestId('photo-manager-notice'));
+    // Same image, same count — the failed replace changed nothing.
+    expect(String(screen.getByTestId('photo-manager-image-0').props.source?.uri)).toBe(before);
+    expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('1/3');
+  });
+
+  it('ignores a second pick while one pipeline is already running', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
+    let resolvePersist!: (v: string) => void;
+    mockPersist.mockImplementationOnce(() => new Promise<string>((r) => (resolvePersist = r)));
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    // Second tap while the first persist is pending — no second pick.
+    await fireEvent.press(screen.getByTestId('photo-manager-empty'));
+    expect(mockPick).toHaveBeenCalledTimes(1);
+    await act(async () => resolvePersist('a.jpg'));
+    await waitFor(() => expect(screen.getByTestId('photo-manager-count')).toHaveTextContent('1/3'));
+  });
+
+  it('drops a late photo resolution after the draft session ended', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
+    let resolvePersist!: (v: string) => void;
+    mockPersist.mockImplementationOnce(() => new Promise<string>((r) => (resolvePersist = r)));
+    let draftCtx: ReturnType<typeof useRecipeDraft>;
+    function Capture() {
+      draftCtx = useRecipeDraft();
+      return null;
+    }
+    await renderWithProviders(
+      <>
+        <RecipeFormScreen />
+        <Capture />
+      </>,
+    );
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    // Draft cleared behind the pipeline's back (external discard); the
+    // form auto-starts a FRESH session on focus.
+    await act(async () => draftCtx!.clearDraft());
+    await act(async () => resolvePersist('stale.jpg'));
+    // The late file is deleted, not folded into the new session.
+    expect(mockDeleteFile).toHaveBeenCalledWith('stale.jpg');
+    expect(draftCtx!.draft?.photos).toHaveLength(0);
+    expect(draftCtx!.draft?.title).toBe('');
+  });
+
+  it('disables and refuses save while a photo pipeline is pending', async () => {
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
+    let resolvePersist!: (v: string) => void;
+    mockPersist.mockImplementationOnce(() => new Promise<string>((r) => (resolvePersist = r)));
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('photo-manager-empty'));
+    await addPhotosVia('photo-manager-empty');
+    await fillGeneralInfo();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await addOneIngredient();
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+    await fireEvent.press(screen.getByTestId('steps-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('steps-editor-text-0'), 'Hacerlo.');
+    // Save control is disabled AND the guard refuses the write anyway.
+    expect(screen.getByTestId('form-save')).toBeDisabled();
+    await fireEvent.press(screen.getByTestId('form-save'));
+    expect(await AsyncStorage.getItem(LOCAL_RECIPES_STORAGE_KEY)).toBeNull();
+    await act(async () => resolvePersist('a.jpg'));
+    await waitFor(() => expect(screen.getByTestId('form-save')).toBeEnabled());
+  });
+
+  it('refuses the discard while a save write is in flight (Android back)', async () => {
+    let finishSave!: () => void;
+    const hanging = {
+      hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
+      save: jest.fn(
+        (r: LocalRecipe) => new Promise<LocalRecipe>((resolve) => (finishSave = () => resolve(r))),
+      ),
+    };
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    try {
+      await renderWithProviders(<RecipeFormScreen />, { store: hanging });
+      await waitFor(() => screen.getByTestId('step-general'));
+      await completeDraft();
+      // The press handler awaits the pending write — it only resolves
+      // once finishSave() runs, so it must not be awaited here.
+      const savePress = fireEvent.press(screen.getByTestId('form-save'));
+      await waitFor(() => expect(hanging.save).toHaveBeenCalled());
+      // Android back mid-write: the alert's destructive button must not
+      // drop the draft nor dispatch the back action.
+      const guard = [...preventRemoveCalls].reverse().find((c) => c.condition);
+      await act(async () => guard!.cb({ data: { action: { type: 'GO_BACK' } } }));
+      const buttons = alertSpy.mock.calls[0]?.[2] ?? [];
+      const destructive = buttons.find((b) => b.style === 'destructive');
+      await act(async () => destructive!.onPress!());
+      expect(mockDispatch).not.toHaveBeenCalled();
+      // The write settles → navigation to the detail, draft committed.
+      await act(async () => finishSave());
+      await savePress;
+      await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+    } finally {
+      alertSpy.mockRestore();
+    }
   });
 });

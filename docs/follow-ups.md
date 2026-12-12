@@ -48,6 +48,11 @@ and verified** — ticking a box requires code + tests, not intent.
       root layout gate (`fontsLoaded || fontError`) stays false and the
       app never paints. Add a bounded settle (e.g. `withTimeout` like the
       preference loads) or document the accepted limitation.
+- [ ] **Gallery permission minimization (Phase 2E)** — in a standalone
+      Android/iOS build, verify the effective permissions requested by
+      `expo-image-picker`'s gallery flow and avoid a broad gallery
+      access prompt when the native photo picker does not require it.
+      Manual verification in Expo Go is acceptable until then.
 - [x] **Internationalization infrastructure** for English and Spanish —
       implemented in Phase 2A: `expo-localization` + `i18n-js`, persisted
       `auto|en|es`, compile-time + runtime key parity, fallback,

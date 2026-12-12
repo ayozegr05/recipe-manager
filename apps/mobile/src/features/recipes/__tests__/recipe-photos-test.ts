@@ -107,6 +107,18 @@ describe('pickPhotosFromGallery', () => {
     if (outcome.kind !== 'assets') throw new Error('unreachable');
     expect(outcome.assets).toHaveLength(2); // extra assets dropped
   });
+
+  it('returns error when the permission request throws', async () => {
+    mockRequestLibrary.mockRejectedValue(new Error('service down'));
+    expect(await pickPhotosFromGallery(3)).toEqual({ kind: 'error' });
+    expect(mockLaunchLibrary).not.toHaveBeenCalled();
+  });
+
+  it('returns error when the picker launch throws', async () => {
+    mockRequestLibrary.mockResolvedValue({ granted: true });
+    mockLaunchLibrary.mockRejectedValue(new Error('picker crashed'));
+    expect(await pickPhotosFromGallery(3)).toEqual({ kind: 'error' });
+  });
 });
 
 describe('capturePhotoFromCamera', () => {
@@ -121,6 +133,14 @@ describe('capturePhotoFromCamera', () => {
     mockLaunchCamera.mockResolvedValue({ canceled: false, assets: [asset()] });
     const outcome = await capturePhotoFromCamera();
     expect(outcome.kind).toBe('assets');
+  });
+
+  it('returns error when the camera permission request or launch throws', async () => {
+    mockRequestCamera.mockRejectedValue(new Error('busy'));
+    expect(await capturePhotoFromCamera()).toEqual({ kind: 'error' });
+    mockRequestCamera.mockResolvedValue({ granted: true });
+    mockLaunchCamera.mockRejectedValue(new Error('camera crashed'));
+    expect(await capturePhotoFromCamera()).toEqual({ kind: 'error' });
   });
 });
 
@@ -152,6 +172,29 @@ describe('persistPickedPhoto', () => {
     mockManipulate.mockResolvedValue({ uri: 'tmp://n' });
     await persistPickedPhoto(asset(800, 600));
     expect(mockManipulate).toHaveBeenCalledWith(expect.anything(), [], expect.anything());
+  });
+
+  it('propagates a processing failure — nothing lands in the photo dir', async () => {
+    mockManipulate.mockRejectedValue(new Error('decode failed'));
+    await expect(persistPickedPhoto(asset())).rejects.toThrow('decode failed');
+    expect([...mockFiles.keys()].filter((k) => k.startsWith('doc/recipe-photos/'))).toHaveLength(0);
+  });
+
+  it('removes a partial target when the copy fails mid-write', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    // Simulate a copy that writes a partial file then throws.
+    const FS = jest.requireMock<{ File: { prototype: { copy(t: unknown): void } } }>(
+      'expo-file-system',
+    );
+    const spy = jest.spyOn(FS.File.prototype, 'copy').mockImplementation((target: unknown) => {
+      mockFiles.set((target as { uri: string }).uri, 'partial');
+      throw new Error('io mid-copy');
+    });
+    await expect(persistPickedPhoto(asset())).rejects.toThrow('io mid-copy');
+    // The aborted artifact is gone — no half file can be referenced later.
+    expect([...mockFiles.keys()].filter((k) => k.startsWith('doc/recipe-photos/'))).toHaveLength(0);
+    spy.mockRestore();
   });
 });
 

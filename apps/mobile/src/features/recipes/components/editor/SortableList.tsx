@@ -56,6 +56,24 @@ export function clampTranslate(
   return clamped === 0 ? 0 : clamped;
 }
 
+/**
+ * Auto-scroll speed for a pointer at `relY` inside a viewport of
+ * `viewportHeight` — proportional inside the edge zones, zero elsewhere.
+ */
+export function autoScrollSpeed(relY: number, viewportHeight: number): number {
+  if (relY < EDGE_ZONE) return -AUTO_SCROLL_PX * (1 - relY / EDGE_ZONE);
+  if (relY > viewportHeight - EDGE_ZONE) {
+    return AUTO_SCROLL_PX * (1 - (viewportHeight - relY) / EDGE_ZONE);
+  }
+  return 0;
+}
+
+/** Auto-scroll can never push content past its real extent. */
+export function clampScrollY(y: number, contentHeight: number, viewportHeight: number): number {
+  const max = Math.max(0, contentHeight - viewportHeight);
+  return Math.min(Math.max(y, 0), max);
+}
+
 export interface SortableRowDrag {
   isDragging: boolean;
   /** Wire into a DragHandle's onDragStart/onDragEnd. */
@@ -111,6 +129,7 @@ export function SortableList<T>({
   } | null>(null);
   const panActiveRef = useRef(false);
   const edgeRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const contentHeightRef = useRef(0);
   const [drag, setDrag] = useState<{ index: number; dy: number } | null>(null);
   // PanResponder callbacks are created once — they must read the latest
   // data through refs or a later add/remove would leave stale geometry.
@@ -150,6 +169,10 @@ export function SortableList<T>({
     }
   };
 
+  // The auto-scroll interval dies with the component — a late tick on an
+  // unmounted list could still mutate refs and warn on setState.
+  useEffect(() => stopAutoScroll, []);
+
   const updateDrag = (dy: number) => {
     const d = dragRef.current;
     if (!d) return;
@@ -186,23 +209,37 @@ export function SortableList<T>({
   const finishDragRef = useRef(finishDrag);
   finishDragRef.current = finishDrag;
 
+  // A terminated gesture is a CANCEL, not a drop: the system stole the
+  // responder mid-drag, so applying the half-finished reorder would
+  // surprise. The list just settles back to a consistent resting state.
+  const cancelDrag = () => {
+    panActiveRef.current = false;
+    stopAutoScroll();
+    dragRef.current = null;
+    setDrag(null);
+  };
+  const cancelDragRef = useRef(cancelDrag);
+  cancelDragRef.current = cancelDrag;
+
   const autoScrollTick = () => {
     const d = dragRef.current;
     if (!d) return;
     const viewport = wrapRef.current;
     const rel = d.pointerY - viewport.pageY;
-    let speed = 0;
-    if (rel < EDGE_ZONE) speed = -AUTO_SCROLL_PX * (1 - rel / EDGE_ZONE);
-    else if (rel > viewport.height - EDGE_ZONE)
-      speed = AUTO_SCROLL_PX * (1 - (viewport.height - rel) / EDGE_ZONE);
+    const speed = autoScrollSpeed(rel, viewport.height);
     if (speed === 0) {
       stopAutoScroll();
       return;
     }
-    const next = Math.max(0, scrollPosRef.current + speed);
+    const next = clampScrollY(
+      scrollPosRef.current + speed,
+      contentHeightRef.current,
+      viewport.height,
+    );
     scrollPosRef.current = next;
     scrollRef.current?.scrollTo({ y: next, animated: false });
-    updateDrag(d.gestureDy + (next - d.scroll0));
+    const { tops, heights } = topsOf();
+    updateDrag(clampTranslate(tops, heights, d.index, d.gestureDy + (next - d.scroll0)));
   };
 
   const ensureAutoScroll = () => {
@@ -240,7 +277,7 @@ export function SortableList<T>({
         ensureAutoScroll();
       },
       onPanResponderRelease: () => finishDragRef.current(),
-      onPanResponderTerminate: () => finishDragRef.current(),
+      onPanResponderTerminate: () => cancelDragRef.current(),
       onPanResponderTerminationRequest: () => false,
     }),
   ).current;
@@ -282,6 +319,9 @@ export function SortableList<T>({
               ),
             );
           }
+        }}
+        onContentSizeChange={(_w, h) => {
+          contentHeightRef.current = h;
         }}
         contentContainerStyle={contentContainerStyle}
       >

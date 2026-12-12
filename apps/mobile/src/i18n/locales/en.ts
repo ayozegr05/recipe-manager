@@ -123,6 +123,7 @@ export const en = {
   'recipeEditor.source.camera': 'Camera',
   'recipeEditor.addPhotosHint': 'Up to %{max} images per recipe',
   'recipeEditor.photoDenied': 'Permission denied — enable it in system settings to add photos.',
+  'recipeEditor.photoError': 'The photo could not be added — try again.',
   'recipeEditor.setCover': 'Set as cover',
   'recipeEditor.isCover': 'Cover photo',
   'recipeEditor.removePhoto': 'Remove photo',

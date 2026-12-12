@@ -1,7 +1,12 @@
 import type { RecipeDifficulty } from '@recipe-manager/shared';
 import type { CategoryId, RecipeIngredient, RecipeStep } from '../data/demo-recipes';
 import { isIngredientId } from '../data/ingredients';
-import { MAX_RECIPE_PHOTOS, type LocalRecipe, type LocalRecipePhoto } from '../data/local-recipe';
+import {
+  MAX_RECIPE_PHOTOS,
+  RECIPE_MAX_MINUTES,
+  type LocalRecipe,
+  type LocalRecipePhoto,
+} from '../data/local-recipe';
 import { MIN_SERVINGS, MAX_SERVINGS } from './quantity';
 
 /**
@@ -88,8 +93,6 @@ export interface DraftErrors {
   photos?: string;
 }
 
-const MINUTES_MAX = 24 * 60;
-
 function parseInteger(raw: string): number | undefined {
   if (!/^\d+$/.test(raw.trim())) return undefined;
   const value = Number.parseInt(raw.trim(), 10);
@@ -122,12 +125,12 @@ export function validateDraft(draft: RecipeDraft): DraftErrors {
   }
 
   const prep = parseInteger(draft.prepMinutes);
-  if (prep == null || prep <= 0 || prep > MINUTES_MAX) errors.prepMinutes = 'prepInvalid';
+  if (prep == null || prep <= 0 || prep > RECIPE_MAX_MINUTES) errors.prepMinutes = 'prepInvalid';
 
   const cookRaw = draft.cookMinutes.trim();
   if (cookRaw !== '') {
     const cook = parseInteger(cookRaw);
-    if (cook == null || cook <= 0 || cook > MINUTES_MAX) errors.cookMinutes = 'cookInvalid';
+    if (cook == null || cook <= 0 || cook > RECIPE_MAX_MINUTES) errors.cookMinutes = 'cookInvalid';
   }
 
   if (draft.photos.length > MAX_RECIPE_PHOTOS) errors.photos = 'photosLimit';

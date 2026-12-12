@@ -9,6 +9,44 @@ import { LOCAL_RECIPES_STORAGE_KEY } from '../lib/local-recipe-store';
 import { RecipesProvider, isLocalRecipe, useRecipes } from '../lib/RecipesProvider';
 import { draftToRecipe, emptyDraft } from '../lib/recipe-draft';
 
+// In-memory photo dir — exercises the real cleanupOrphanPhotos flow.
+const mockFiles = new Map<string, string>();
+jest.mock('expo-file-system', () => {
+  class MockFile {
+    uri: string;
+    name: string;
+    constructor(...parts: unknown[]) {
+      const last = parts[parts.length - 1];
+      this.uri =
+        typeof last === 'string' && parts.length > 1 ? `doc/recipe-photos/${last}` : String(last);
+      this.name = this.uri.split('/').pop() ?? '';
+    }
+    get exists() {
+      return mockFiles.has(this.uri);
+    }
+    copy(target: MockFile) {
+      mockFiles.set(target.uri, mockFiles.get(this.uri) ?? 'copied');
+    }
+    delete() {
+      mockFiles.delete(this.uri);
+    }
+  }
+  class MockDirectory {
+    constructor(_base: unknown, _name: string) {}
+    get exists() {
+      return true;
+    }
+    create() {}
+    list() {
+      return [...mockFiles.keys()].map((uri) => new MockFile(uri));
+    }
+  }
+  return { File: MockFile, Directory: MockDirectory, Paths: { document: 'doc' } };
+});
+
+const KEEP_PHOTO = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg';
+const ORPHAN_PHOTO = '00000000-1111-4222-8333-444444444444.jpg';
+
 // Context capture via render (no effects — deterministic under RNTL 14).
 let ctx: ReturnType<typeof useRecipes>;
 function Capture() {
@@ -51,6 +89,7 @@ function makeLocalRecipe(id: string, title: string): LocalRecipe {
 
 beforeEach(async () => {
   await AsyncStorage.clear();
+  mockFiles.clear();
 });
 
 describe('RecipesProvider', () => {
@@ -109,6 +148,33 @@ describe('RecipesProvider', () => {
     ).rejects.toThrow();
     // The corrupt blob was never overwritten.
     expect(await AsyncStorage.getItem(LOCAL_RECIPES_STORAGE_KEY)).toBe('{corrupt!!');
+  });
+
+  it('reaps orphaned photo files after a clean hydration — keeps stored refs', async () => {
+    const stored = {
+      ...makeLocalRecipe('local-1', 'Con foto'),
+      photos: [{ id: 'p', fileName: KEEP_PHOTO }],
+      coverPhotoId: 'p',
+    };
+    await AsyncStorage.setItem(
+      LOCAL_RECIPES_STORAGE_KEY,
+      JSON.stringify({ version: 1, recipes: [stored] }),
+    );
+    mockFiles.set(`doc/recipe-photos/${KEEP_PHOTO}`, 'x');
+    mockFiles.set(`doc/recipe-photos/${ORPHAN_PHOTO}`, 'x');
+    await mount();
+    await waitFor(() => expect(ctx.status).toBe('ready'));
+    expect(mockFiles.has(`doc/recipe-photos/${KEEP_PHOTO}`)).toBe(true);
+    expect(mockFiles.has(`doc/recipe-photos/${ORPHAN_PHOTO}`)).toBe(false);
+  });
+
+  it('never runs destructive cleanup after a failed hydration', async () => {
+    await AsyncStorage.setItem(LOCAL_RECIPES_STORAGE_KEY, '{corrupt!!');
+    mockFiles.set(`doc/recipe-photos/${ORPHAN_PHOTO}`, 'x');
+    await mount();
+    await waitFor(() => expect(ctx.status).toBe('corrupt'));
+    // Storage state is unknown — files stay put, recovery decides later.
+    expect(mockFiles.has(`doc/recipe-photos/${ORPHAN_PHOTO}`)).toBe(true);
   });
 
   it('keeps local ids namespaced — they can never collide with demo ids', async () => {

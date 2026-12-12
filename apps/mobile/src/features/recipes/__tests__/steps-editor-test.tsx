@@ -17,6 +17,41 @@ const twoSteps: RecipeStep[] = [
   { id: 'b', text: 'Segundo' },
 ];
 
+/** Realistic touchHistory event for the responder flow (see PanResponder). */
+const evt = (y: number, prevY: number, ts: number) =>
+  ({
+    nativeEvent: { touches: [{ pageX: 0, pageY: y }] },
+    touchHistory: {
+      mostRecentTimeStamp: ts,
+      numberActiveTouches: 1,
+      indexOfSingleActiveTouch: 0,
+      touchBank: [
+        {
+          touchActive: true,
+          currentPageX: 0,
+          currentPageY: y,
+          currentTimeStamp: ts,
+          previousPageX: 0,
+          previousPageY: prevY,
+          previousTimeStamp: ts - 10,
+        },
+      ],
+    },
+  }) as never;
+
+type ResponderHost = {
+  props: Record<string, (e: never) => unknown>;
+};
+
+async function driveDragToMove(list: ResponderHost) {
+  await act(async () => {
+    list.props.onMoveShouldSetResponderCapture(evt(80, 75, 10));
+    list.props.onMoveShouldSetResponder(evt(80, 75, 10));
+    list.props.onResponderGrant(evt(80, 75, 10));
+    list.props.onResponderMove(evt(200, 80, 20));
+  });
+}
+
 describe('StepsEditor', () => {
   beforeEach(() => {
     mockUuidCounter = 0;
@@ -110,26 +145,6 @@ describe('StepsEditor', () => {
     // move needs a realistic bank entry.
     await fireEvent(screen.getByTestId('steps-editor-grip-0'), 'longPress');
     const list = screen.getByTestId('steps-editor');
-    const evt = (y: number, prevY: number, ts: number) =>
-      ({
-        nativeEvent: { touches: [{ pageX: 0, pageY: y }] },
-        touchHistory: {
-          mostRecentTimeStamp: ts,
-          numberActiveTouches: 1,
-          indexOfSingleActiveTouch: 0,
-          touchBank: [
-            {
-              touchActive: true,
-              currentPageX: 0,
-              currentPageY: y,
-              currentTimeStamp: ts,
-              previousPageX: 0,
-              previousPageY: prevY,
-              previousTimeStamp: ts - 10,
-            },
-          ],
-        },
-      }) as never;
     await act(async () => {
       list.props.onMoveShouldSetResponderCapture(evt(80, 75, 10));
       expect(list.props.onMoveShouldSetResponder(evt(80, 75, 10))).toBe(true);
@@ -141,6 +156,40 @@ describe('StepsEditor', () => {
       { id: 'b', text: 'Segundo' },
       { id: 'a', text: 'Primero' },
     ]);
+  });
+
+  it('a terminated gesture cancels the drag — no reorder applied', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(<StepsEditor steps={twoSteps} onChange={onChange} />);
+    await fireEvent(screen.getByTestId('steps-editor-grip-0'), 'longPress');
+    const list = screen.getByTestId('steps-editor');
+    await driveDragToMove(list);
+    // The system stole the responder mid-drag — this is a cancel, so the
+    // list settles back without committing the half-finished move.
+    await act(async () => {
+      list.props.onResponderTerminate(evt(200, 200, 30));
+    });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Primero');
+  });
+
+  it('clears the auto-scroll interval on unmount', async () => {
+    const setSpy = jest.spyOn(globalThis, 'setInterval');
+    const clearSpy = jest.spyOn(globalThis, 'clearInterval');
+    try {
+      const view = await renderWithProviders(<StepsEditor steps={twoSteps} onChange={jest.fn()} />);
+      await fireEvent(screen.getByTestId('steps-editor-grip-0'), 'longPress');
+      const list = screen.getByTestId('steps-editor');
+      await driveDragToMove(list);
+      // The move armed the auto-scroll ticker — unmount must kill it.
+      const intervals = setSpy.mock.results.map((r: { value: unknown }) => r.value);
+      expect(intervals.length).toBeGreaterThan(0);
+      await act(async () => view.unmount());
+      expect(clearSpy).toHaveBeenCalledWith(intervals[intervals.length - 1]);
+    } finally {
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
   });
 
   it('surfaces the validation error', async () => {

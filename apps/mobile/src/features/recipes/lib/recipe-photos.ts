@@ -23,7 +23,9 @@ export const PHOTO_JPEG_QUALITY = 0.8;
 export type PhotoPickOutcome =
   | { kind: 'assets'; assets: ImagePicker.ImagePickerAsset[] }
   | { kind: 'canceled' }
-  | { kind: 'denied' };
+  | { kind: 'denied' }
+  /** Permission request or picker launch itself threw. */
+  | { kind: 'error' };
 
 export function createId(): string {
   return Crypto.randomUUID();
@@ -41,28 +43,38 @@ function ensurePhotoDirectory(): Directory {
 
 /** Gallery pick — up to `limit` images. Requests permission lazily. */
 export async function pickPhotosFromGallery(limit: number): Promise<PhotoPickOutcome> {
-  const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-  if (!permission.granted) return { kind: 'denied' };
-  const result = await ImagePicker.launchImageLibraryAsync({
-    mediaTypes: ['images'],
-    allowsMultipleSelection: limit > 1,
-    selectionLimit: limit,
-    quality: 1,
-  });
-  if (result.canceled) return { kind: 'canceled' };
-  return { kind: 'assets', assets: result.assets.slice(0, limit) };
+  try {
+    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) return { kind: 'denied' };
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      allowsMultipleSelection: limit > 1,
+      selectionLimit: limit,
+      quality: 1,
+    });
+    if (result.canceled) return { kind: 'canceled' };
+    return { kind: 'assets', assets: result.assets.slice(0, limit) };
+  } catch {
+    // A rejected permission request or picker launch is an error, not a
+    // cancel — the caller surfaces it so the user can retry.
+    return { kind: 'error' };
+  }
 }
 
 /** Camera capture — single shot. Requests permission lazily. */
 export async function capturePhotoFromCamera(): Promise<PhotoPickOutcome> {
-  const permission = await ImagePicker.requestCameraPermissionsAsync();
-  if (!permission.granted) return { kind: 'denied' };
-  const result = await ImagePicker.launchCameraAsync({
-    mediaTypes: ['images'],
-    quality: 1,
-  });
-  if (result.canceled) return { kind: 'canceled' };
-  return { kind: 'assets', assets: result.assets.slice(0, 1) };
+  try {
+    const permission = await ImagePicker.requestCameraPermissionsAsync();
+    if (!permission.granted) return { kind: 'denied' };
+    const result = await ImagePicker.launchCameraAsync({
+      mediaTypes: ['images'],
+      quality: 1,
+    });
+    if (result.canceled) return { kind: 'canceled' };
+    return { kind: 'assets', assets: result.assets.slice(0, 1) };
+  } catch {
+    return { kind: 'error' };
+  }
 }
 
 /**
@@ -88,7 +100,19 @@ export async function persistPickedPhoto(asset: ImagePicker.ImagePickerAsset): P
     compress: PHOTO_JPEG_QUALITY,
     format: SaveFormat.JPEG,
   });
-  new File(rendered.uri).copy(new File(dir, fileName));
+  const target = new File(dir, fileName);
+  try {
+    new File(rendered.uri).copy(target);
+  } catch (error) {
+    // A failed copy may leave a partial file behind — remove it so the
+    // aborted write can never be mistaken for a complete photo.
+    try {
+      if (target.exists) target.delete();
+    } catch {
+      // Unremovable artifact — cleanupOrphanPhotos reaps it later.
+    }
+    throw error;
+  }
   return fileName;
 }
 

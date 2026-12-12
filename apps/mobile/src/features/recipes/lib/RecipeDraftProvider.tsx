@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
   type PropsWithChildren,
 } from 'react';
@@ -24,6 +25,13 @@ interface DraftContextValue {
   startEditDraft(recipe: LocalRecipe): void;
   updateDraft(patch: Partial<RecipeDraft>): void;
   clearDraft(): void;
+  /**
+   * Monotonic session counter — starts and clears bump it. Async
+   * operations (photo ingest, save) capture it before awaiting and
+   * compare afterwards: a stale resolution can then refuse to touch a
+   * discarded draft or a later editing session.
+   */
+  getDraftSession(): number;
 }
 
 const DraftContext = createContext<DraftContextValue | null>(null);
@@ -31,13 +39,17 @@ const DraftContext = createContext<DraftContextValue | null>(null);
 export function RecipeDraftProvider({ children }: PropsWithChildren) {
   const [draft, setDraft] = useState<RecipeDraft | null>(null);
   const [sourceRecipe, setSourceRecipe] = useState<LocalRecipe | null>(null);
+  const sessionRef = useRef(0);
+  const getDraftSession = useCallback(() => sessionRef.current, []);
 
   const startNewDraft = useCallback(() => {
+    sessionRef.current += 1;
     setSourceRecipe(null);
     setDraft(emptyDraft());
   }, []);
 
   const startEditDraft = useCallback((recipe: LocalRecipe) => {
+    sessionRef.current += 1;
     setSourceRecipe(recipe);
     setDraft(draftFromRecipe(recipe));
   }, []);
@@ -47,6 +59,7 @@ export function RecipeDraftProvider({ children }: PropsWithChildren) {
   }, []);
 
   const clearDraft = useCallback(() => {
+    sessionRef.current += 1;
     setSourceRecipe(null);
     setDraft(null);
   }, []);
@@ -59,8 +72,9 @@ export function RecipeDraftProvider({ children }: PropsWithChildren) {
       startEditDraft,
       updateDraft,
       clearDraft,
+      getDraftSession,
     }),
-    [draft, sourceRecipe, startNewDraft, startEditDraft, updateDraft, clearDraft],
+    [draft, sourceRecipe, startNewDraft, startEditDraft, updateDraft, clearDraft, getDraftSession],
   );
   return <DraftContext.Provider value={value}>{children}</DraftContext.Provider>;
 }
