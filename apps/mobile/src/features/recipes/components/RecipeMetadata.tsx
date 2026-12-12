@@ -7,7 +7,7 @@ import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, spacing } from '@/design-system/tokens';
 import { AppText } from '@/design-system/components';
 import { useI18n } from '@/i18n';
-import type { DemoRecipe } from '../data/demo-recipes';
+import type { Recipe } from '../data/local-recipe';
 
 type IconComponent = ComponentType<SvgProps & { size?: number; strokeWidth?: number }>;
 
@@ -34,7 +34,7 @@ export function metadataColumns(count: number, availableWidth: number, fontScale
  * measured width and font scale instead of relying on flexWrap. Times
  * are never scaled by the serving multiplier.
  */
-export function RecipeMetadata({ recipe }: { recipe: DemoRecipe }) {
+export function RecipeMetadata({ recipe }: { recipe: Recipe }) {
   const { colors } = useTheme();
   const { t } = useI18n();
   const { width: windowWidth, fontScale } = useWindowDimensions();

@@ -18,11 +18,14 @@ import { FontsProvider } from '@/design-system/fonts';
 import { ThemeProvider, useTheme } from '@/design-system/theme/ThemeProvider';
 import { I18nProvider, useI18n } from '@/i18n';
 import { FavoritesProvider, useFavorites } from '@/features/recipes/lib/FavoritesProvider';
+import { RecipesProvider, useRecipes } from '@/features/recipes/lib/RecipesProvider';
+import { RecipeDraftProvider } from '@/features/recipes/lib/RecipeDraftProvider';
 
 function RootShell() {
   const { colors, mode, isReady: themeReady } = useTheme();
   const { isReady: i18nReady, t } = useI18n();
   const { isReady: favoritesReady } = useFavorites();
+  const { status: recipesStatus } = useRecipes();
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular,
     Inter_500Medium,
@@ -34,7 +37,12 @@ function RootShell() {
 
   // Resilient startup: a font-loading failure degrades to system fonts
   // (AppText falls back gracefully) instead of blocking the app.
-  const ready = themeReady && i18nReady && favoritesReady && (fontsLoaded || fontError != null);
+  const ready =
+    themeReady &&
+    i18nReady &&
+    favoritesReady &&
+    recipesStatus !== 'loading' &&
+    (fontsLoaded || fontError != null);
   if (!ready) return null;
 
   const navBase = mode === 'dark' ? DarkTheme : DefaultTheme;
@@ -65,6 +73,14 @@ function RootShell() {
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
           <Stack.Screen name="recipe/[id]" options={{ title: t('recipeDetail.title') }} />
           <Stack.Screen
+            name="recipe/form"
+            options={{ title: t('recipeEditor.title'), presentation: 'modal' }}
+          />
+          <Stack.Screen
+            name="recipe/preview"
+            options={{ title: t('recipeEditor.previewTitle'), presentation: 'modal' }}
+          />
+          <Stack.Screen
             name="dev/design-system"
             options={{ title: t('dev.showcase.title'), presentation: 'modal' }}
           />
@@ -79,7 +95,11 @@ export default function RootLayout() {
     <ThemeProvider>
       <I18nProvider>
         <FavoritesProvider>
-          <RootShell />
+          <RecipesProvider>
+            <RecipeDraftProvider>
+              <RootShell />
+            </RecipeDraftProvider>
+          </RecipesProvider>
         </FavoritesProvider>
       </I18nProvider>
     </ThemeProvider>

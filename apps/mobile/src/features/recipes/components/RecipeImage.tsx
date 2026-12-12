@@ -11,7 +11,8 @@ import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth } from '@/design-system/tokens';
 
 export interface RecipeImageProps {
-  source: ImageSourcePropType;
+  /** Undefined renders the placeholder directly (photo-less recipes). */
+  source?: ImageSourcePropType;
   /** Width/height ratio of the rendered box. Default: 4:3. */
   aspectRatio?: number;
   borderRadius?: number;
@@ -39,6 +40,7 @@ export function RecipeImage({
 }: RecipeImageProps) {
   const { colors } = useTheme();
   const [failed, setFailed] = useState(false);
+  const noSource = source == null;
   const [width, setWidth] = useState(0);
   const height = width > 0 ? width / aspectRatio : undefined;
   const corners = { borderRadius };
@@ -54,7 +56,7 @@ export function RecipeImage({
       onLayout={handleLayout}
       testID={testID ? `${testID}-wrap` : undefined}
     >
-      {failed ? (
+      {failed || noSource ? (
         <View
           testID={testID ? `${testID}-fallback` : undefined}
           style={[

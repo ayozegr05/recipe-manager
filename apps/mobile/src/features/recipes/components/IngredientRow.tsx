@@ -13,7 +13,7 @@ import { formatQuantity, scaleQuantity } from '../lib/quantity';
 const THUMB = 44;
 
 /** Abbreviated/plural-aware label key per shared measurement unit. */
-const UNIT_LABEL_KEYS = {
+export const UNIT_LABEL_KEYS = {
   g: 'units.g',
   kg: 'units.kg',
   ml: 'units.ml',
