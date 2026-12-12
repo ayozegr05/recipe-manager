@@ -8,8 +8,8 @@ import * as React from 'react';
 import { ScrollView, View } from 'react-native';
 
 export const __reanimatedRegistry = {
-  /** Last callback registered via useFrameCallback (auto-scroll tick). */
-  frameCallback: null as null | (() => void),
+  /** All callbacks registered via useFrameCallback. */
+  frameCallbacks: [] as Array<() => void>,
   /** Handler registered via useAnimatedScrollHandler. */
   scrollHandler: null as null | ((e: { contentOffset: { x: number; y: number } }) => void),
   /** scrollTo() calls from worklets. */
@@ -58,7 +58,7 @@ export function useAnimatedRef<T>() {
 }
 
 export function useFrameCallback(callback: () => void) {
-  __reanimatedRegistry.frameCallback = callback;
+  __reanimatedRegistry.frameCallbacks.push(callback);
 }
 
 export function scrollTo(_ref: unknown, x: number, y: number, animated: boolean) {

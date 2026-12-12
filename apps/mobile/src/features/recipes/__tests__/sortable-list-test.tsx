@@ -256,13 +256,14 @@ describe('gesture rendering', () => {
       />,
     );
     __reanimatedRegistry.scrollToCalls.length = 0;
-    expect(__reanimatedRegistry.frameCallback).toBeTruthy();
+    const tick = () => __reanimatedRegistry.frameCallbacks.forEach((cb) => cb());
+    expect(__reanimatedRegistry.frameCallbacks.length).toBeGreaterThan(0);
     // Give the list a real scrollable extent (Yoga never runs in tests).
     await act(async () => {
       screen.getByTestId('sortable-list-scroll').props.onContentSizeChange(800, 5000);
     });
     // Idle → the frame callback is a no-op.
-    __reanimatedRegistry.frameCallback!();
+    await act(async () => tick());
     expect(__reanimatedRegistry.scrollToCalls).toHaveLength(0);
     // Arm + activate + park the finger inside the bottom edge zone.
     await fireEvent(screen.getByTestId('row-r0'), 'longPress');
@@ -273,7 +274,7 @@ describe('gesture rendering', () => {
     });
     // Viewport height stays 0 in tests (no measureInWindow), so relY > 0
     // lands in the bottom edge zone and the tick issues scrollTo.
-    await act(async () => __reanimatedRegistry.frameCallback!());
+    await act(async () => tick());
     expect(__reanimatedRegistry.scrollToCalls.length).toBeGreaterThan(0);
     await act(async () => pan().onFinalize({ handlerTag: 1, canceled: false }));
   });
