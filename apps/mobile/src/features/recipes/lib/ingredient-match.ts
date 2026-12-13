@@ -1,18 +1,32 @@
+import { en } from '@/i18n/locales/en';
+import { es } from '@/i18n/locales/es';
 import type { RecipeIngredient } from '../data/demo-recipes';
+import { getCatalogIngredient } from '../data/ingredients';
 import { normalizeText } from './filter';
 
 /**
- * Canonical identity of an ingredient entry: the catalog id when the
- * entry references one, otherwise its normalized custom name. Catalog
- * and custom entries never match each other — a custom name that
- * happens to spell a catalog name is still a user-defined ingredient.
+ * Canonical identity keys of an ingredient entry. A catalog entry
+ * owns its `id:` key plus a `name:` key per localized label and
+ * alias, so a custom "Tomate" typed by hand still collides with the
+ * catalog tomato — the user sees the same ingredient either way.
+ * A custom entry only owns its normalized name.
  */
-function identityKey(entry: RecipeIngredient): string | null {
-  if (entry.ingredientId != null) return `id:${entry.ingredientId}`;
-  if (entry.customName != null && entry.customName.trim() !== '') {
-    return `name:${normalizeText(entry.customName)}`;
+function identityKeys(entry: RecipeIngredient): Set<string> {
+  const keys = new Set<string>();
+  if (entry.ingredientId != null) {
+    keys.add(`id:${entry.ingredientId}`);
+    const catalog = getCatalogIngredient(entry.ingredientId);
+    if (catalog != null) {
+      for (const name of [en[catalog.labelKey], es[catalog.labelKey], ...catalog.aliases]) {
+        if (typeof name === 'string') keys.add(`name:${normalizeText(name)}`);
+      }
+    }
+    return keys;
   }
-  return null;
+  if (entry.customName != null && entry.customName.trim() !== '') {
+    keys.add(`name:${normalizeText(entry.customName)}`);
+  }
+  return keys;
 }
 
 /**
@@ -30,14 +44,14 @@ export function findDuplicateIngredient(
   list: readonly RecipeIngredient[],
   entry: RecipeIngredient,
 ): RecipeIngredient | undefined {
-  const key = identityKey(entry);
-  if (key == null) return undefined;
+  const keys = identityKeys(entry);
+  if (keys.size === 0) return undefined;
   const note = normalizeText(entry.note ?? '');
   const toTaste = entry.toTaste === true;
   return list.find(
     (existing) =>
       existing.id !== entry.id &&
-      identityKey(existing) === key &&
+      [...identityKeys(existing)].some((k) => keys.has(k)) &&
       (existing.toTaste === true) === toTaste &&
       normalizeText(existing.note ?? '') === note,
   );

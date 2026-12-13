@@ -300,6 +300,52 @@ describe('IngredientsEditor — duplicates', () => {
     ]);
   });
 
+  it('matches a custom name against the catalog label/alias (old rows)', async () => {
+    const onChange = jest.fn();
+    // Saved before the catalog pick existed — custom "Tomate" must
+    // still collide with the catalog tomato entry.
+    const items: RecipeIngredient[] = [
+      { id: 'i1', customName: 'Tomate', quantity: 3, unit: 'unit' },
+    ];
+    await renderWithProviders(
+      <IngredientsEditor ingredients={items} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'tomato');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-tomato'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '4');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-unit'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-sum'));
+    expect(onChange).toHaveBeenCalledWith([{ ...items[0], quantity: 7 }]);
+  });
+
+  it('warns when a custom name meets its catalog twin in another unit', async () => {
+    const onChange = jest.fn();
+    const items: RecipeIngredient[] = [
+      { id: 'i1', customName: 'Tomate', quantity: 3, unit: 'unit' },
+    ];
+    await renderWithProviders(
+      <IngredientsEditor ingredients={items} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'tomato');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-tomato'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '4');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-g'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    // unit vs g — unconvertible, only separate/cancel offered.
+    expect(screen.getByTestId('ingredients-editor-duplicate')).toBeTruthy();
+    expect(screen.queryByTestId('ingredients-editor-duplicate-sum')).toBeNull();
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-separate'));
+    expect(onChange).toHaveBeenCalledWith([
+      ...items,
+      expect.objectContaining({ ingredientId: 'tomato', quantity: 4, unit: 'g' }),
+    ]);
+  });
+
   it('merges an edited row into its twin and drops the edited id', async () => {
     const onChange = jest.fn();
     const items: RecipeIngredient[] = [

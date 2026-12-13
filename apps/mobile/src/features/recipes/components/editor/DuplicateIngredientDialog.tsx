@@ -59,7 +59,7 @@ export function DuplicateIngredientDialog({
         />
         <View style={[styles.card, { backgroundColor: colors.surface }]}>
           <AppText variant="heading" testID={`${testID}-title`}>
-            {t('recipeEditor.duplicate.title')}
+            {name}
           </AppText>
           <AppText variant="body" color="textSecondary" testID={`${testID}-body`}>
             {t(
@@ -68,7 +68,7 @@ export function DuplicateIngredientDialog({
                 : variant === 'separate'
                   ? 'recipeEditor.duplicate.bodyUnit'
                   : 'recipeEditor.duplicate.toTasteBody',
-              { name, existing: existing ?? '' },
+              { existing: existing ?? '' },
             )}
           </AppText>
           {variant === 'notice' ? (
