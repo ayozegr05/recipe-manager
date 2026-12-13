@@ -1,12 +1,11 @@
 import { useLocalSearchParams, Stack, router } from 'expo-router';
-import { StyleSheet } from 'react-native';
+import { StyleSheet, View, type HostInstance } from 'react-native';
 import { useRef, useState, type ComponentType } from 'react';
 import type { SvgProps } from 'react-native-svg';
 import { EllipsisVertical, Heart } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
-import { EmptyState, IconButton, Screen } from '@/design-system/components';
-import { View } from 'react-native';
+import { EmptyState, IconButton, Screen, type Anchor } from '@/design-system/components';
 import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { isLocalRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
@@ -48,6 +47,9 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
   const favorite = isFavorite(recipe.id);
   const editable = isLocalRecipe(recipe);
   const [menuOpen, setMenuOpen] = useState(false);
+  // Window rect of the ⋮ button — the floating menu anchors under it.
+  const menuAnchorRef = useRef<HostInstance>(null);
+  const [menuAnchor, setMenuAnchor] = useState<Anchor | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -99,13 +101,20 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
                 testID="detail-favorite"
               />
               {editable ? (
-                <IconButton
-                  icon={EllipsisVertical}
-                  accessibilityLabel={t('recipeDetail.menu')}
-                  tone="text"
-                  onPress={() => setMenuOpen(true)}
-                  testID="detail-menu-button"
-                />
+                <View ref={menuAnchorRef} collapsable={false}>
+                  <IconButton
+                    icon={EllipsisVertical}
+                    accessibilityLabel={t('recipeDetail.menu')}
+                    tone="text"
+                    onPress={() => {
+                      setMenuOpen(true);
+                      menuAnchorRef.current?.measureInWindow((x, y, width, height) =>
+                        setMenuAnchor({ x, y, width, height }),
+                      );
+                    }}
+                    testID="detail-menu-button"
+                  />
+                </View>
               ) : null}
             </View>
           ),
@@ -116,6 +125,7 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
         <>
           <RecipeDetailMenu
             visible={menuOpen}
+            anchor={menuAnchor}
             onEdit={() => {
               setMenuOpen(false);
               router.push({ pathname: '/recipe/form', params: { id: recipe.id } });

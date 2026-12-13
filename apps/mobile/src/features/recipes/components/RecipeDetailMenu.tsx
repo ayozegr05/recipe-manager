@@ -1,25 +1,39 @@
-import { Modal, Pressable, StyleSheet, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { Pencil, Trash2 } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, radii, spacing, states } from '@/design-system/tokens';
-import { AppText, Button } from '@/design-system/components';
+import { AppText, Button, type Anchor } from '@/design-system/components';
 
 export interface RecipeDetailMenuProps {
   visible: boolean;
+  /**
+   * Window rect of the ⋮ button the menu is anchored to — measured in
+   * the parent before opening. Undefined falls back to the top-right
+   * corner (also keeps tests deterministic without measureInWindow).
+   */
+  anchor?: Anchor | null;
   onEdit: () => void;
   onDelete: () => void;
   onClose: () => void;
   testID?: string;
 }
 
+const MENU_WIDTH = 210;
+const MENU_GAP = spacing.sm;
+const EDGE = spacing.sm;
+
 /**
- * Overflow menu for the local-recipe detail header — edit and delete
- * affordances, delete rendered in the destructive tone. Demo recipes
- * never reach this component (they are read-only).
+ * Overflow menu for the local-recipe detail header — a floating
+ * popover anchored just under the ⋮ button (right edge aligned),
+ * never a centered dimming dialog. Same anchored-overlay pattern as
+ * the Select popover: transparent modal, outside tap / Android back
+ * closes it, and opening it never moves the detail layout. Demo
+ * recipes never reach this component (they are read-only).
  */
 export function RecipeDetailMenu({
   visible,
+  anchor,
   onEdit,
   onDelete,
   onClose,
@@ -27,6 +41,14 @@ export function RecipeDetailMenu({
 }: RecipeDetailMenuProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
+  const { width: windowWidth } = useWindowDimensions();
+
+  const a: Anchor = anchor ?? { x: windowWidth - 60, y: 0, width: 44, height: 44 };
+  const left = Math.min(
+    Math.max(EDGE, a.x + a.width - MENU_WIDTH),
+    Math.max(EDGE, windowWidth - MENU_WIDTH - EDGE),
+  );
+  const top = Math.max(EDGE, a.y + a.height + MENU_GAP);
 
   const row = (
     key: 'edit' | 'delete',
@@ -54,20 +76,34 @@ export function RecipeDetailMenu({
       visible={visible}
       transparent
       animationType="fade"
+      statusBarTranslucent
+      navigationBarTranslucent
       onRequestClose={onClose}
       testID={testID}
     >
-      <View style={[styles.backdrop, { backgroundColor: colors.scrim }]}>
-        <Pressable
-          style={StyleSheet.absoluteFill}
-          onPress={onClose}
-          accessibilityRole="button"
-          accessibilityLabel={t('common.close')}
-        />
-        <View style={[styles.card, { backgroundColor: colors.surface }]}>
-          {row('edit', Pencil, t('recipeEditor.edit'), colors.text, onEdit)}
-          {row('delete', Trash2, t('recipeDetail.delete'), colors.error, onDelete)}
-        </View>
+      {/* Transparent backdrop — the detail stays fully visible. */}
+      <Pressable
+        style={StyleSheet.absoluteFill}
+        onPress={onClose}
+        accessibilityRole="button"
+        accessibilityLabel={t('common.close')}
+        testID={`${testID}-backdrop`}
+      />
+      <View
+        style={[
+          styles.menu,
+          {
+            left,
+            top,
+            width: MENU_WIDTH,
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
+          },
+        ]}
+      >
+        {row('edit', Pencil, t('recipeEditor.edit'), colors.text, onEdit)}
+        <View style={[styles.divider, { backgroundColor: colors.border }]} />
+        {row('delete', Trash2, t('recipeDetail.delete'), colors.error, onDelete)}
       </View>
     </Modal>
   );
@@ -148,6 +184,15 @@ export function ConfirmDeleteRecipeDialog({
 }
 
 const styles = StyleSheet.create({
+  menu: {
+    position: 'absolute',
+    borderWidth: 1,
+    borderRadius: radii.lg,
+    overflow: 'hidden',
+    elevation: 4,
+    paddingVertical: spacing.xs,
+  },
+  divider: { height: StyleSheet.hairlineWidth, marginHorizontal: spacing.md },
   backdrop: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: spacing.xl },
   card: {
     width: '100%',
@@ -161,8 +206,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
   },
   confirmRow: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm },
   confirmCell: { flex: 1 },

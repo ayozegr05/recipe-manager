@@ -58,10 +58,17 @@ export function DuplicateIngredientDialog({
           accessibilityLabel={t('common.cancel')}
         />
         <View style={[styles.card, { backgroundColor: colors.surface }]}>
-          {/* One plain sentence, no title+body split — the name is
-              lowercased so it reads naturally mid-phrase. Heading
-              weight: it is an attention prompt and must stand out. */}
-          <AppText variant="heading" testID={`${testID}-body`}>
+          {/* Title (semibold, text) → description (regular,
+              textSecondary) → actions, 8/16 dp per approved spec. */}
+          <AppText variant="heading" testID={`${testID}-title`}>
+            {t('recipeEditor.duplicate.title')}
+          </AppText>
+          <AppText
+            variant="body"
+            color="textSecondary"
+            style={styles.desc}
+            testID={`${testID}-body`}
+          >
             {t(
               variant === 'merge'
                 ? 'recipeEditor.duplicate.body'
@@ -120,6 +127,7 @@ const styles = StyleSheet.create({
     padding: spacing.lg,
     gap: spacing.sm,
   },
-  actions: { gap: spacing.sm, marginTop: spacing.xs },
-  ok: { marginTop: spacing.xs, alignSelf: 'stretch' },
+  desc: { marginTop: 0 },
+  actions: { gap: spacing.sm, marginTop: spacing.sm },
+  ok: { marginTop: spacing.sm, alignSelf: 'stretch' },
 });

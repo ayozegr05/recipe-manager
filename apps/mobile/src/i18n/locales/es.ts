@@ -160,9 +160,12 @@ export const es: Messages = {
   'recipeEditor.editIngredient': 'Editar ingrediente',
   'recipeEditor.removeIngredient': 'Eliminar ingrediente',
   'recipeEditor.reorder': 'Reordenar',
-  'recipeEditor.duplicate.body': 'Ya tienes %{name} en tu lista (%{existing}). ¿Qué quieres hacer?',
-  'recipeEditor.duplicate.bodyUnit': 'Ya tienes %{name} en tu lista con otra unidad (%{existing}).',
-  'recipeEditor.duplicate.toTasteBody': 'Ojo, ya tienes %{name} en tu lista.',
+  'recipeEditor.duplicate.title': 'Ingrediente duplicado',
+  'recipeEditor.duplicate.body':
+    'Ya has añadido %{name} a esta receta (%{existing}). ¿Qué quieres hacer?',
+  'recipeEditor.duplicate.bodyUnit':
+    'Ya has añadido %{name} a esta receta con otra unidad (%{existing}).',
+  'recipeEditor.duplicate.toTasteBody': 'Ya has añadido %{name} al gusto a esta receta.',
   'recipeEditor.duplicate.sum': 'Sumar las cantidades',
   'recipeEditor.duplicate.separate': 'Añadir por separado',
   'recipeEditor.duplicate.ok': 'Entendido',

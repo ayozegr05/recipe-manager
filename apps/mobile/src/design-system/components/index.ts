@@ -14,7 +14,7 @@ export {
   useFocusReveal,
   type ScrollerHandle,
 } from './KeyboardAvoidingLayout';
-export { Select, type SelectProps, type SelectOption } from './Select';
+export { Select, type SelectProps, type SelectOption, type Anchor } from './Select';
 export { Badge, type BadgeProps } from './Badge';
 export { ProgressBar, type ProgressBarProps } from './ProgressBar';
 export { Screen, type ScreenProps } from './Screen';
