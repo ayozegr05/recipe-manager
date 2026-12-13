@@ -162,7 +162,7 @@ export const es: Messages = {
   'recipeEditor.reorder': 'Reordenar',
   'recipeEditor.duplicate.body': 'Ya lo tienes en tu lista (%{existing}). ¿Qué quieres hacer?',
   'recipeEditor.duplicate.bodyUnit': 'Ya lo tienes en tu lista con otra unidad (%{existing}).',
-  'recipeEditor.duplicate.toTasteBody': 'Ya lo tienes al gusto en tu lista.',
+  'recipeEditor.duplicate.toTasteBody': 'Ya lo tienes en tu lista.',
   'recipeEditor.duplicate.sum': 'Sumar las cantidades',
   'recipeEditor.duplicate.separate': 'Añadir por separado',
   'recipeEditor.duplicate.ok': 'Entendido',

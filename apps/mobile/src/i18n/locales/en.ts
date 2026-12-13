@@ -166,7 +166,7 @@ export const en = {
     'You already have it in your list (%{existing}). What would you like to do?',
   'recipeEditor.duplicate.bodyUnit':
     'You already have it in your list in a different unit (%{existing}).',
-  'recipeEditor.duplicate.toTasteBody': 'You already have it in your list marked "to taste".',
+  'recipeEditor.duplicate.toTasteBody': 'You already have it in your list.',
   'recipeEditor.duplicate.sum': 'Add amounts together',
   'recipeEditor.duplicate.separate': 'Add as a separate item',
   'recipeEditor.duplicate.ok': 'Got it',
