@@ -58,17 +58,19 @@ export function DuplicateIngredientDialog({
           accessibilityLabel={t('common.cancel')}
         />
         <View style={[styles.card, { backgroundColor: colors.surface }]}>
-          <AppText variant="heading" testID={`${testID}-title`}>
-            {name}
-          </AppText>
-          <AppText variant="body" color="textSecondary" testID={`${testID}-body`}>
+          {/* One plain sentence, no title+body split — the name is
+              lowercased so it reads naturally mid-phrase. */}
+          <AppText variant="body" testID={`${testID}-body`}>
             {t(
               variant === 'merge'
                 ? 'recipeEditor.duplicate.body'
                 : variant === 'separate'
                   ? 'recipeEditor.duplicate.bodyUnit'
                   : 'recipeEditor.duplicate.toTasteBody',
-              { existing: existing ?? '' },
+              {
+                name: name.charAt(0).toLocaleLowerCase() + name.slice(1),
+                existing: existing ?? '',
+              },
             )}
           </AppText>
           {variant === 'notice' ? (

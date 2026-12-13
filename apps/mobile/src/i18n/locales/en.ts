@@ -163,10 +163,10 @@ export const en = {
   'recipeEditor.removeIngredient': 'Remove ingredient',
   'recipeEditor.reorder': 'Reorder',
   'recipeEditor.duplicate.body':
-    'You already have it in your list (%{existing}). What would you like to do?',
+    'You already have %{name} in your list (%{existing}). What would you like to do?',
   'recipeEditor.duplicate.bodyUnit':
-    'You already have it in your list in a different unit (%{existing}).',
-  'recipeEditor.duplicate.toTasteBody': 'You already have it in your list.',
+    'You already have %{name} in your list in a different unit (%{existing}).',
+  'recipeEditor.duplicate.toTasteBody': 'Heads up — %{name} is already in your list.',
   'recipeEditor.duplicate.sum': 'Add amounts together',
   'recipeEditor.duplicate.separate': 'Add as a separate item',
   'recipeEditor.duplicate.ok': 'Got it',
