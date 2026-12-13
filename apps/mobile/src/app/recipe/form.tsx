@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
 import {
   Stack,
@@ -90,6 +90,16 @@ export default function RecipeFormScreen() {
   const [revealed, setRevealed] = useState<ReadonlySet<keyof DraftErrors>>(new Set());
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
+  // Set once a save commits — the actual navigation runs in the effect
+  // below, on the commit where the draft is already gone. A POP issued
+  // synchronously here would still be intercepted by usePreventRemove
+  // (its condition captured a dirty draft). `backToDetail` is captured
+  // at save time: clearDraft() also resets sourceRecipe, so the effect
+  // cannot rely on reading it afterwards.
+  const [savedTarget, setSavedTarget] = useState<{
+    id: string;
+    backToDetail: boolean;
+  } | null>(null);
   // Diagnostic surface: the store error's own message (e.g. which
   // validation rule rejected the recipe) — shown under the localized
   // caption so a screenshot pinpoints the failure.
@@ -159,7 +169,30 @@ export default function RecipeFormScreen() {
     ]);
   });
 
+  // Leaving the screen after a committed save: edits pop back onto the
+  // existing detail (it re-reads the updated record from the provider —
+  // no stacked duplicate). Creation lands on the new detail stacked over
+  // the collection tab — a single back press returns to the recipe book
+  // instead of the Add screen the form was pushed from.
+  useEffect(() => {
+    if (savedTarget == null) return;
+    if (savedTarget.backToDetail) {
+      if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.replace(`/recipe/${savedTarget.id}` as Href);
+      }
+    } else {
+      router.dismissAll();
+      router.navigate('/');
+      router.push(`/recipe/${savedTarget.id}` as Href);
+    }
+  }, [savedTarget]);
+
   if (!draft) {
+    // A committed save clears the draft one commit before navigating —
+    // render nothing rather than flashing the not-found state.
+    if (savedTarget != null) return null;
     return (
       <Screen edges={['left', 'right', 'bottom']}>
         <EmptyState title={t('recipeDetail.notFound')} />
@@ -395,8 +428,9 @@ export default function RecipeFormScreen() {
       });
       savedRef.current = true;
       uncertainWriteRef.current = false;
+      const backToDetail = sourceRecipe != null;
       clearDraft();
-      router.replace(`/recipe/${recipe.id}` as Href);
+      setSavedTarget({ id: recipe.id, backToDetail });
     } catch (error) {
       setSaveFailed(true); // draft untouched — the user can retry
       setSaveErrorDetail(error instanceof Error ? error.message : String(error));

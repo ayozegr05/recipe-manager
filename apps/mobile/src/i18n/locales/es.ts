@@ -88,6 +88,12 @@ export const es: Messages = {
   'recipeDetail.stepCheck': 'Marcar paso hecho',
   'recipeDetail.stepUncheck': 'Desmarcar paso',
   'recipeDetail.photoPosition': 'Foto %{current} de %{total}',
+  'recipeDetail.menu': 'Opciones de la receta',
+  'recipeDetail.delete': 'Eliminar receta',
+  'recipeDetail.deleting': 'Eliminando…',
+  'recipeDetail.deleteTitle': '¿Eliminar esta receta?',
+  'recipeDetail.deleteBody': 'La receta se eliminará de forma permanente. No se puede deshacer.',
+  'recipeDetail.deleteError': 'No se pudo eliminar la receta — inténtalo de nuevo.',
 
   'add.create': 'Crear manualmente',
   'add.importLink': 'Importar desde un enlace',
@@ -154,6 +160,14 @@ export const es: Messages = {
   'recipeEditor.editIngredient': 'Editar ingrediente',
   'recipeEditor.removeIngredient': 'Eliminar ingrediente',
   'recipeEditor.reorder': 'Reordenar',
+  'recipeEditor.duplicate.title': 'Ya está en la lista',
+  'recipeEditor.duplicate.body':
+    '"%{name}" ya aparece con la misma unidad y preparación. ¿Sumar las cantidades en una sola entrada o mantenerlas por separado?',
+  'recipeEditor.duplicate.toTasteBody':
+    '"%{name}" ya está en la lista marcado "al gusto" — el duplicado no se ha añadido.',
+  'recipeEditor.duplicate.sum': 'Sumar cantidades',
+  'recipeEditor.duplicate.separate': 'Añadir por separado',
+  'recipeEditor.duplicate.ok': 'Entendido',
   'recipeEditor.dragHandleHint':
     'Mantén pulsado para arrastrar, o usa el menú de acciones para subir o bajar',
   'recipeEditor.moveUp': 'Subir',

@@ -91,6 +91,13 @@ export const en = {
   'recipeDetail.stepCheck': 'Mark step done',
   'recipeDetail.stepUncheck': 'Unmark step',
   'recipeDetail.photoPosition': 'Photo %{current} of %{total}',
+  'recipeDetail.menu': 'Recipe options',
+  'recipeDetail.delete': 'Delete recipe',
+  'recipeDetail.deleting': 'Deleting…',
+  'recipeDetail.deleteTitle': 'Delete this recipe?',
+  'recipeDetail.deleteBody':
+    'The recipe will be permanently removed. This action cannot be undone.',
+  'recipeDetail.deleteError': 'The recipe could not be deleted — try again.',
 
   'add.create': 'Create manually',
   'add.importLink': 'Import from a link',
@@ -155,6 +162,14 @@ export const en = {
   'recipeEditor.editIngredient': 'Edit ingredient',
   'recipeEditor.removeIngredient': 'Remove ingredient',
   'recipeEditor.reorder': 'Reorder',
+  'recipeEditor.duplicate.title': 'Already in the list',
+  'recipeEditor.duplicate.body':
+    '"%{name}" already appears with the same unit and preparation. Sum the quantities into one entry, or keep them separate?',
+  'recipeEditor.duplicate.toTasteBody':
+    '"%{name}" is already in the list marked "to taste" — the duplicate was not added.',
+  'recipeEditor.duplicate.sum': 'Sum quantities',
+  'recipeEditor.duplicate.separate': 'Add separately',
+  'recipeEditor.duplicate.ok': 'Got it',
   'recipeEditor.dragHandleHint':
     'Press and hold to drag, or use the actions menu to move up or down',
   'recipeEditor.moveUp': 'Move up',

@@ -5,7 +5,11 @@ import { I18nProvider } from '@/i18n';
 import { ThemeProvider } from '@/design-system/theme/ThemeProvider';
 import { DEMO_RECIPES } from '../data/demo-recipes';
 import type { LocalRecipe } from '../data/local-recipe';
-import { LOCAL_RECIPES_STORAGE_KEY } from '../lib/local-recipe-store';
+import {
+  LOCAL_RECIPES_STORAGE_KEY,
+  LocalRecipeStoreError,
+  type RecipeStore,
+} from '../lib/local-recipe-store';
 import { RecipesProvider, isLocalRecipe, useRecipes } from '../lib/RecipesProvider';
 import { draftToRecipe, emptyDraft } from '../lib/recipe-draft';
 
@@ -54,18 +58,20 @@ function Capture() {
   return null;
 }
 
-function wrapper({ children }: PropsWithChildren) {
-  return (
-    <ThemeProvider>
-      <I18nProvider>
-        <RecipesProvider>{children}</RecipesProvider>
-      </I18nProvider>
-    </ThemeProvider>
-  );
+function makeWrapper(store?: RecipeStore) {
+  return function wrapper({ children }: PropsWithChildren) {
+    return (
+      <ThemeProvider>
+        <I18nProvider>
+          <RecipesProvider store={store}>{children}</RecipesProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    );
+  };
 }
 
-function mount() {
-  return render(<Capture />, { wrapper });
+function mount(store?: RecipeStore) {
+  return render(<Capture />, { wrapper: makeWrapper(store) });
 }
 
 function makeLocalRecipe(id: string, title: string): LocalRecipe {
@@ -187,5 +193,103 @@ describe('RecipesProvider', () => {
         expect(r.id).not.toMatch(/^local-/);
       }
     }
+  });
+
+  it('removes a local recipe — collection and search sources update', async () => {
+    await mount();
+    await waitFor(() => expect(ctx.status).toBe('empty'));
+    await act(async () => {
+      await ctx.saveLocalRecipe(makeLocalRecipe('local-1', 'Mía'));
+      await ctx.saveLocalRecipe(makeLocalRecipe('local-2', 'Otra'));
+    });
+    await act(async () => {
+      await ctx.removeLocalRecipe('local-1');
+    });
+    expect(ctx.localRecipes.map((r) => r.id)).toEqual(['local-2']);
+    expect(ctx.recipes.find((r) => r.id === 'local-1')).toBeUndefined();
+    expect(ctx.getRecipe('local-1')).toBeUndefined();
+  });
+
+  it('a failed removal leaves the collection untouched', async () => {
+    const one = makeLocalRecipe('local-1', 'Mía');
+    // jest.spyOn + restore on the AsyncStorage mock is broken in Jest 30
+    // (leaves setItem without an impl) — inject a fake store instead.
+    const store: RecipeStore = {
+      hydrate: async () => ({ status: 'ready', recipes: [one] }),
+      save: jest.fn(async (r: LocalRecipe) => r),
+      remove: jest.fn(async () => {
+        throw new Error('io');
+      }),
+    };
+    await mount(store);
+    await waitFor(() => expect(ctx.status).toBe('ready'));
+    await expect(
+      act(async () => {
+        await ctx.removeLocalRecipe('local-1');
+      }),
+    ).rejects.toThrow('io');
+    expect(ctx.localRecipes).toHaveLength(1);
+    expect(ctx.getRecipe('local-1')?.title).toBe('Mía');
+  });
+
+  it('deletes only the photo files no remaining recipe references', async () => {
+    const SHARED = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg';
+    const OWN = '11111111-2222-4333-8444-555555555555.jpg';
+    const a = {
+      ...makeLocalRecipe('local-a', 'A'),
+      photos: [
+        { id: 'p1', fileName: SHARED },
+        { id: 'p2', fileName: OWN },
+      ],
+      coverPhotoId: 'p1',
+    };
+    const b = {
+      ...makeLocalRecipe('local-b', 'B'),
+      photos: [{ id: 'p3', fileName: SHARED }],
+      coverPhotoId: 'p3',
+    };
+    // jest.spyOn + mockRestore on the AsyncStorage mock leaks — inject a
+    // fake store instead; the provider's photo cleanup runs for real.
+    const store: RecipeStore = {
+      hydrate: async () => ({ status: 'ready', recipes: [a, b] }),
+      save: jest.fn(async (r: LocalRecipe) => r),
+      remove: jest.fn(async () => {}),
+    };
+    mockFiles.set(`doc/recipe-photos/${SHARED}`, 'x');
+    mockFiles.set(`doc/recipe-photos/${OWN}`, 'x');
+    await mount(store);
+    await waitFor(() => expect(ctx.status).toBe('ready'));
+    await act(async () => {
+      await ctx.removeLocalRecipe('local-a');
+    });
+    // SHARED still referenced by local-b — kept; OWN was exclusive — gone.
+    expect(mockFiles.has(`doc/recipe-photos/${SHARED}`)).toBe(true);
+    expect(mockFiles.has(`doc/recipe-photos/${OWN}`)).toBe(false);
+  });
+
+  it('keeps photo files when the removal outcome is uncertain', async () => {
+    const a = {
+      ...makeLocalRecipe('local-a', 'A'),
+      photos: [{ id: 'p', fileName: KEEP_PHOTO }],
+      coverPhotoId: 'p',
+    };
+    const store: RecipeStore = {
+      hydrate: async () => ({ status: 'ready', recipes: [a] }),
+      save: jest.fn(async (r: LocalRecipe) => r),
+      remove: jest.fn(async () => {
+        throw new LocalRecipeStoreError('write-uncertain', 'outcome unknown');
+      }),
+    };
+    mockFiles.set(`doc/recipe-photos/${KEEP_PHOTO}`, 'x');
+    await mount(store);
+    await waitFor(() => expect(ctx.status).toBe('ready'));
+    await expect(
+      act(async () => {
+        await ctx.removeLocalRecipe('local-a');
+      }),
+    ).rejects.toMatchObject({ reason: 'write-uncertain' });
+    // State AND files stay exactly as stored — nothing assumed deleted.
+    expect(ctx.localRecipes).toHaveLength(1);
+    expect(mockFiles.has(`doc/recipe-photos/${KEEP_PHOTO}`)).toBe(true);
   });
 });

@@ -15,7 +15,7 @@ import {
   type HydrationResult,
   type RecipeStore,
 } from './local-recipe-store';
-import { cleanupOrphanPhotos } from './recipe-photos';
+import { cleanupOrphanPhotos, deletePhotoFile } from './recipe-photos';
 
 /**
  * Unified recipe collection — bundled demo recipes (read-only) plus the
@@ -38,6 +38,13 @@ interface RecipesContextValue {
   getRecipe(id: string | undefined): Recipe | undefined;
   /** Persist a local recipe (create or update). Rejects on failure. */
   saveLocalRecipe(recipe: LocalRecipe): Promise<LocalRecipe>;
+  /**
+   * Delete a local recipe. The collection updates only after the store
+   * confirms the write — a failed or ambiguous removal leaves state and
+   * the recipe's photo files untouched. On success, photo files not
+   * referenced by any remaining recipe are deleted.
+   */
+  removeLocalRecipe(id: string): Promise<void>;
 }
 
 const RecipesContext = createContext<RecipesContextValue | null>(null);
@@ -80,6 +87,27 @@ export function RecipesProvider({
     return saved;
   }, []);
 
+  // Snapshot of the committed collection — lets removeLocalRecipe run
+  // its photo bookkeeping synchronously after the store confirms, and
+  // keeps concurrent removals consistent (each sees the others).
+  const localRef = useRef(localRecipes);
+  localRef.current = localRecipes;
+
+  const removeLocalRecipe = useCallback(async (id: string) => {
+    await storeRef.current.remove(id);
+    // The write is confirmed — files the removed recipe owned can leave
+    // once no remaining recipe still references them (over-keeping is
+    // safe: orphan cleanup reaps unreferenced files on hydration).
+    const removed = localRef.current.find((r) => r.id === id);
+    const next = localRef.current.filter((r) => r.id !== id);
+    const stillUsed = new Set(next.flatMap((r) => r.photos.map((p) => p.fileName)));
+    localRef.current = next;
+    setLocalRecipes(next);
+    removed?.photos.forEach((p) => {
+      if (!stillUsed.has(p.fileName)) deletePhotoFile(p.fileName);
+    });
+  }, []);
+
   const getRecipe = useCallback(
     (id: string | undefined): Recipe | undefined => {
       if (id == null) return undefined;
@@ -95,8 +123,9 @@ export function RecipesProvider({
       localRecipes,
       getRecipe,
       saveLocalRecipe,
+      removeLocalRecipe,
     }),
-    [status, localRecipes, getRecipe, saveLocalRecipe],
+    [status, localRecipes, getRecipe, saveLocalRecipe, removeLocalRecipe],
   );
   return <RecipesContext.Provider value={value}>{children}</RecipesContext.Provider>;
 }

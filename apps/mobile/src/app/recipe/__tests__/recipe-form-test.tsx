@@ -13,6 +13,10 @@ import RecipeFormScreen from '../form';
 // expo-router — screens exercise real navigation via mocks.
 const mockPush = jest.fn();
 const mockReplace = jest.fn();
+const mockBack = jest.fn();
+const mockCanGoBack = jest.fn(() => true);
+const mockDismissAll = jest.fn();
+const mockNavigate = jest.fn();
 const mockDispatch = jest.fn();
 let mockRouteParams: Record<string, string> = {};
 const preventRemoveCalls: { condition: boolean; cb: (e: { data: { action: unknown } }) => void }[] =
@@ -22,6 +26,10 @@ jest.mock('expo-router', () => ({
   router: {
     push: (...a: unknown[]) => mockPush(...a),
     replace: (...a: unknown[]) => mockReplace(...a),
+    back: (...a: unknown[]) => mockBack(...a),
+    canGoBack: () => mockCanGoBack(),
+    dismissAll: (...a: unknown[]) => mockDismissAll(...a),
+    navigate: (...a: unknown[]) => mockNavigate(...a),
   },
   useLocalSearchParams: () => mockRouteParams,
   useFocusEffect: (cb: () => void) => {
@@ -100,6 +108,7 @@ async function completeDraft() {
 
 beforeEach(async () => {
   jest.clearAllMocks();
+  mockCanGoBack.mockReturnValue(true);
   mockRouteParams = {};
   preventRemoveCalls.length = 0;
   await AsyncStorage.clear();
@@ -227,14 +236,14 @@ describe('RecipeFormScreen — save flow', () => {
     await completeDraft();
     await fireEvent.press(screen.getByTestId('form-save'));
     await fireEvent.press(screen.getByTestId('form-save')); // duplicate tap — guarded
-    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
-    const target = String(mockReplace.mock.calls[0][0]);
+    await waitFor(() => expect(mockPush).toHaveBeenCalled());
+    const target = String(mockPush.mock.calls[0][0]);
     expect(target).toMatch(/^\/recipe\/local-/);
     const raw = await AsyncStorage.getItem(LOCAL_RECIPES_STORAGE_KEY);
     const file = JSON.parse(raw!);
     expect(file.recipes).toHaveLength(1);
     expect(file.recipes[0].title).toBe('Mi receta');
-    expect(mockReplace).toHaveBeenCalledTimes(1);
+    expect(mockPush).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the draft and surfaces an error when persistence fails', async () => {
@@ -243,6 +252,7 @@ describe('RecipeFormScreen — save flow', () => {
       save: jest.fn(async () => {
         throw new Error('disk full');
       }),
+      remove: jest.fn(async () => {}),
     };
     await renderWithProviders(<RecipeFormScreen />, { store: failing });
     await waitFor(() => screen.getByTestId('step-general'));
@@ -638,6 +648,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
       save: jest.fn(
         (r: LocalRecipe) => new Promise<LocalRecipe>((resolve) => (finishSave = () => resolve(r))),
       ),
+      remove: jest.fn(async () => {}),
     };
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
     try {
@@ -659,7 +670,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
       // The write settles → navigation to the detail, draft committed.
       await act(async () => finishSave());
       await savePress;
-      await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+      await waitFor(() => expect(mockPush).toHaveBeenCalled());
     } finally {
       alertSpy.mockRestore();
     }
@@ -672,6 +683,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
       save: jest.fn(
         (r: LocalRecipe) => new Promise<LocalRecipe>((resolve) => (finishSave = () => resolve(r))),
       ),
+      remove: jest.fn(async () => {}),
     };
     mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
     await renderWithProviders(<RecipeFormScreen />, { store: hanging });
@@ -695,7 +707,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
     // Settle the write — the referenced photo file must be kept.
     await act(async () => finishSave());
     await savePress;
-    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+    await waitFor(() => expect(mockPush).toHaveBeenCalled());
     expect(mockDeleteFile).not.toHaveBeenCalledWith('a.jpg');
   });
 
@@ -706,6 +718,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
         .fn()
         .mockRejectedValueOnce(new LocalRecipeStoreError('write-failed', 'quota'))
         .mockImplementation(async (r: LocalRecipe) => r),
+      remove: jest.fn(async () => {}),
     };
     await renderWithProviders(<RecipeFormScreen />, { store: flaky });
     await waitFor(() => screen.getByTestId('step-general'));
@@ -716,7 +729,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
     await fireEvent.changeText(screen.getByTestId('steps-editor-text-0'), 'Cambiado.');
     expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Cambiado.');
     await fireEvent.press(screen.getByTestId('form-save'));
-    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+    await waitFor(() => expect(mockPush).toHaveBeenCalled());
     expect(flaky.save).toHaveBeenCalledTimes(2);
   });
 
@@ -760,6 +773,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
       save: jest.fn(() =>
         Promise.reject(new LocalRecipeStoreError('write-uncertain', 'outcome unknown')),
       ),
+      remove: jest.fn(async () => {}),
     };
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
     try {
@@ -783,5 +797,82 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
     } finally {
       alertSpy.mockRestore();
     }
+  });
+});
+
+describe('RecipeFormScreen — post-save navigation', () => {
+  /** Stored recipe the edit session will load via mockRouteParams. */
+  async function seedLocal(id = 'local-edit') {
+    const body = {
+      id,
+      title: 'Existente',
+      categoryId: 'mains',
+      prepMinutes: 10,
+      minutes: 10,
+      difficulty: 'easy',
+      servings: 2,
+      photos: [],
+      ingredients: [{ id: 'i1', customName: 'X', quantity: 1, unit: 'unit' }],
+      steps: [{ id: 's1', text: 'Hacer.' }],
+      tags: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    await AsyncStorage.setItem(
+      LOCAL_RECIPES_STORAGE_KEY,
+      JSON.stringify({ version: 1, recipes: [body] }),
+    );
+  }
+
+  it('creation: save lands on the new detail stacked over the collection tab', async () => {
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    await completeDraft();
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => expect(mockPush).toHaveBeenCalled());
+    // The form entered from the Add tab — popping every pushed route and
+    // focusing the collection first leaves one back press → recipe book.
+    expect(mockDismissAll).toHaveBeenCalled();
+    expect(mockNavigate).toHaveBeenCalledWith('/');
+    expect(String(mockPush.mock.calls[0][0])).toMatch(/^\/recipe\/local-/);
+    expect(mockReplace).not.toHaveBeenCalled();
+    expect(mockBack).not.toHaveBeenCalled();
+  });
+
+  it('edit: save pops back to the existing detail — no duplicate screen', async () => {
+    await seedLocal();
+    mockRouteParams = { id: 'local-edit' };
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    // The loaded edit draft is already valid — reach the save button.
+    await fireEvent.changeText(screen.getByTestId('step-general-title'), 'Editada');
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => expect(mockBack).toHaveBeenCalled());
+    // The original detail below re-reads the updated record — no
+    // second /recipe/local-edit pushed or replaced on top.
+    expect(mockReplace).not.toHaveBeenCalled();
+    expect(mockPush).not.toHaveBeenCalledWith(
+      expect.objectContaining({ pathname: '/recipe/[id]' }),
+    );
+  });
+
+  it('edit without a previous detail replaces to the detail route', async () => {
+    await seedLocal();
+    mockRouteParams = { id: 'local-edit' };
+    mockCanGoBack.mockReturnValue(false); // deep link — nothing below
+    await renderWithProviders(<RecipeFormScreen />);
+    await waitFor(() => screen.getByTestId('step-general'));
+    await fireEvent.changeText(screen.getByTestId('step-general-title'), 'Editada');
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => expect(mockReplace).toHaveBeenCalledWith('/recipe/local-edit'));
+    expect(mockBack).not.toHaveBeenCalled();
   });
 });

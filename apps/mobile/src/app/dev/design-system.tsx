@@ -29,7 +29,7 @@ import {
  * link in Settings → Developer.
  */
 export default function DesignSystemShowcase() {
-  if (!__DEV__) return <Redirect href="/(tabs)/index" />;
+  if (!__DEV__) return <Redirect href="/(tabs)" />;
   return <Showcase />;
 }
 

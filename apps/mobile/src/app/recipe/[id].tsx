@@ -1,8 +1,8 @@
 import { useLocalSearchParams, Stack, router } from 'expo-router';
 import { StyleSheet } from 'react-native';
-import type { ComponentType } from 'react';
+import { useRef, useState, type ComponentType } from 'react';
 import type { SvgProps } from 'react-native-svg';
-import { Heart, Pencil } from 'lucide-react-native';
+import { EllipsisVertical, Heart } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { EmptyState, IconButton, Screen } from '@/design-system/components';
@@ -11,12 +11,17 @@ import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { isLocalRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
 import { RecipeDetailView } from '@/features/recipes/components/RecipeDetailView';
+import {
+  ConfirmDeleteRecipeDialog,
+  RecipeDetailMenu,
+} from '@/features/recipes/components/RecipeDetailMenu';
 
 /**
  * Recipe detail — resolves the id through RecipesProvider so demo and
  * user recipes share the same screen. The header heart stays in sync
- * with FavoritesProvider like the cards; locally stored recipes also
- * get an edit affordance that opens the shared editor form.
+ * with FavoritesProvider like the cards; locally stored recipes get a
+ * ⋮ menu with edit (shared editor form) and delete (explicit confirm,
+ * serialized store removal, safe photo cleanup, back to the list).
  */
 export default function RecipeDetailScreen() {
   const { t, locale } = useI18n();
@@ -39,13 +44,46 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
   const { t } = useI18n();
   const { colors } = useTheme();
   const { isFavorite, toggleFavorite } = useFavorites();
+  const { removeLocalRecipe } = useRecipes();
   const favorite = isFavorite(recipe.id);
   const editable = isLocalRecipe(recipe);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Synchronous guard — double taps and repeat confirms never start a
+  // second removal while one is being persisted.
+  const deletingRef = useRef(false);
 
   // Filled vs outline heart — same shape-change cue as the cards.
   const HeartIcon: ComponentType<SvgProps & { size?: number; strokeWidth?: number }> = (props) => (
     <Heart {...props} fill={favorite ? colors.primary : 'none'} />
   );
+
+  const confirmDelete = async () => {
+    if (deletingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await removeLocalRecipe(recipe.id);
+      // The removal is confirmed — drop the favorite reference and head
+      // back to the collection (deep links fall back to the tab root).
+      if (isFavorite(recipe.id)) toggleFavorite(recipe.id);
+      if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.replace('/');
+      }
+    } catch (error) {
+      // Failed or ambiguous write — the recipe and its photo files are
+      // untouched; the reason stays visible inside the dialog.
+      setDeleteError(error instanceof Error ? error.message : String(error));
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
+    }
+  };
 
   return (
     <Screen scroll edges={['left', 'right', 'bottom']}>
@@ -55,13 +93,11 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
             <View style={styles.headerActions}>
               {editable ? (
                 <IconButton
-                  icon={Pencil}
-                  accessibilityLabel={t('recipeEditor.edit')}
+                  icon={EllipsisVertical}
+                  accessibilityLabel={t('recipeDetail.menu')}
                   tone="text"
-                  onPress={() =>
-                    router.push({ pathname: '/recipe/form', params: { id: recipe.id } })
-                  }
-                  testID="detail-edit"
+                  onPress={() => setMenuOpen(true)}
+                  testID="detail-menu-button"
                 />
               ) : null}
               <IconButton
@@ -76,6 +112,33 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
         }}
       />
       <RecipeDetailView recipe={recipe} locale={locale} />
+      {editable ? (
+        <>
+          <RecipeDetailMenu
+            visible={menuOpen}
+            onEdit={() => {
+              setMenuOpen(false);
+              router.push({ pathname: '/recipe/form', params: { id: recipe.id } });
+            }}
+            onDelete={() => {
+              setMenuOpen(false);
+              setDeleteError(null);
+              setConfirmOpen(true);
+            }}
+            onClose={() => setMenuOpen(false)}
+          />
+          <ConfirmDeleteRecipeDialog
+            visible={confirmOpen}
+            error={deleteError}
+            busy={deleting}
+            onConfirm={confirmDelete}
+            onCancel={() => {
+              if (deletingRef.current) return;
+              setConfirmOpen(false);
+            }}
+          />
+        </>
+      ) : null}
     </Screen>
   );
 }

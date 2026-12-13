@@ -156,3 +156,154 @@ describe('IngredientsEditor', () => {
     expect(onChange).toHaveBeenCalledWith([twoItems[1], twoItems[0]]);
   });
 });
+
+describe('IngredientsEditor — duplicates', () => {
+  const withEgg: RecipeIngredient[] = [
+    { id: 'i1', ingredientId: 'egg', quantity: 4, unit: 'unit' },
+    { id: 'i2', customName: 'Pimentón', quantity: 1, unit: 'tsp' },
+  ];
+
+  /** Adds a second "egg, 4 unit" — a full collision with i1. */
+  async function addCollidingEgg() {
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-egg'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '4');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-unit'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+  }
+
+  it('sums quantities into the existing row — id and position kept', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(
+      <IngredientsEditor ingredients={withEgg} onChange={onChange} locale="en" />,
+    );
+    await addCollidingEgg();
+    // The merge dialog offers sum / separate / cancel — nothing applied yet.
+    expect(screen.getByTestId('ingredients-editor-duplicate')).toBeTruthy();
+    expect(onChange).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-sum'));
+    expect(onChange).toHaveBeenCalledWith([
+      { ...withEgg[0], quantity: 8 }, // same id, same slot
+      withEgg[1],
+    ]);
+  });
+
+  it('adds separately when the user chooses to keep both entries', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(
+      <IngredientsEditor ingredients={withEgg} onChange={onChange} locale="en" />,
+    );
+    await addCollidingEgg();
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-separate'));
+    const next = onChange.mock.calls.at(-1)![0] as RecipeIngredient[];
+    expect(next).toHaveLength(3);
+    expect(next[0]).toEqual(withEgg[0]); // untouched existing row
+    expect(next[2].ingredientId).toBe('egg');
+    expect(next[2].id).not.toBe('i1');
+  });
+
+  it('cancel writes nothing and reopens the sheet with the typed values', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(
+      <IngredientsEditor ingredients={withEgg} onChange={onChange} locale="en" />,
+    );
+    await addCollidingEgg();
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-cancel'));
+    expect(onChange).not.toHaveBeenCalled();
+    // Sheet back on the details state, entry preserved for adjustment.
+    expect(screen.getByTestId('ingredient-sheet-state-details')).toBeTruthy();
+    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '4');
+  });
+
+  it('refuses an identical to-taste entry with a notice', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(
+      <IngredientsEditor ingredients={twoItems} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-custom'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-custom-name'), '  PIMENTÓN ');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-toTaste'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    // Notice variant — acknowledges, nothing is written, name normalized.
+    expect(screen.getByTestId('ingredients-editor-duplicate-ok')).toBeTruthy();
+    expect(onChange).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-ok'));
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('allows the same ingredient with a different preparation note', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(
+      <IngredientsEditor ingredients={withEgg} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-egg'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '2');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-unit'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-note'), 'for the dough');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    expect(screen.queryByTestId('ingredients-editor-duplicate')).toBeNull();
+    expect(onChange).toHaveBeenCalledWith([
+      ...withEgg,
+      expect.objectContaining({ ingredientId: 'egg', note: 'for the dough' }),
+    ]);
+  });
+
+  it('allows the same ingredient measured in a different unit', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(
+      <IngredientsEditor ingredients={withEgg} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-egg'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '60');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-g'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    expect(screen.queryByTestId('ingredients-editor-duplicate')).toBeNull();
+    expect(onChange).toHaveBeenCalledWith([
+      ...withEgg,
+      expect.objectContaining({ ingredientId: 'egg', quantity: 60, unit: 'g' }),
+    ]);
+  });
+
+  it('merges an edited row into its twin and drops the edited id', async () => {
+    const onChange = jest.fn();
+    const items: RecipeIngredient[] = [
+      { id: 'i1', ingredientId: 'egg', quantity: 4, unit: 'unit' },
+      { id: 'i2', customName: 'Pimentón', quantity: 1, unit: 'tsp' },
+    ];
+    await renderWithProviders(
+      <IngredientsEditor ingredients={items} onChange={onChange} locale="en" />,
+    );
+    // Edit Pimentón → re-pick egg with the same unit → collides with i1.
+    await fireEvent.press(screen.getByTestId('ingredients-editor-edit-1'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-back'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'egg');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-egg'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '1');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-unit'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    expect(screen.getByTestId('ingredients-editor-duplicate')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-sum'));
+    expect(onChange).toHaveBeenCalledWith([{ ...items[0], quantity: 5 }]);
+  });
+
+  it('editing a row without changes never triggers the dialog (self excluded)', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(
+      <IngredientsEditor ingredients={withEgg} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-edit-0'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    expect(screen.queryByTestId('ingredients-editor-duplicate')).toBeNull();
+    expect(onChange).toHaveBeenCalledWith(withEgg);
+  });
+});

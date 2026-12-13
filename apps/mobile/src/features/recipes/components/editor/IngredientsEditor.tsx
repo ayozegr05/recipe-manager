@@ -10,8 +10,10 @@ import { INGREDIENT_IMAGES } from '../../data/ingredient-assets';
 import { getCatalogIngredient } from '../../data/ingredients';
 import { formatQuantity } from '../../lib/quantity';
 import { DragHandle } from './DragHandle';
+import { DuplicateIngredientDialog } from './DuplicateIngredientDialog';
 import { IngredientPickerSheet } from './IngredientPickerSheet';
 import { SortableList } from './SortableList';
+import { findDuplicateIngredient } from '../../lib/ingredient-match';
 import { UNIT_LABEL_KEYS } from '../IngredientRow';
 import type { MessageKey } from '@/i18n/locales/en';
 
@@ -56,6 +58,12 @@ export function IngredientsEditor({
   // Each opening mounts a fresh sheet (new key) so search, selection,
   // quantity, unit, note and errors from a previous session never leak.
   const [sheetSession, setSheetSession] = useState(0);
+  // A submitted entry colliding with an existing row waits here for the
+  // user's call — nothing merges silently.
+  const [collision, setCollision] = useState<{
+    entry: RecipeIngredient;
+    match: RecipeIngredient;
+  } | null>(null);
 
   const nameFor = (entry: RecipeIngredient): string => {
     if (entry.customName) return entry.customName;
@@ -84,11 +92,51 @@ export function IngredientsEditor({
     setSheetSession((n) => n + 1);
     setSheetOpen(true);
   };
-  const submit = (entry: RecipeIngredient) => {
+  /** Reopens the sheet on the details state with everything typed. */
+  const resume = (entry: RecipeIngredient) => {
+    setEditing(entry);
+    setSheetSession((n) => n + 1);
+    setSheetOpen(true);
+  };
+
+  const applySubmit = (entry: RecipeIngredient) => {
     const exists = ingredients.some((i) => i.id === entry.id);
     onChange(
       exists ? ingredients.map((i) => (i.id === entry.id ? entry : i)) : [...ingredients, entry],
     );
+  };
+
+  const submit = (entry: RecipeIngredient) => {
+    const match = findDuplicateIngredient(ingredients, entry);
+    if (!match) {
+      applySubmit(entry);
+      return;
+    }
+    setCollision({ entry, match });
+  };
+
+  /**
+   * 'sum' folds the submitted quantity into the matched row — its id
+   * and position are preserved; an edited row being merged is removed.
+   * 'separate' commits the entry as its own row. 'dismiss' reopens the
+   * sheet so the user can differentiate the entry (note, unit, …).
+   */
+  const resolveCollision = (action: 'sum' | 'separate' | 'dismiss') => {
+    const pending = collision;
+    setCollision(null);
+    if (!pending) return;
+    if (action === 'sum') {
+      const merged = (pending.match.quantity ?? 0) + (pending.entry.quantity ?? 0);
+      onChange(
+        ingredients
+          .filter((i) => i.id !== pending.entry.id)
+          .map((i) => (i.id === pending.match.id ? { ...i, quantity: merged } : i)),
+      );
+    } else if (action === 'separate') {
+      applySubmit(pending.entry);
+    } else {
+      resume(pending.entry);
+    }
   };
   const remove = (id: string) => onChange(ingredients.filter((i) => i.id !== id));
   const move = (id: string, direction: -1 | 1) => {
@@ -225,6 +273,17 @@ export function IngredientsEditor({
         onSubmit={submit}
         onClose={() => setSheetOpen(false)}
       />
+      {collision ? (
+        <DuplicateIngredientDialog
+          visible
+          name={nameFor(collision.match)}
+          variant={collision.match.toTaste === true ? 'notice' : 'merge'}
+          onSum={() => resolveCollision('sum')}
+          onSeparate={() => resolveCollision('separate')}
+          onDismiss={() => resolveCollision('dismiss')}
+          testID={`${testID}-duplicate`}
+        />
+      ) : null}
     </View>
   );
 }

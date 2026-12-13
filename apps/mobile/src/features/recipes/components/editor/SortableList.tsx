@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   StyleSheet,
-  Text,
   View,
   type LayoutChangeEvent,
   type ScrollView,
@@ -150,10 +149,13 @@ interface DragShared {
   active: SharedValue<boolean>;
   /** Activation already requested to the gesture state manager. */
   activateRequested: SharedValue<boolean>;
-  /** DEBUG: last auto-scroll offset COMMANDED (vs scroll, the reported one). */
+  /**
+   * Last auto-scroll offset COMMANDED to the ScrollView — the value the
+   * view paints on the next vsync. The reported offset trails it by a
+   * frame, so content-space math uses this one; a resync in the scroll
+   * handler adopts the painted value if a command ever fails to land.
+   */
   scrollCmd: SharedValue<number>;
-  /** DEBUG: drop target before the hysteresis filter. */
-  rawTarget: SharedValue<number>;
 }
 
 interface DragState<T> {
@@ -267,21 +269,6 @@ export function SortableList<T>({
   const keyExtractorRef = useRef(keyExtractor);
   dataRef.current = data;
   keyExtractorRef.current = keyExtractor;
-  // TEMPORARY instrumentation state — see dbgSample below.
-  const dbgRef = useRef({
-    frame: 0,
-    trFlips: 0,
-    tgFlips: 0,
-    scBack: 0,
-    lastTr: null as number | null,
-    lastTg: null as number | null,
-    lastSc: null as number | null,
-    lastSp: 0,
-    lastTrDir: 1,
-    lines: [] as string[],
-  });
-  const wrapYRef = useRef(0);
-  const [, setDbgTick] = useState(0);
 
   const shared: DragShared = {
     index: useSharedValue(-1),
@@ -299,7 +286,6 @@ export function SortableList<T>({
     active: useSharedValue(false),
     activateRequested: useSharedValue(false),
     scrollCmd: useSharedValue(0),
-    rawTarget: useSharedValue(-1),
   };
 
   /** Rebuild the parallel tops/heights arrays from data + measurements. */
@@ -369,7 +355,6 @@ export function SortableList<T>({
     );
     shared.translate.value = translate;
     const next = computeDropIndex(tops, heights, i, translate);
-    shared.rawTarget.value = next;
     const cur = shared.target.value;
     if (next !== cur) {
       // Re-target only once the center is firmly across the boundary —
@@ -412,55 +397,6 @@ export function SortableList<T>({
     shared.scrollCmd.value = next;
     scrollTo(scrollRef, 0, next, false);
     applyDragPosition();
-  });
-
-  // TEMPORARY instrumentation — samples every motion variable once per
-  // frame while a drag is armed, so device recordings reveal which one
-  // oscillates. Removed once the root cause is confirmed.
-  const dbgSample = (s: {
-    dy: number;
-    sc: number;
-    cmd: number;
-    tr: number;
-    tg: number;
-    rt: number;
-    py: number;
-  }) => {
-    const d = dbgRef.current;
-    const f = ++d.frame;
-    const rel = s.py - wrapYRef.current;
-    const prevTr = d.lastTr;
-    if (prevTr != null && Math.abs(s.tr - prevTr) > 0.5 && (s.tr - prevTr) * d.lastTrDir < 0)
-      d.trFlips++;
-    if (prevTr != null && Math.abs(s.tr - prevTr) > 0.5) d.lastTrDir = Math.sign(s.tr - prevTr);
-    if (s.tg !== d.lastTg && d.lastTg != null) d.tgFlips++;
-    if (d.lastSc != null && s.sc < d.lastSc - 0.5 && d.lastSp >= 0) d.scBack++;
-    if (d.lastSc != null && s.sc > d.lastSc + 0.5 && d.lastSp < 0) d.scBack++;
-    d.lastTr = s.tr;
-    d.lastTg = s.tg;
-    d.lastSc = s.sc;
-    d.lastSp = s.cmd - s.sc;
-    d.lines.push(
-      `f${f} dy${s.dy.toFixed(1)} sc${s.sc.toFixed(0)} cmd${s.cmd.toFixed(0)} tr${s.tr.toFixed(
-        1,
-      )} tg${s.tg} rt${s.rt} rel${rel.toFixed(0)}`,
-    );
-    if (d.lines.length > 8) d.lines.shift();
-    setDbgTick((c) => c + 1);
-  };
-
-  useFrameCallback(() => {
-    'worklet';
-    if (shared.index.value < 0) return;
-    runOnJS(dbgSample)({
-      dy: shared.gestureDy.value,
-      sc: shared.scroll.value,
-      cmd: shared.scrollCmd.value,
-      tr: shared.translate.value,
-      tg: shared.target.value,
-      rt: shared.rawTarget.value,
-      py: shared.pointerY.value,
-    });
   });
 
   const resetShared = () => {
@@ -511,7 +447,6 @@ export function SortableList<T>({
     kb?.viewportRef?.current?.measureInWindow?.((_x, y, _w, h) => {
       shared.wrapPageY.value = y;
       shared.wrapHeight.value = h;
-      wrapYRef.current = y;
     });
     syncGeometryRef.current();
     const armTop = (shared.tops.value[index] ?? 0) - shared.scroll.value;
@@ -525,20 +460,7 @@ export function SortableList<T>({
     shared.scroll0.value = shared.scroll.value;
     shared.scrollCmd.value = shared.scroll.value;
     shared.target.value = index;
-    shared.rawTarget.value = index;
     shared.index.value = index;
-    dbgRef.current = {
-      frame: 0,
-      trFlips: 0,
-      tgFlips: 0,
-      scBack: 0,
-      lastTr: null,
-      lastTg: null,
-      lastSc: null,
-      lastSp: 0,
-      lastTrDir: 1,
-      lines: [],
-    };
     setDrag({ index, armTop, item: dataRef.current[index] ?? null });
   };
 
@@ -671,18 +593,6 @@ export function SortableList<T>({
             })}
           </Animated.View>
         )}
-        {drag != null && (
-          <View pointerEvents="none" style={styles.debugOverlay}>
-            <Text style={styles.debugText}>
-              {`trFlips:${dbgRef.current.trFlips} tgFlips:${dbgRef.current.tgFlips} scBack:${dbgRef.current.scBack}`}
-            </Text>
-            {dbgRef.current.lines.map((l) => (
-              <Text key={l} style={styles.debugText}>
-                {l}
-              </Text>
-            ))}
-          </View>
-        )}
       </View>
     </GestureDetector>
   );
@@ -696,19 +606,5 @@ const styles = StyleSheet.create({
     right: 0,
     zIndex: 30,
     elevation: 8,
-  },
-  debugOverlay: {
-    position: 'absolute',
-    top: 4,
-    left: 4,
-    right: 4,
-    padding: 6,
-    backgroundColor: 'rgba(0,0,0,0.75)',
-    borderRadius: 6,
-  },
-  debugText: {
-    color: '#7fff7f',
-    fontSize: 10,
-    fontFamily: 'monospace',
   },
 });

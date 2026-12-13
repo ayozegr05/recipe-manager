@@ -1,10 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { withTimeout } from '@/lib/withTimeout';
-import {
-  explainStoredRecipe,
-  validateStoredRecipe,
-  type LocalRecipe,
-} from '../data/local-recipe';
+import { explainStoredRecipe, validateStoredRecipe, type LocalRecipe } from '../data/local-recipe';
 
 /**
  * PROVISIONAL local recipe storage — Phase 2D's offline stand-in for the
@@ -50,6 +46,13 @@ export interface RecipeStore {
   hydrate(): Promise<HydrationResult>;
   /** Create or update one recipe. Returns the persisted record. */
   save(recipe: LocalRecipe): Promise<LocalRecipe>;
+  /**
+   * Delete one recipe. Resolves once the write is confirmed (a missing
+   * id is a no-op); rejects with the same guarantees as `save`,
+   * including 'write-uncertain' when the outcome cannot be proven —
+   * callers must then keep the recipe's photo files.
+   */
+  remove(id: string): Promise<void>;
 }
 
 export class LocalRecipeStoreError extends Error {
@@ -89,6 +92,58 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
     const payload: StoredFile = { version: STORAGE_VERSION, recipes };
     await storage.setItem(LOCAL_RECIPES_STORAGE_KEY, JSON.stringify(payload));
   }
+
+  /**
+   * Persists a candidate snapshot, reconciling ambiguous failures: when
+   * the adapter raised AFTER the bytes landed, a read-back confirms the
+   * snapshot and the call resolves. When the outcome cannot be proven
+   * either way the error surfaces as 'write-uncertain', so callers keep
+   * any photo files the persisted snapshot may already reference.
+   */
+  async function persistCandidate(candidate: LocalRecipe[]): Promise<void> {
+    try {
+      await persist(candidate);
+    } catch (writeError) {
+      // Ambiguous failure: the adapter may have raised AFTER the
+      // bytes were already flushed. Read the storage back before
+      // reporting — a confirmed snapshot reconciles to success.
+      let settled: 'confirmed' | 'absent' | 'unknown';
+      try {
+        const raw = await storage.getItem(LOCAL_RECIPES_STORAGE_KEY);
+        const parsed = raw == null ? null : (JSON.parse(raw) as StoredFile);
+        settled =
+          parsed != null &&
+          parsed.version === STORAGE_VERSION &&
+          JSON.stringify(parsed.recipes) === JSON.stringify(candidate)
+            ? 'confirmed'
+            : 'absent';
+      } catch {
+        settled = 'unknown';
+      }
+      if (settled === 'confirmed') return;
+      // 'absent' — the write provably did not land: ordinary
+      // failure, previous content intact, the real error surfaces.
+      // 'unknown' — the read-back itself failed or came back
+      // corrupt: the stored snapshot may already reference this
+      // recipe's photo files, so callers must keep them (the orphan
+      // sweeper reaps unreferenced files later).
+      if (settled === 'absent') throw writeError;
+      throw new LocalRecipeStoreError(
+        'write-uncertain',
+        'write outcome unknown — stored state may already contain it',
+      );
+    }
+  }
+
+  const guardWrites = () => {
+    if (!hydrated) {
+      return new LocalRecipeStoreError('not-hydrated', 'store used before hydrate()');
+    }
+    if (!writeAllowed) {
+      return new LocalRecipeStoreError('write-failed', 'hydration failed — refusing to overwrite');
+    }
+    return null;
+  };
 
   return {
     async hydrate() {
@@ -151,16 +206,8 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
     },
 
     save(recipe) {
-      if (!hydrated) {
-        return Promise.reject(
-          new LocalRecipeStoreError('not-hydrated', 'store used before hydrate()'),
-        );
-      }
-      if (!writeAllowed) {
-        return Promise.reject(
-          new LocalRecipeStoreError('write-failed', 'hydration failed — refusing to overwrite'),
-        );
-      }
+      const guardError = guardWrites();
+      if (guardError) return Promise.reject(guardError);
       if (validateStoredRecipe(recipe) === null) {
         return Promise.reject(
           new LocalRecipeStoreError(
@@ -176,41 +223,7 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         // the base of later saves.
         const candidate =
           index === -1 ? [...cache, recipe] : cache.map((r) => (r.id === recipe.id ? recipe : r));
-        try {
-          await persist(candidate);
-        } catch (writeError) {
-          // Ambiguous failure: the adapter may have raised AFTER the
-          // bytes were already flushed. Read the storage back before
-          // reporting — a confirmed snapshot reconciles to success.
-          let settled: 'confirmed' | 'absent' | 'unknown';
-          try {
-            const raw = await storage.getItem(LOCAL_RECIPES_STORAGE_KEY);
-            const parsed = raw == null ? null : (JSON.parse(raw) as StoredFile);
-            settled =
-              parsed != null &&
-              parsed.version === STORAGE_VERSION &&
-              JSON.stringify(parsed.recipes) === JSON.stringify(candidate)
-                ? 'confirmed'
-                : 'absent';
-          } catch {
-            settled = 'unknown';
-          }
-          if (settled === 'confirmed') {
-            cache = candidate;
-            return;
-          }
-          // 'absent' — the write provably did not land: ordinary
-          // failure, previous content intact, the real error surfaces.
-          // 'unknown' — the read-back itself failed or came back
-          // corrupt: the stored snapshot may already reference this
-          // recipe's photo files, so callers must keep them (the orphan
-          // sweeper reaps unreferenced files later).
-          if (settled === 'absent') throw writeError;
-          throw new LocalRecipeStoreError(
-            'write-uncertain',
-            'write outcome unknown — stored state may already contain it',
-          );
-        }
+        await persistCandidate(candidate);
         cache = candidate;
       });
       // Keep the queue alive after failures: swallow for the chain,
@@ -220,6 +233,23 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         () => undefined,
       );
       return run.then(() => recipe);
+    },
+
+    remove(id) {
+      const guardError = guardWrites();
+      if (guardError) return Promise.reject(guardError);
+      const run = queue.then(async () => {
+        // Removing an absent id is a confirmed no-op — nothing to write.
+        if (!cache.some((r) => r.id === id)) return;
+        const candidate = cache.filter((r) => r.id !== id);
+        await persistCandidate(candidate);
+        cache = candidate;
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
     },
   };
 }

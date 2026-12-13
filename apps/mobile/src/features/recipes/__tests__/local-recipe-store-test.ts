@@ -272,4 +272,88 @@ describe('local-recipe-store', () => {
     expect(file.recipes).toHaveLength(1);
     expect(file.recipes[0].title).toBe('Editada');
   });
+
+  it('removes a recipe and persists the smaller collection', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    await store.save(validRecipe('local-b'));
+    await store.remove('local-a');
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes.map((r: LocalRecipe) => r.id)).toEqual(['local-b']);
+  });
+
+  it('removing an absent id is a confirmed no-op — no write', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    storage.setItem.mockClear();
+    await store.remove('local-ghost');
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('refuses removal before hydration or after a failed one', async () => {
+    const unhydrated = createLocalRecipeStore(fakeStorage());
+    await expect(unhydrated.remove('local-a')).rejects.toThrow('before hydrate');
+    const storage = fakeStorage('{broken json');
+    const corrupt = createLocalRecipeStore(storage);
+    await corrupt.hydrate();
+    await expect(corrupt.remove('local-a')).rejects.toThrow('hydration failed');
+    expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBe('{broken json');
+  });
+
+  it('a provably-absent removal keeps the persisted collection untouched', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    const persisted = storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!;
+    storage.setItem.mockRejectedValueOnce(new Error('quota'));
+    await expect(store.remove('local-a')).rejects.toThrow('quota');
+    expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBe(persisted);
+    // The failed removal never reached the cache — a later save still
+    // builds on the collection containing local-a.
+    await store.save(validRecipe('local-b'));
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(2);
+  });
+
+  it('reconciles a removal that landed but reported failure', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      storage.map.set(key, value);
+      throw new Error('bridge error after flush');
+    });
+    await expect(store.remove('local-a')).resolves.toBeUndefined();
+    expect(JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!).recipes).toHaveLength(0);
+  });
+
+  it('reports an unverifiable removal as write-uncertain — files must be kept', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
+    await expect(store.remove('local-a')).rejects.toMatchObject({
+      name: 'LocalRecipeStoreError',
+      reason: 'write-uncertain',
+    });
+  });
+
+  it('serializes removes with saves — ordering guaranteed', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    // save(b) then remove(b) racing: the queue applies them in order.
+    await Promise.all([store.save(validRecipe('local-b')), store.remove('local-b')]);
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes.map((r: LocalRecipe) => r.id)).toEqual(['local-a']);
+  });
 });
