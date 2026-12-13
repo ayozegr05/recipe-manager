@@ -151,6 +151,8 @@ describe('IngredientsEditor', () => {
       pan().onUpdate({ handlerTag: 1, translationY: -100, absoluteY: 200, x: 0, y: 0 });
       pan().onFinalize({ handlerTag: 1, canceled: false });
     });
+    // The floating row settles into its slot before the reorder commits.
+    await act(async () => new Promise((r) => setTimeout(r, 200)));
     expect(onChange).toHaveBeenCalledWith([twoItems[1], twoItems[0]]);
   });
 });

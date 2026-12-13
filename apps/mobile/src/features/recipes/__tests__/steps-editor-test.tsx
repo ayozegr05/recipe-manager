@@ -140,6 +140,8 @@ describe('StepsEditor', () => {
       pan().onUpdate(move(120, 200)); // dy = 120 → past row 1
       pan().onFinalize({ handlerTag: 1, canceled: false });
     });
+    // The floating row settles into its slot before the reorder commits.
+    await act(async () => new Promise((r) => setTimeout(r, 200)));
     expect(onChange).toHaveBeenCalledWith([
       { id: 'b', text: 'Segundo' },
       { id: 'a', text: 'Primero' },
@@ -156,6 +158,9 @@ describe('StepsEditor', () => {
     await act(async () => {
       pan().onFinalize({ handlerTag: 1, canceled: true });
     });
+    // Wait out the settle — the floating clone unmounts, restoring the
+    // single text-0 in the tree.
+    await act(async () => new Promise((r) => setTimeout(r, 200)));
     expect(onChange).not.toHaveBeenCalled();
     expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Primero');
   });

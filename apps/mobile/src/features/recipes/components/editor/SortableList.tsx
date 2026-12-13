@@ -43,6 +43,8 @@ const NEIGHBOR_MS = 170;
  * and the neighbor rows stutter back and forth.
  */
 const HYSTERESIS_PX = 4;
+/** Ease used to land the floating row into its slot on release. */
+const SETTLE_MS = 120;
 
 /**
  * Drop slot for a vertical drag, from cumulative tops and per-row
@@ -154,6 +156,13 @@ interface DragShared {
   rawTarget: SharedValue<number>;
 }
 
+interface DragState<T> {
+  index: number;
+  /** Row top inside the viewport when the drag armed (tops − scroll). */
+  armTop: number;
+  item: T | null;
+}
+
 interface SortableRowProps {
   index: number;
   shared: DragShared;
@@ -197,9 +206,11 @@ function SortableRow({ index, shared, zIndex, elevation, onLayout, children }: S
     },
   );
   const style = useAnimatedStyle(() => ({
-    transform: [
-      { translateY: index === shared.index.value ? shared.translate.value : shift.value },
-    ],
+    // The dragged row renders as a floating overlay outside the
+    // ScrollView — its slot here stays as an invisible placeholder that
+    // shifted neighbors slide over; the visible gap opens at the target.
+    opacity: index === shared.index.value ? 0 : 1,
+    transform: [{ translateY: index === shared.index.value ? 0 : shift.value }],
   }));
   return (
     <Animated.View collapsable={false} onLayout={onLayout} style={[style, { zIndex, elevation }]}>
@@ -247,10 +258,11 @@ export function SortableList<T>({
   const scrollRef = useAnimatedRef<ScrollView>();
   const heightsRef = useRef(new Map<string, number>());
   const dragRef = useRef<{ index: number } | null>(null);
+  const armTopRef = useRef(0);
   const cancelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // `drag` exists only to drive render-time concerns (zIndex, isDragging,
-  // scroll lock) — the position itself is animated, never in state.
-  const [drag, setDrag] = useState<{ index: number } | null>(null);
+  // scroll lock, the floating row) — positions are animated, never state.
+  const [drag, setDrag] = useState<DragState<T> | null>(null);
   const dataRef = useRef(data);
   const keyExtractorRef = useRef(keyExtractor);
   dataRef.current = data;
@@ -475,6 +487,26 @@ export function SortableList<T>({
   const endDragRef = useRef(endDrag);
   endDragRef.current = endDrag;
 
+  /**
+   * Landing path for every drag end: the floating row eases to its slot
+   * (or back home on cancel), then the shared state resets and — on a
+   * committed drop — the reorder fires. Keeping this on JS makes the
+   * timer bookkeeping trivial; the row's visual position rides
+   * `gestureDy`, which nothing else writes once the gesture finalized.
+   */
+  const settleTo = (from: number, to: number, commit: boolean) => {
+    if (cancelTimerRef.current) clearTimeout(cancelTimerRef.current);
+    const tops = shared.tops.value;
+    const slotTop = (tops[to] ?? tops[from] ?? 0) - shared.scrollCmd.value;
+    shared.gestureDy.value = withTiming(slotTop - armTopRef.current, { duration: SETTLE_MS });
+    cancelTimerRef.current = setTimeout(() => {
+      resetShared();
+      endDragRef.current(from, to, commit);
+    }, SETTLE_MS + 40);
+  };
+  const settleToRef = useRef(settleTo);
+  settleToRef.current = settleTo;
+
   const beginDrag = (index: number) => {
     kb?.viewportRef?.current?.measureInWindow?.((_x, y, _w, h) => {
       shared.wrapPageY.value = y;
@@ -482,6 +514,8 @@ export function SortableList<T>({
       wrapYRef.current = y;
     });
     syncGeometryRef.current();
+    const armTop = (shared.tops.value[index] ?? 0) - shared.scroll.value;
+    armTopRef.current = armTop;
     dragRef.current = { index };
     shared.gestureDy.value = 0;
     shared.translate.value = 0;
@@ -505,7 +539,7 @@ export function SortableList<T>({
       lastTrDir: 1,
       lines: [],
     };
-    setDrag({ index });
+    setDrag({ index, armTop, item: dataRef.current[index] ?? null });
   };
 
   const pan = usePanGesture({
@@ -536,24 +570,19 @@ export function SortableList<T>({
       'worklet';
       const i = shared.index.value;
       const wasActive = shared.active.value;
-      if (i >= 0) {
-        if (wasActive && !e.canceled) {
-          // Final target without the hysteresis dead-band — the drop
-          // lands exactly where the math puts it.
-          const t = computeDropIndex(
-            shared.tops.value,
-            shared.heights.value,
-            i,
-            shared.translate.value,
-          );
-          runOnJS(endDragRef.current)(i, t, true);
-        } else {
-          runOnJS(endDragRef.current)(i, i, false);
-        }
+      if (i < 0) {
+        resetShared();
+        return;
       }
-      // Shared state resets atomically — nothing can leak into the next
-      // drag, whichever path brought the gesture to an end.
-      resetShared();
+      const commit = wasActive && !e.canceled;
+      // Final target without the hysteresis dead-band — the drop lands
+      // exactly where the math puts it.
+      const t = commit
+        ? computeDropIndex(shared.tops.value, shared.heights.value, i, shared.translate.value)
+        : i;
+      // The floating row eases to its slot, then the shared state resets
+      // and the reorder commits — all on the JS side via settleTo.
+      runOnJS(settleToRef.current)(i, t, commit);
     },
   });
 
@@ -567,12 +596,22 @@ export function SortableList<T>({
     if (cancelTimerRef.current) clearTimeout(cancelTimerRef.current);
     cancelTimerRef.current = setTimeout(() => {
       if (dragRef.current != null && !shared.active.value) {
-        resetShared();
-        dragRef.current = null;
-        setDrag(null);
+        settleToRef.current(dragRef.current.index, dragRef.current.index, false);
       }
     }, 32);
   };
+
+  /**
+   * The floating row's only driver: the raw pan translation. It lives
+   * OUTSIDE the ScrollView so no scroll compensation ever feeds its
+   * position — the previous in-content translate had to offset the
+   * painted scroll, and when that compensation landed in a different
+   * native frame than the scroll offset itself the row visibly strobed.
+   * During the settle animation `gestureDy` is eased to the slot.
+   */
+  const overlayStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: shared.gestureDy.value }],
+  }));
 
   return (
     <GestureDetector gesture={pan}>
@@ -619,6 +658,19 @@ export function SortableList<T>({
           })}
           {footer}
         </Animated.ScrollView>
+        {drag != null && drag.item != null && (
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.dragOverlay, { top: drag.armTop }, overlayStyle]}
+            testID={`${testID}-overlay`}
+          >
+            {renderItem(drag.item, drag.index, {
+              isDragging: true,
+              onDragStart: () => {},
+              onDragEnd: () => {},
+            })}
+          </Animated.View>
+        )}
         {drag != null && (
           <View pointerEvents="none" style={styles.debugOverlay}>
             <Text style={styles.debugText}>
@@ -638,6 +690,13 @@ export function SortableList<T>({
 
 const styles = StyleSheet.create({
   viewport: { flex: 1 },
+  dragOverlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    zIndex: 30,
+    elevation: 8,
+  },
   debugOverlay: {
     position: 'absolute',
     top: 4,

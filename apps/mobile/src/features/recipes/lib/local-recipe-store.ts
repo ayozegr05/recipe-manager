@@ -1,6 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { withTimeout } from '@/lib/withTimeout';
-import { validateStoredRecipe, type LocalRecipe } from '../data/local-recipe';
+import {
+  explainStoredRecipe,
+  validateStoredRecipe,
+  type LocalRecipe,
+} from '../data/local-recipe';
 
 /**
  * PROVISIONAL local recipe storage — Phase 2D's offline stand-in for the
@@ -124,6 +128,16 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           // Duplicate recipe ids would silently overwrite each other.
           new Set(parsed.recipes.map((r) => (r as LocalRecipe).id)).size !== parsed.recipes.length
         ) {
+          // Surface WHY the payload failed — without this a rejected
+          // record is indistinguishable from a missing one on-device.
+          const bad = Array.isArray(parsed?.recipes)
+            ? parsed.recipes.findIndex((r) => validateStoredRecipe(r) === null)
+            : -1;
+          console.warn(
+            `[recipes] stored file rejected: ${
+              bad >= 0 ? `recipes[${bad}] → ${explainStoredRecipe(parsed.recipes[bad])}` : 'shape'
+            }`,
+          );
           writeAllowed = false;
           return { status: 'corrupt', recipes: [] };
         }
@@ -149,7 +163,10 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       }
       if (validateStoredRecipe(recipe) === null) {
         return Promise.reject(
-          new LocalRecipeStoreError('invalid', 'recipe fails storage validation'),
+          new LocalRecipeStoreError(
+            'invalid',
+            `recipe fails storage validation: ${explainStoredRecipe(recipe)}`,
+          ),
         );
       }
       const run = queue.then(async () => {

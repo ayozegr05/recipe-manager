@@ -151,6 +151,9 @@ describe('clampScrollY', () => {
  */
 describe('gesture rendering', () => {
   const items = Array.from({ length: 20 }, (_, i) => ({ id: `r${i}` }));
+  // The release animates the floating row into its slot for ~160ms
+  // before the reorder commits — let that settle timer elapse.
+  const settle = () => act(async () => new Promise((r) => setTimeout(r, 200)));
 
   it('performs zero React renders while the gesture moves', async () => {
     let renderCalls = 0;
@@ -185,6 +188,7 @@ describe('gesture rendering', () => {
     expect(renderCalls).toBe(baseline);
     // Release commits the order — the drop index math still governs.
     await act(async () => pan().onFinalize({ handlerTag: 1, canceled: false }));
+    await settle();
   });
 
   it('still commits the boundary-crossing drop on release', async () => {
@@ -211,6 +215,7 @@ describe('gesture rendering', () => {
       pan().onFinalize({ handlerTag: 1, canceled: false });
     });
     // dy=120 on 64px rows: center lands at 152 > tops[2]=128.
+    await settle();
     expect(onReorder).toHaveBeenCalledWith(0, 2);
   });
 
@@ -237,6 +242,7 @@ describe('gesture rendering', () => {
       pan().onUpdate(move(120, 200));
       pan().onFinalize({ handlerTag: 1, canceled: true });
     });
+    await settle();
     expect(onReorder).not.toHaveBeenCalled();
   });
 
@@ -277,5 +283,6 @@ describe('gesture rendering', () => {
     await act(async () => tick());
     expect(__reanimatedRegistry.scrollToCalls.length).toBeGreaterThan(0);
     await act(async () => pan().onFinalize({ handlerTag: 1, canceled: false }));
+    await settle();
   });
 });

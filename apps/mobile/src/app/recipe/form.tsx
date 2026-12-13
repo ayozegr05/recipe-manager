@@ -90,6 +90,10 @@ export default function RecipeFormScreen() {
   const [revealed, setRevealed] = useState<ReadonlySet<keyof DraftErrors>>(new Set());
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
+  // Diagnostic surface: the store error's own message (e.g. which
+  // validation rule rejected the recipe) — shown under the localized
+  // caption so a screenshot pinpoints the failure.
+  const [saveErrorDetail, setSaveErrorDetail] = useState<string | null>(null);
   const [photoNotice, setPhotoNotice] = useState<MessageKey | null>(null);
   const [photosBusy, setPhotosBusy] = useState(false);
   // The form initializes once per editing session — returning from the
@@ -395,6 +399,7 @@ export default function RecipeFormScreen() {
       router.replace(`/recipe/${recipe.id}` as Href);
     } catch (error) {
       setSaveFailed(true); // draft untouched — the user can retry
+      setSaveErrorDetail(error instanceof Error ? error.message : String(error));
       // The write's landing could not be proven: photo files of this
       // session might already be referenced by stored data.
       uncertainWriteRef.current =
@@ -463,6 +468,7 @@ export default function RecipeFormScreen() {
           {saveFailed ? (
             <AppText variant="caption" color="error" testID="form-save-error">
               {t('recipeEditor.saveError')}
+              {saveErrorDetail ? ` — ${saveErrorDetail}` : ''}
             </AppText>
           ) : null}
           <View style={styles.navRow}>

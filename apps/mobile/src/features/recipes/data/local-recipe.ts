@@ -190,6 +190,33 @@ function isValidPhoto(value: unknown): value is LocalRecipePhoto {
   );
 }
 
+/**
+ * Diagnostic twin of validateStoredRecipe — returns a short label for
+ * the first failing rule (e.g. 'ingredients[3].unit'), or null when the
+ * record is valid. Used to make rejections diagnosable on-device.
+ */
+export function explainStoredRecipe(value: unknown): string | null {
+  if (validateStoredRecipe(value) !== null) return null;
+  if (!isRecord(value)) return 'not-object';
+  if (typeof value.id !== 'string' || !value.id.startsWith(LOCAL_RECIPE_ID_PREFIX)) return 'id';
+  if (!Array.isArray(value.ingredients)) return 'ingredients';
+  for (let i = 0; i < value.ingredients.length; i++) {
+    if (!isValidIngredient(value.ingredients[i])) return `ingredients[${i}]`;
+  }
+  if (!hasUniqueIds(value.ingredients as RecipeIngredient[])) return 'ingredients.ids';
+  if (!Array.isArray(value.steps)) return 'steps';
+  for (let i = 0; i < value.steps.length; i++) {
+    if (!isValidStep(value.steps[i])) return `steps[${i}]`;
+  }
+  if (!Array.isArray(value.photos)) return 'photos';
+  for (let i = 0; i < value.photos.length; i++) {
+    if (!isValidPhoto(value.photos[i])) return `photos[${i}]`;
+  }
+  if (!isValidIsoDate(value.createdAt)) return 'createdAt';
+  if (!isValidIsoDate(value.updatedAt)) return 'updatedAt';
+  return 'fields';
+}
+
 /** Returns the record when valid, null when it should be discarded. */
 export function validateStoredRecipe(value: unknown): LocalRecipe | null {
   if (!isRecord(value)) return null;
