@@ -91,6 +91,13 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
         options={{
           headerRight: () => (
             <View style={styles.headerActions}>
+              <IconButton
+                icon={HeartIcon}
+                accessibilityLabel={t(favorite ? 'favorites.remove' : 'favorites.add')}
+                tone={favorite ? 'primary' : 'text'}
+                onPress={() => toggleFavorite(recipe.id)}
+                testID="detail-favorite"
+              />
               {editable ? (
                 <IconButton
                   icon={EllipsisVertical}
@@ -100,13 +107,6 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
                   testID="detail-menu-button"
                 />
               ) : null}
-              <IconButton
-                icon={HeartIcon}
-                accessibilityLabel={t(favorite ? 'favorites.remove' : 'favorites.add')}
-                tone={favorite ? 'primary' : 'text'}
-                onPress={() => toggleFavorite(recipe.id)}
-                testID="detail-favorite"
-              />
             </View>
           ),
         }}
