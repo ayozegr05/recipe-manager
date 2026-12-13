@@ -5,37 +5,57 @@ import { getCatalogIngredient } from '../data/ingredients';
 import { normalizeText } from './filter';
 
 /**
- * Canonical identity keys of an ingredient entry. A catalog entry
- * owns its `id:` key plus a `name:` key per localized label and
- * alias, so a custom "Tomate" typed by hand still collides with the
- * catalog tomato — the user sees the same ingredient either way.
- * A custom entry only owns its normalized name.
+ * Candidate stems for a normalized word — a lightweight Spanish
+ * plural heuristic, not a dictionary: +s and +es plurals plus the
+ * -z → -ces swap ('seco' ≡ 'secos', 'limón' ≡ 'limones',
+ * 'nuez' ≡ 'nueces', 'guisante' ≡ 'guisantes'). Over-matching only
+ * ever raises the collision prompt — nothing merges silently.
  */
-function identityKeys(entry: RecipeIngredient): Set<string> {
-  const keys = new Set<string>();
+function wordStems(word: string): Set<string> {
+  const stems = new Set([word]);
+  if (word.endsWith('ces')) stems.add(`${word.slice(0, -3)}z`);
+  if (word.endsWith('es')) stems.add(word.slice(0, -2));
+  if (word.endsWith('s')) stems.add(word.slice(0, -1));
+  return stems;
+}
+
+/**
+ * Normalized text equality tolerant to simple plurals: same word
+ * count and every word sharing at least one stem candidate with its
+ * counterpart. Applied to prep notes and to custom-name ↔ catalog
+ * matching — 'Tomates secos' still reads as 'tomate seco'.
+ */
+export function textsEquivalent(a: string, b: string): boolean {
+  const wa = normalizeText(a).split(/\s+/).filter(Boolean);
+  const wb = normalizeText(b).split(/\s+/).filter(Boolean);
+  if (wa.length !== wb.length) return false;
+  return wa.every((w, i) => [...wordStems(w)].some((s) => wordStems(wb[i]).has(s)));
+}
+
+/**
+ * Display names an entry can match by: a catalog entry owns its
+ * localized labels (EN + ES) and every alias, so a hand-typed
+ * "Tomate" still collides with the catalog tomato; a custom entry
+ * only owns its own name.
+ */
+function namesOf(entry: RecipeIngredient): string[] {
   if (entry.ingredientId != null) {
-    keys.add(`id:${entry.ingredientId}`);
     const catalog = getCatalogIngredient(entry.ingredientId);
-    if (catalog != null) {
-      for (const name of [en[catalog.labelKey], es[catalog.labelKey], ...catalog.aliases]) {
-        if (typeof name === 'string') keys.add(`name:${normalizeText(name)}`);
-      }
-    }
-    return keys;
+    if (catalog == null) return [];
+    return [en[catalog.labelKey], es[catalog.labelKey], ...catalog.aliases].filter(
+      (n): n is string => typeof n === 'string',
+    );
   }
-  if (entry.customName != null && entry.customName.trim() !== '') {
-    keys.add(`name:${normalizeText(entry.customName)}`);
-  }
-  return keys;
+  return entry.customName != null && entry.customName.trim() !== '' ? [entry.customName] : [];
 }
 
 /**
  * Finds the first entry equivalent to `entry` — same canonical
  * identity AND same normalized prep note AND same toTaste flag.
- * The measurement unit deliberately does NOT take part: "2 kg of
- * chicken" and "300 g of chicken" are the same ingredient measured
- * differently, and the user still deserves the collision prompt
- * (summed when the units convert, kept separate otherwise). Only a
+ * Identity matches on the catalog id or on any shared name
+ * (localized label, alias or custom name, plural-tolerant); the
+ * measurement unit deliberately does NOT take part ("2 kg of
+ * chicken" vs "300 g of chicken" still deserves the prompt). Only a
  * different preparation note or a counted/to-taste change is
  * legitimately distinct and never flagged. The entry itself is
  * excluded by id so edit-mode comparisons work unchanged.
@@ -44,17 +64,20 @@ export function findDuplicateIngredient(
   list: readonly RecipeIngredient[],
   entry: RecipeIngredient,
 ): RecipeIngredient | undefined {
-  const keys = identityKeys(entry);
-  if (keys.size === 0) return undefined;
-  const note = normalizeText(entry.note ?? '');
+  const names = namesOf(entry);
+  const note = entry.note ?? '';
   const toTaste = entry.toTaste === true;
-  return list.find(
-    (existing) =>
-      existing.id !== entry.id &&
-      [...identityKeys(existing)].some((k) => keys.has(k)) &&
+  return list.find((existing) => {
+    if (existing.id === entry.id) return false;
+    const sameIdentity =
+      (entry.ingredientId != null && existing.ingredientId === entry.ingredientId) ||
+      namesOf(existing).some((n) => names.some((m) => textsEquivalent(n, m)));
+    return (
+      sameIdentity &&
       (existing.toTaste === true) === toTaste &&
-      normalizeText(existing.note ?? '') === note,
-  );
+      textsEquivalent(existing.note ?? '', note)
+    );
+  });
 }
 
 /**

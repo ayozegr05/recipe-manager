@@ -223,6 +223,8 @@ export const es: Messages = {
   'ingredients.chicken': 'Pollo',
   'ingredients.green-beans': 'Judías verdes',
   'ingredients.tomato': 'Tomate',
+  'ingredients.tomate-frito': 'Tomate frito',
+  'ingredients.tomate-seco': 'Tomate seco',
   'ingredients.saffron': 'Azafrán',
   'ingredients.chicken-stock': 'Caldo de pollo',
   'ingredients.salt': 'Sal',

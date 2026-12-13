@@ -15,6 +15,8 @@ export type IngredientId =
   | 'chicken'
   | 'green-beans'
   | 'tomato'
+  | 'tomate-frito'
+  | 'tomate-seco'
   | 'saffron'
   | 'chicken-stock'
   | 'salt'
@@ -83,6 +85,18 @@ export const INGREDIENT_CATALOG: readonly CatalogIngredient[] = [
     hasImage: false,
   },
   { id: 'tomato', labelKey: 'ingredients.tomato', aliases: ['tomate'], hasImage: true },
+  {
+    id: 'tomate-frito',
+    labelKey: 'ingredients.tomate-frito',
+    aliases: ['tomate frito', 'salsa de tomate'],
+    hasImage: false,
+  },
+  {
+    id: 'tomate-seco',
+    labelKey: 'ingredients.tomate-seco',
+    aliases: ['tomate seco', 'tomate deshidratado'],
+    hasImage: false,
+  },
   { id: 'saffron', labelKey: 'ingredients.saffron', aliases: ['azafrán'], hasImage: false },
   {
     id: 'chicken-stock',

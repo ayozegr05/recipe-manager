@@ -222,6 +222,8 @@ export const en = {
   'ingredients.chicken': 'Chicken',
   'ingredients.green-beans': 'Green beans',
   'ingredients.tomato': 'Tomato',
+  'ingredients.tomate-frito': 'Fried tomato',
+  'ingredients.tomate-seco': 'Dried tomato',
   'ingredients.saffron': 'Saffron',
   'ingredients.chicken-stock': 'Chicken stock',
   'ingredients.salt': 'Salt',

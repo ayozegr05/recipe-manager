@@ -346,6 +346,70 @@ describe('IngredientsEditor — duplicates', () => {
     ]);
   });
 
+  it('treats plural and singular prep notes as the same note', async () => {
+    const onChange = jest.fn();
+    const items: RecipeIngredient[] = [
+      { id: 'i1', ingredientId: 'tomato', quantity: 3, unit: 'unit', note: 'secos' },
+    ];
+    await renderWithProviders(
+      <IngredientsEditor ingredients={items} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'tomato');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-tomato'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '4');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-unit'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-note'), 'Seco');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    // "secos" ≡ "seco" — same normalized note → collision prompt.
+    expect(screen.getByTestId('ingredients-editor-duplicate')).toBeTruthy();
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-sum'));
+    expect(onChange).toHaveBeenCalledWith([{ ...items[0], quantity: 7 }]);
+  });
+
+  it('matches plural custom names against catalog labels', async () => {
+    const onChange = jest.fn();
+    const items: RecipeIngredient[] = [
+      { id: 'i1', ingredientId: 'tomato', quantity: 3, unit: 'unit' },
+    ];
+    await renderWithProviders(
+      <IngredientsEditor ingredients={items} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-custom'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-custom-name'), 'Tomates');
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '4');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-unit'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-sum'));
+    expect(onChange).toHaveBeenCalledWith([{ ...items[0], quantity: 7 }]);
+  });
+
+  it('keeps distinct products separate — tomate frito vs tomate', async () => {
+    const onChange = jest.fn();
+    const items: RecipeIngredient[] = [
+      { id: 'i1', ingredientId: 'tomato', quantity: 3, unit: 'unit' },
+    ];
+    await renderWithProviders(
+      <IngredientsEditor ingredients={items} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'tomate frito');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-tomate-frito'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '200');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-g'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    // Different product — no collision at all.
+    expect(screen.queryByTestId('ingredients-editor-duplicate')).toBeNull();
+    expect(onChange).toHaveBeenCalledWith([
+      ...items,
+      expect.objectContaining({ ingredientId: 'tomate-frito' }),
+    ]);
+  });
+
   it('merges an edited row into its twin and drops the edited id', async () => {
     const onChange = jest.fn();
     const items: RecipeIngredient[] = [
