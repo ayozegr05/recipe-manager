@@ -8,15 +8,18 @@ export interface DuplicateIngredientDialogProps {
   visible: boolean;
   /** Display name of the colliding ingredient, interpolated in the body. */
   name: string;
+  /** Formatted quantity+unit of the entry already in the list ("2 kg"). */
+  existing?: string;
   /**
-   * 'merge' — numeric duplicate: sum quantities / add separately /
-   * cancel. 'notice' — identical to-taste entry: acknowledge only,
-   * the duplicate is never written.
+   * 'merge' — summable duplicate (same or convertible unit):
+   * sum / separate / cancel. 'separate' — same ingredient with an
+   * unconvertible unit: keep separate or cancel. 'notice' — identical
+   * to-taste entry: acknowledge only, never written.
    */
-  variant: 'merge' | 'notice';
+  variant: 'merge' | 'separate' | 'notice';
   onSum?: () => void;
   onSeparate?: () => void;
-  /** Cancel (merge) or acknowledge (notice) — never writes the entry. */
+  /** Cancel or acknowledge — never writes the entry. */
   onDismiss: () => void;
   testID?: string;
 }
@@ -29,6 +32,7 @@ export interface DuplicateIngredientDialogProps {
 export function DuplicateIngredientDialog({
   visible,
   name,
+  existing,
   variant,
   onSum,
   onSeparate,
@@ -61,20 +65,32 @@ export function DuplicateIngredientDialog({
             {t(
               variant === 'merge'
                 ? 'recipeEditor.duplicate.body'
-                : 'recipeEditor.duplicate.toTasteBody',
-              { name },
+                : variant === 'separate'
+                  ? 'recipeEditor.duplicate.bodyUnit'
+                  : 'recipeEditor.duplicate.toTasteBody',
+              { name, existing: existing ?? '' },
             )}
           </AppText>
-          {variant === 'merge' ? (
+          {variant === 'notice' ? (
+            <Button
+              title={t('recipeEditor.duplicate.ok')}
+              variant="secondary"
+              onPress={onDismiss}
+              style={styles.ok}
+              testID={`${testID}-ok`}
+            />
+          ) : (
             <View style={styles.actions}>
-              <Button
-                title={t('recipeEditor.duplicate.sum')}
-                onPress={onSum}
-                testID={`${testID}-sum`}
-              />
+              {variant === 'merge' ? (
+                <Button
+                  title={t('recipeEditor.duplicate.sum')}
+                  onPress={onSum}
+                  testID={`${testID}-sum`}
+                />
+              ) : null}
               <Button
                 title={t('recipeEditor.duplicate.separate')}
-                variant="secondary"
+                variant={variant === 'merge' ? 'secondary' : 'primary'}
                 onPress={onSeparate}
                 testID={`${testID}-separate`}
               />
@@ -85,14 +101,6 @@ export function DuplicateIngredientDialog({
                 testID={`${testID}-cancel`}
               />
             </View>
-          ) : (
-            <Button
-              title={t('recipeEditor.duplicate.ok')}
-              variant="secondary"
-              onPress={onDismiss}
-              style={styles.ok}
-              testID={`${testID}-ok`}
-            />
           )}
         </View>
       </View>

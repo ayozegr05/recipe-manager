@@ -162,13 +162,14 @@ export const en = {
   'recipeEditor.editIngredient': 'Edit ingredient',
   'recipeEditor.removeIngredient': 'Remove ingredient',
   'recipeEditor.reorder': 'Reorder',
-  'recipeEditor.duplicate.title': 'Already in the list',
+  'recipeEditor.duplicate.title': 'Already in your list',
   'recipeEditor.duplicate.body':
-    '"%{name}" already appears with the same unit and preparation. Sum the quantities into one entry, or keep them separate?',
-  'recipeEditor.duplicate.toTasteBody':
-    '"%{name}" is already in the list marked "to taste" — the duplicate was not added.',
-  'recipeEditor.duplicate.sum': 'Sum quantities',
-  'recipeEditor.duplicate.separate': 'Add separately',
+    'You already have %{name} in your list (%{existing}). What would you like to do?',
+  'recipeEditor.duplicate.bodyUnit':
+    'You already have %{name} in your list in a different unit (%{existing}).',
+  'recipeEditor.duplicate.toTasteBody': 'You already have %{name} in your list marked "to taste".',
+  'recipeEditor.duplicate.sum': 'Add amounts together',
+  'recipeEditor.duplicate.separate': 'Add as a separate item',
   'recipeEditor.duplicate.ok': 'Got it',
   'recipeEditor.dragHandleHint':
     'Press and hold to drag, or use the actions menu to move up or down',

@@ -204,7 +204,7 @@ describe('IngredientsEditor — duplicates', () => {
     expect(next[2].id).not.toBe('i1');
   });
 
-  it('cancel writes nothing and reopens the sheet with the typed values', async () => {
+  it('cancel writes nothing and lands back on the list (no sheet)', async () => {
     const onChange = jest.fn();
     await renderWithProviders(
       <IngredientsEditor ingredients={withEgg} onChange={onChange} locale="en" />,
@@ -212,9 +212,10 @@ describe('IngredientsEditor — duplicates', () => {
     await addCollidingEgg();
     await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-cancel'));
     expect(onChange).not.toHaveBeenCalled();
-    // Sheet back on the details state, entry preserved for adjustment.
-    expect(screen.getByTestId('ingredient-sheet-state-details')).toBeTruthy();
-    expect(screen.getByTestId('ingredient-sheet-quantity')).toHaveProp('value', '4');
+    // The pending entry is dropped — the user is back on the list, not
+    // on a half-remembered sheet.
+    expect(screen.queryByTestId('ingredient-sheet-search')).toBeNull();
+    expect(screen.getByTestId('ingredients-editor-row-0')).toBeTruthy();
   });
 
   it('refuses an identical to-taste entry with a notice', async () => {
@@ -232,6 +233,8 @@ describe('IngredientsEditor — duplicates', () => {
     expect(onChange).not.toHaveBeenCalled();
     await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-ok'));
     expect(onChange).not.toHaveBeenCalled();
+    // Acknowledge → back on the list, the sheet stays closed.
+    expect(screen.queryByTestId('ingredient-sheet-search')).toBeNull();
   });
 
   it('allows the same ingredient with a different preparation note', async () => {
@@ -254,7 +257,27 @@ describe('IngredientsEditor — duplicates', () => {
     ]);
   });
 
-  it('allows the same ingredient measured in a different unit', async () => {
+  it('sums a different but convertible unit into the existing row (kg + g)', async () => {
+    const onChange = jest.fn();
+    const items: RecipeIngredient[] = [
+      { id: 'i1', ingredientId: 'chicken', quantity: 2, unit: 'kg' },
+    ];
+    await renderWithProviders(
+      <IngredientsEditor ingredients={items} onChange={onChange} locale="en" />,
+    );
+    await fireEvent.press(screen.getByTestId('ingredients-editor-add'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-search'), 'chicken');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-option-chicken'));
+    await fireEvent.changeText(screen.getByTestId('ingredient-sheet-quantity'), '300');
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-g'));
+    await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
+    // Different unit still warns — merging converts into the stored unit.
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-sum'));
+    expect(onChange).toHaveBeenCalledWith([{ ...items[0], quantity: 2.3 }]);
+  });
+
+  it('warns for an unconvertible unit — add separately or cancel only', async () => {
     const onChange = jest.fn();
     await renderWithProviders(
       <IngredientsEditor ingredients={withEgg} onChange={onChange} locale="en" />,
@@ -266,7 +289,11 @@ describe('IngredientsEditor — duplicates', () => {
     await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-field'));
     await fireEvent.press(screen.getByTestId('ingredient-sheet-unit-option-g'));
     await fireEvent.press(screen.getByTestId('ingredient-sheet-submit'));
-    expect(screen.queryByTestId('ingredients-editor-duplicate')).toBeNull();
+    // Same ingredient, unconvertible unit — the prompt offers only
+    // "add separately" / cancel; no sum button exists.
+    expect(screen.getByTestId('ingredients-editor-duplicate')).toBeTruthy();
+    expect(screen.queryByTestId('ingredients-editor-duplicate-sum')).toBeNull();
+    await fireEvent.press(screen.getByTestId('ingredients-editor-duplicate-separate'));
     expect(onChange).toHaveBeenCalledWith([
       ...withEgg,
       expect.objectContaining({ ingredientId: 'egg', quantity: 60, unit: 'g' }),

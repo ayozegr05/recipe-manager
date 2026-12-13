@@ -13,7 +13,7 @@ import { DragHandle } from './DragHandle';
 import { DuplicateIngredientDialog } from './DuplicateIngredientDialog';
 import { IngredientPickerSheet } from './IngredientPickerSheet';
 import { SortableList } from './SortableList';
-import { findDuplicateIngredient } from '../../lib/ingredient-match';
+import { findDuplicateIngredient, sumQuantities } from '../../lib/ingredient-match';
 import { UNIT_LABEL_KEYS } from '../IngredientRow';
 import type { MessageKey } from '@/i18n/locales/en';
 
@@ -92,13 +92,6 @@ export function IngredientsEditor({
     setSheetSession((n) => n + 1);
     setSheetOpen(true);
   };
-  /** Reopens the sheet on the details state with everything typed. */
-  const resume = (entry: RecipeIngredient) => {
-    setEditing(entry);
-    setSheetSession((n) => n + 1);
-    setSheetOpen(true);
-  };
-
   const applySubmit = (entry: RecipeIngredient) => {
     const exists = ingredients.some((i) => i.id === entry.id);
     onChange(
@@ -116,26 +109,28 @@ export function IngredientsEditor({
   };
 
   /**
-   * 'sum' folds the submitted quantity into the matched row — its id
-   * and position are preserved; an edited row being merged is removed.
-   * 'separate' commits the entry as its own row. 'dismiss' reopens the
-   * sheet so the user can differentiate the entry (note, unit, …).
+   * 'sum' folds the submitted quantity into the matched row (exact
+   * metric conversion applied when the units differ) — its id and
+   * position are preserved; an edited row being merged is removed.
+   * 'separate' commits the entry as its own row. 'dismiss' simply
+   * drops the pending entry — the user lands back on the list, never
+   * on a half-remembered sheet.
    */
   const resolveCollision = (action: 'sum' | 'separate' | 'dismiss') => {
     const pending = collision;
     setCollision(null);
     if (!pending) return;
     if (action === 'sum') {
-      const merged = (pending.match.quantity ?? 0) + (pending.entry.quantity ?? 0);
-      onChange(
-        ingredients
-          .filter((i) => i.id !== pending.entry.id)
-          .map((i) => (i.id === pending.match.id ? { ...i, quantity: merged } : i)),
-      );
+      const merged = sumQuantities(pending.match, pending.entry);
+      if (merged != null) {
+        onChange(
+          ingredients
+            .filter((i) => i.id !== pending.entry.id)
+            .map((i) => (i.id === pending.match.id ? { ...i, quantity: merged } : i)),
+        );
+      }
     } else if (action === 'separate') {
       applySubmit(pending.entry);
-    } else {
-      resume(pending.entry);
     }
   };
   const remove = (id: string) => onChange(ingredients.filter((i) => i.id !== id));
@@ -277,7 +272,14 @@ export function IngredientsEditor({
         <DuplicateIngredientDialog
           visible
           name={nameFor(collision.match)}
-          variant={collision.match.toTaste === true ? 'notice' : 'merge'}
+          existing={quantityFor(collision.match)}
+          variant={
+            collision.match.toTaste === true
+              ? 'notice'
+              : sumQuantities(collision.match, collision.entry) != null
+                ? 'merge'
+                : 'separate'
+          }
           onSum={() => resolveCollision('sum')}
           onSeparate={() => resolveCollision('separate')}
           onDismiss={() => resolveCollision('dismiss')}

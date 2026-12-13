@@ -160,12 +160,11 @@ export const es: Messages = {
   'recipeEditor.editIngredient': 'Editar ingrediente',
   'recipeEditor.removeIngredient': 'Eliminar ingrediente',
   'recipeEditor.reorder': 'Reordenar',
-  'recipeEditor.duplicate.title': 'Ya está en la lista',
-  'recipeEditor.duplicate.body':
-    '"%{name}" ya aparece con la misma unidad y preparación. ¿Sumar las cantidades en una sola entrada o mantenerlas por separado?',
-  'recipeEditor.duplicate.toTasteBody':
-    '"%{name}" ya está en la lista marcado "al gusto" — el duplicado no se ha añadido.',
-  'recipeEditor.duplicate.sum': 'Sumar cantidades',
+  'recipeEditor.duplicate.title': 'Ya lo tienes en la lista',
+  'recipeEditor.duplicate.body': 'Ya tienes %{name} en tu lista (%{existing}). ¿Qué quieres hacer?',
+  'recipeEditor.duplicate.bodyUnit': 'Ya tienes %{name} en tu lista con otra unidad (%{existing}).',
+  'recipeEditor.duplicate.toTasteBody': 'Ya tienes %{name} al gusto en tu lista.',
+  'recipeEditor.duplicate.sum': 'Sumar las cantidades',
   'recipeEditor.duplicate.separate': 'Añadir por separado',
   'recipeEditor.duplicate.ok': 'Entendido',
   'recipeEditor.dragHandleHint':
