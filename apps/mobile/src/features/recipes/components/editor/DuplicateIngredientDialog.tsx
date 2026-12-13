@@ -59,8 +59,9 @@ export function DuplicateIngredientDialog({
         />
         <View style={[styles.card, { backgroundColor: colors.surface }]}>
           {/* One plain sentence, no title+body split — the name is
-              lowercased so it reads naturally mid-phrase. */}
-          <AppText variant="body" testID={`${testID}-body`}>
+              lowercased so it reads naturally mid-phrase. Heading
+              weight: it is an attention prompt and must stand out. */}
+          <AppText variant="heading" testID={`${testID}-body`}>
             {t(
               variant === 'merge'
                 ? 'recipeEditor.duplicate.body'
