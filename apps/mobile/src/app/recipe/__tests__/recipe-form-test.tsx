@@ -798,6 +798,90 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
       alertSpy.mockRestore();
     }
   });
+
+  it('keeps staged photo files on remove/replace after an uncertain write', async () => {
+    const uncertain = {
+      hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
+      save: jest.fn(() =>
+        Promise.reject(new LocalRecipeStoreError('write-uncertain', 'outcome unknown')),
+      ),
+      remove: jest.fn(async () => {}),
+    };
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a'), asset('b')] });
+    await renderWithProviders(<RecipeFormScreen />, { store: uncertain });
+    await waitFor(() => screen.getByTestId('step-general'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => screen.getByTestId('photo-manager-item-1'));
+    await completeDraft();
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => screen.getByTestId('form-save-error'));
+    // Back to the photo step: the rows may leave the draft, but their
+    // files stay — the persisted snapshot may already reference them.
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await waitFor(() => screen.getByTestId('photo-manager-item-0'));
+    await fireEvent.press(screen.getByTestId('photo-manager-item-0'));
+    await fireEvent.press(screen.getByTestId('photo-manager-remove'));
+    expect(mockDeleteFile).not.toHaveBeenCalledWith('a.jpg');
+    // Replacing the remaining photo must keep the outgoing file too.
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('c')] });
+    await fireEvent.press(screen.getByTestId('photo-manager-item-0'));
+    await fireEvent.press(screen.getByTestId('photo-manager-replace'));
+    await waitFor(() => screen.getByTestId('photo-manager-item-0'));
+    expect(mockDeleteFile).not.toHaveBeenCalledWith('b.jpg');
+  });
+
+  it('shows a restart hint when writes stay blocked after an uncertain save', async () => {
+    const blocked = {
+      hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
+      save: jest
+        .fn()
+        .mockRejectedValueOnce(new LocalRecipeStoreError('write-uncertain', 'outcome unknown'))
+        .mockRejectedValue(new LocalRecipeStoreError('writes-blocked', 'blocked')),
+      remove: jest.fn(async () => {}),
+    };
+    mockPick.mockResolvedValue({ kind: 'assets', assets: [asset('a')] });
+    await renderWithProviders(<RecipeFormScreen />, { store: blocked });
+    await waitFor(() => screen.getByTestId('step-general'));
+    await addPhotosVia('photo-manager-empty');
+    await waitFor(() => screen.getByTestId('photo-manager-item-0'));
+    await completeDraft();
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => screen.getByTestId('form-save-error'));
+    // Retry — the store refuses writes until a reliable re-hydration.
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => screen.getByTestId('form-save-blocked'));
+    expect(screen.getByTestId('form-save-blocked')).toHaveTextContent(/restart/i);
+    // The later failure must NOT lift the photo protection armed by
+    // the uncertain write — the staged file still cannot be deleted.
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await waitFor(() => screen.getByTestId('photo-manager-item-0'));
+    await fireEvent.press(screen.getByTestId('photo-manager-item-0'));
+    await fireEvent.press(screen.getByTestId('photo-manager-remove'));
+    expect(mockDeleteFile).not.toHaveBeenCalledWith('a.jpg');
+  });
+
+  it('reuses the recipe id across save retries of a failed creation', async () => {
+    const flaky = {
+      hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
+      save: jest
+        .fn()
+        .mockRejectedValueOnce(new LocalRecipeStoreError('write-failed', 'quota'))
+        .mockImplementation(async (r: LocalRecipe) => r),
+      remove: jest.fn(async () => {}),
+    };
+    await renderWithProviders(<RecipeFormScreen />, { store: flaky });
+    await waitFor(() => screen.getByTestId('step-general'));
+    await completeDraft();
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => screen.getByTestId('form-save-error'));
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => expect(mockPush).toHaveBeenCalled());
+    const ids = flaky.save.mock.calls.map((call) => call[0].id);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toBe(ids[1]);
+  });
 });
 
 describe('RecipeFormScreen — post-save navigation', () => {

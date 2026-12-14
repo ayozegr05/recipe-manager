@@ -90,6 +90,9 @@ export default function RecipeFormScreen() {
   const [revealed, setRevealed] = useState<ReadonlySet<keyof DraftErrors>>(new Set());
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
+  // Set when the store refuses further writes after an uncertain
+  // write — the only recovery is a reliable re-hydration (restart).
+  const [saveBlocked, setSaveBlocked] = useState(false);
   // Set once a save commits — the actual navigation runs in the effect
   // below, on the commit where the draft is already gone. A POP issued
   // synchronously here would still be intercepted by usePreventRemove
@@ -112,10 +115,16 @@ export default function RecipeFormScreen() {
   // Synchronous re-entry guards — React state lags a frame, refs do not.
   const savingRef = useRef(false);
   const photoBusyRef = useRef(false);
-  // Set when the last save reported 'write-uncertain' — the persisted
-  // snapshot may already reference this session's new photo files, so
-  // a discard must NOT delete them (orphan cleanup reaps them safely).
+  // Set once a save reports 'write-uncertain' — the persisted snapshot
+  // may already reference this session's new photo files, so NO file
+  // may be deleted by discard, removal, replacement or any draft
+  // cleanup until a save is confirmed again (a subsequent failure can
+  // never lift the protection — only a proven committed state can).
   const uncertainWriteRef = useRef(false);
+  // Stable recipe id across save retries: an uncertain creation may
+  // already exist under this id — a retry must reuse it, never mint a
+  // fresh one.
+  const pendingIdRef = useRef<string | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
@@ -368,7 +377,9 @@ export default function RecipeFormScreen() {
         if (p.id !== photoId) return p;
         // Same draft id — cover flag and position are preserved; the old
         // file is cleaned now when staged, or post-save when stored.
-        if (p.isNew) deletePhotoFile(p.fileName);
+        // After an uncertain write the file may already be referenced
+        // by the persisted snapshot — keep it whatever happens.
+        if (p.isNew && !uncertainWriteRef.current) deletePhotoFile(p.fileName);
         return { ...p, fileName, isNew: true };
       });
       updateDraft({ photos });
@@ -385,8 +396,10 @@ export default function RecipeFormScreen() {
     if (savingRef.current || photoBusyRef.current) return;
     const photo = draft.photos.find((p) => p.id === photoId);
     // New staged files are deleted now; files referenced by the stored
-    // recipe are deleted only after a successful save.
-    if (photo?.isNew) deletePhotoFile(photo.fileName);
+    // recipe are deleted only after a successful save. After an
+    // uncertain write even staged files may already be referenced by
+    // the persisted snapshot — they are kept until a confirmed state.
+    if (photo?.isNew && !uncertainWriteRef.current) deletePhotoFile(photo.fileName);
     const photos = draft.photos.filter((p) => p.id !== photoId);
     const coverPhotoId =
       draft.coverPhotoId === photoId ? (photos[0]?.id ?? null) : draft.coverPhotoId;
@@ -413,31 +426,39 @@ export default function RecipeFormScreen() {
       const body = draftToRecipe(draft, sourceRecipe ?? undefined);
       const recipe: LocalRecipe = {
         ...body,
-        id: sourceRecipe?.id ?? `${LOCAL_RECIPE_ID_PREFIX}${createId()}`,
+        id: sourceRecipe?.id ?? (pendingIdRef.current ??= `${LOCAL_RECIPE_ID_PREFIX}${createId()}`),
         createdAt: sourceRecipe?.createdAt ?? now,
         updatedAt: now,
       };
       await saveLocalRecipe(recipe);
-      // Save committed — safe to drop files the recipe no longer uses.
+      // Save committed — the provider already reaped files dropped
+      // from the stored record against every confirmed recipe; staged
+      // files this session ended up not using can leave too.
       const keep = new Set(recipe.photos.map((p) => p.fileName));
-      sourceRecipe?.photos.forEach((p) => {
-        if (!keep.has(p.fileName)) deletePhotoFile(p.fileName);
-      });
       draft.photos.forEach((p) => {
         if (p.isNew && !keep.has(p.fileName)) deletePhotoFile(p.fileName);
       });
       savedRef.current = true;
       uncertainWriteRef.current = false;
+      pendingIdRef.current = null;
       const backToDetail = sourceRecipe != null;
       clearDraft();
       setSavedTarget({ id: recipe.id, backToDetail });
     } catch (error) {
       setSaveFailed(true); // draft untouched — the user can retry
       setSaveErrorDetail(error instanceof Error ? error.message : String(error));
-      // The write's landing could not be proven: photo files of this
-      // session might already be referenced by stored data.
-      uncertainWriteRef.current =
-        error instanceof LocalRecipeStoreError && error.reason === 'write-uncertain';
+      if (error instanceof LocalRecipeStoreError && error.reason === 'write-uncertain') {
+        // The write's landing could not be proven: photo files of this
+        // session might already be referenced by stored data. Once
+        // armed, the protection survives every later failure — only a
+        // confirmed save clears it.
+        uncertainWriteRef.current = true;
+      }
+      if (error instanceof LocalRecipeStoreError && error.reason === 'writes-blocked') {
+        // The store refuses further writes until a reliable
+        // re-hydration — tell the user to restart the app.
+        setSaveBlocked(true);
+      }
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -499,7 +520,11 @@ export default function RecipeFormScreen() {
         {/* Footer stays pinned above the system nav bar and the keyboard
             — navigation actions are never scrolled out of reach. */}
         <View style={styles.footer}>
-          {saveFailed ? (
+          {saveBlocked ? (
+            <AppText variant="caption" color="error" testID="form-save-blocked">
+              {t('recipeEditor.saveBlocked')}
+            </AppText>
+          ) : saveFailed ? (
             <AppText variant="caption" color="error" testID="form-save-error">
               {t('recipeEditor.saveError')}
               {saveErrorDetail ? ` — ${saveErrorDetail}` : ''}

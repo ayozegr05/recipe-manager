@@ -57,7 +57,8 @@ export interface RecipeStore {
 
 export class LocalRecipeStoreError extends Error {
   constructor(
-    public readonly reason: 'not-hydrated' | 'write-failed' | 'write-uncertain' | 'invalid',
+    public readonly reason:
+      'not-hydrated' | 'write-failed' | 'write-uncertain' | 'writes-blocked' | 'invalid',
     message: string,
   ) {
     super(message);
@@ -81,9 +82,42 @@ interface StoredFile {
  */
 const LOAD_TIMEOUT = Symbol('load-timeout');
 
+/**
+ * Recognizes ONLY a well-formed file of this storage version: correct
+ * structure, every record passing validateStoredRecipe, unique ids.
+ * Anything else returns null — unrecognizable content (bad version,
+ * wrong shape, invalid records) can prove neither that a write landed
+ * nor that it failed.
+ */
+function parseStoredRecipes(raw: string): LocalRecipe[] | null {
+  try {
+    const parsed = JSON.parse(raw) as StoredFile;
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      parsed.version !== STORAGE_VERSION ||
+      !Array.isArray(parsed.recipes) ||
+      !parsed.recipes.every((r) => validateStoredRecipe(r) !== null) ||
+      // Duplicate recipe ids would silently overwrite each other.
+      new Set(parsed.recipes.map((r) => (r as LocalRecipe).id)).size !== parsed.recipes.length
+    ) {
+      return null;
+    }
+    return parsed.recipes as LocalRecipe[];
+  } catch {
+    return null;
+  }
+}
+
 export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): RecipeStore {
   let hydrated = false;
   let writeAllowed = false;
+  // Set once a write's landing can neither be confirmed nor disproven:
+  // the committed cache may no longer match the persisted file, so a
+  // candidate built on it could silently resurrect a deleted recipe or
+  // drop one that secretly landed. Mutations stay refused until a
+  // fresh, reliable hydrate() — conservative by design.
+  let writesBlocked = false;
   let cache: LocalRecipe[] = [];
   // Serializes every mutation — ordering guaranteed under concurrency.
   let queue: Promise<void> = Promise.resolve();
@@ -106,28 +140,47 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
     } catch (writeError) {
       // Ambiguous failure: the adapter may have raised AFTER the
       // bytes were already flushed. Read the storage back before
-      // reporting — a confirmed snapshot reconciles to success.
-      let settled: 'confirmed' | 'absent' | 'unknown';
+      // reporting — a confirmed snapshot reconciles to success. The
+      // read-back is bounded by the same timeout as hydration: a hung
+      // read cannot leave the outcome pending forever.
+      let raw: string | null | typeof LOAD_TIMEOUT | undefined;
       try {
-        const raw = await storage.getItem(LOCAL_RECIPES_STORAGE_KEY);
-        const parsed = raw == null ? null : (JSON.parse(raw) as StoredFile);
-        settled =
-          parsed != null &&
-          parsed.version === STORAGE_VERSION &&
-          JSON.stringify(parsed.recipes) === JSON.stringify(candidate)
-            ? 'confirmed'
-            : 'absent';
+        raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
+          storage.getItem(LOCAL_RECIPES_STORAGE_KEY),
+          LOAD_TIMEOUT_MS,
+          LOAD_TIMEOUT,
+        );
       } catch {
+        raw = undefined;
+      }
+      let settled: 'confirmed' | 'absent' | 'unknown';
+      if (raw === LOAD_TIMEOUT || raw === undefined) {
         settled = 'unknown';
+      } else if (raw == null) {
+        // Nothing stored — the write provably never landed.
+        settled = 'absent';
+      } else {
+        const stored = parseStoredRecipes(raw);
+        // Only a RECOGNIZABLE snapshot can refute the write — valid
+        // JSON with a foreign version/shape/content proves nothing.
+        settled =
+          stored == null
+            ? 'unknown'
+            : JSON.stringify(stored) === JSON.stringify(candidate)
+              ? 'confirmed'
+              : 'absent';
       }
       if (settled === 'confirmed') return;
       // 'absent' — the write provably did not land: ordinary
       // failure, previous content intact, the real error surfaces.
-      // 'unknown' — the read-back itself failed or came back
-      // corrupt: the stored snapshot may already reference this
-      // recipe's photo files, so callers must keep them (the orphan
-      // sweeper reaps unreferenced files later).
       if (settled === 'absent') throw writeError;
+      // 'unknown' — the cache can no longer be trusted to match the
+      // persisted file: the stored snapshot may already reference this
+      // recipe's photo files (callers keep them — the orphan sweeper
+      // reaps them later) AND any further candidate would be built on
+      // a stale base. Writes stay blocked until hydrate() re-reads a
+      // reliable state.
+      writesBlocked = true;
       throw new LocalRecipeStoreError(
         'write-uncertain',
         'write outcome unknown — stored state may already contain it',
@@ -139,6 +192,12 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
     if (!hydrated) {
       return new LocalRecipeStoreError('not-hydrated', 'store used before hydrate()');
     }
+    if (writesBlocked) {
+      return new LocalRecipeStoreError(
+        'writes-blocked',
+        'previous write outcome unknown — writes blocked until re-hydration or app restart',
+      );
+    }
     if (!writeAllowed) {
       return new LocalRecipeStoreError('write-failed', 'hydration failed — refusing to overwrite');
     }
@@ -147,6 +206,10 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
 
   return {
     async hydrate() {
+      // A fresh read re-evaluates everything — the only way out of a
+      // post-'write-uncertain' block is this reliable re-hydration (or
+      // an app restart, which hydrates on launch anyway).
+      writesBlocked = false;
       let raw: string | null | typeof LOAD_TIMEOUT;
       try {
         raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
@@ -172,37 +235,30 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         cache = [];
         return { status: 'empty', recipes: [] };
       }
-      try {
-        const parsed = JSON.parse(raw) as StoredFile;
-        if (
-          typeof parsed !== 'object' ||
-          parsed === null ||
-          parsed.version !== STORAGE_VERSION ||
-          !Array.isArray(parsed.recipes) ||
-          !parsed.recipes.every((r) => validateStoredRecipe(r) !== null) ||
-          // Duplicate recipe ids would silently overwrite each other.
-          new Set(parsed.recipes.map((r) => (r as LocalRecipe).id)).size !== parsed.recipes.length
-        ) {
-          // Surface WHY the payload failed — without this a rejected
-          // record is indistinguishable from a missing one on-device.
-          const bad = Array.isArray(parsed?.recipes)
-            ? parsed.recipes.findIndex((r) => validateStoredRecipe(r) === null)
-            : -1;
-          console.warn(
-            `[recipes] stored file rejected: ${
-              bad >= 0 ? `recipes[${bad}] → ${explainStoredRecipe(parsed.recipes[bad])}` : 'shape'
-            }`,
-          );
-          writeAllowed = false;
-          return { status: 'corrupt', recipes: [] };
+      const recipes = parseStoredRecipes(raw);
+      if (recipes == null) {
+        // Surface WHY the payload failed — without this a rejected
+        // record is indistinguishable from a missing one on-device.
+        let parsed: StoredFile | undefined;
+        try {
+          parsed = JSON.parse(raw) as StoredFile;
+        } catch {
+          parsed = undefined;
         }
-        cache = parsed.recipes as LocalRecipe[];
-        writeAllowed = true;
-        return { status: 'ready', recipes: [...cache] };
-      } catch {
+        const bad = Array.isArray(parsed?.recipes)
+          ? parsed.recipes.findIndex((r) => validateStoredRecipe(r) === null)
+          : -1;
+        console.warn(
+          `[recipes] stored file rejected: ${
+            bad >= 0 ? `recipes[${bad}] → ${explainStoredRecipe(parsed?.recipes?.[bad])}` : 'shape'
+          }`,
+        );
         writeAllowed = false;
         return { status: 'corrupt', recipes: [] };
       }
+      cache = recipes;
+      writeAllowed = true;
+      return { status: 'ready', recipes: [...cache] };
     },
 
     save(recipe) {
@@ -217,6 +273,12 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         );
       }
       const run = queue.then(async () => {
+        // Re-checked INSIDE the queue: an operation enqueued while
+        // writes were still allowed must refuse to run if an earlier
+        // write went 'uncertain' — its candidate would be built on a
+        // cache that may no longer match the persisted file.
+        const queueGuard = guardWrites();
+        if (queueGuard) throw queueGuard;
         const index = cache.findIndex((r) => r.id === recipe.id);
         // Candidate snapshot: the committed cache is replaced only AFTER
         // persistence succeeds, so a failed write can never contaminate
@@ -239,6 +301,8 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       const guardError = guardWrites();
       if (guardError) return Promise.reject(guardError);
       const run = queue.then(async () => {
+        const queueGuard = guardWrites();
+        if (queueGuard) throw queueGuard;
         // Removing an absent id is a confirmed no-op — nothing to write.
         if (!cache.some((r) => r.id === id)) return;
         const candidate = cache.filter((r) => r.id !== id);

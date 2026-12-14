@@ -202,7 +202,7 @@ describe('local-recipe-store', () => {
     expect(JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!).recipes).toHaveLength(1);
   });
 
-  it('keeps failed-photo references when the write outcome is uncertain', async () => {
+  it('blocks every later mutation after an uncertain write', async () => {
     const storage = fakeStorage();
     const store = createLocalRecipeStore(storage);
     await store.hydrate();
@@ -213,16 +213,146 @@ describe('local-recipe-store', () => {
       name: 'LocalRecipeStoreError',
       reason: 'write-uncertain',
     });
-    // Queue still alive: a subsequent write proceeds — and since the
-    // cache kept the old committed state, the next candidate never
-    // loses the recipes that may secretly have landed.
-    storage.setItem.mockImplementation(async (key: string, value: string) => {
-      storage.map.set(key, value);
+    // The cache may no longer match the persisted file — building
+    // another candidate on it could silently resurrect or drop
+    // recipes. Mutations are refused until a reliable re-hydration.
+    await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
+      reason: 'writes-blocked',
     });
+    await expect(store.remove('local-aaa')).rejects.toMatchObject({
+      reason: 'writes-blocked',
+    });
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('an uncertain edit is never silently dropped by the next save', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    // Audit scenario: the edit lands its bytes, then setItem rejects
+    // and the read-back fails — outcome unknown.
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      storage.map.set(key, value);
+      throw new Error('bridge error after flush');
+    });
+    storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'Editada incierta' }),
+    ).rejects.toMatchObject({ reason: 'write-uncertain' });
+    // The next mutation must NOT overwrite the file from the stale
+    // cache — it is refused outright.
+    await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
+      reason: 'writes-blocked',
+    });
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes[0].title).toBe('Editada incierta');
+  });
+
+  it('an uncertain removal is never resurrected by the next save', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    await store.save(validRecipe('local-b'));
+    // The removal lands, then reports failure; read-back fails too.
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      storage.map.set(key, value);
+      throw new Error('bridge error after flush');
+    });
+    storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
+    await expect(store.remove('local-a')).rejects.toMatchObject({
+      reason: 'write-uncertain',
+    });
+    // A following save would rebuild the collection from the stale
+    // cache — resurrecting local-a. It is refused instead.
+    await expect(store.save(validRecipe('local-c'))).rejects.toMatchObject({
+      reason: 'writes-blocked',
+    });
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes.map((r: LocalRecipe) => r.id)).toEqual(['local-b']);
+  });
+
+  it('operations already queued when a write goes uncertain are refused too', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    // The first write lands its bytes then rejects; the read-back
+    // fails. The second save is enqueued while writes look allowed —
+    // the guard inside the queue still refuses it.
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      storage.map.set(key, value);
+      throw new Error('bridge error after flush');
+    });
+    storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
+    const first = store.save({ ...validRecipe('local-a'), title: 'Incierta' });
+    const second = store.save(validRecipe('local-b'));
+    await expect(first).rejects.toMatchObject({ reason: 'write-uncertain' });
+    await expect(second).rejects.toMatchObject({ reason: 'writes-blocked' });
+  });
+
+  it('a timed-out read-back reports write-uncertain and blocks writes', async () => {
+    jest.useFakeTimers();
+    try {
+      const storage = fakeStorage();
+      const store = createLocalRecipeStore(storage);
+      await store.hydrate();
+      storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+      storage.getItem.mockImplementationOnce(() => new Promise(() => {})); // never settles
+      const write = store.save(validRecipe());
+      // Attach the rejection handler BEFORE advancing timers.
+      const assertion = expect(write).rejects.toMatchObject({ reason: 'write-uncertain' });
+      await jest.advanceTimersByTimeAsync(2_100);
+      await assertion;
+      await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
+        reason: 'writes-blocked',
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('an unrecognizable read-back proves nothing — write-uncertain', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    // setItem rejects; the read-back returns valid JSON with a
+    // foreign version — that does NOT prove the write failed.
+    storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage.getItem.mockResolvedValueOnce(JSON.stringify({ version: 99, recipes: [] }));
+    await expect(store.save({ ...validRecipe('local-a'), title: 'X' })).rejects.toMatchObject({
+      reason: 'write-uncertain',
+    });
+    // Same for recognizable-but-corrupt record content.
+    const storage2 = fakeStorage();
+    const store2 = createLocalRecipeStore(storage2);
+    await store2.hydrate();
+    storage2.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage2.getItem.mockResolvedValueOnce('{not json');
+    await expect(store2.save(validRecipe())).rejects.toMatchObject({
+      reason: 'write-uncertain',
+    });
+  });
+
+  it('a reliable re-hydration lifts the post-uncertain block', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
+    await expect(store.save(validRecipe())).rejects.toMatchObject({
+      reason: 'write-uncertain',
+    });
+    await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
+      reason: 'writes-blocked',
+    });
+    // Recovery path: a fresh hydrate() re-reads the real state and
+    // re-enables writes (app restart does exactly this).
+    const result = await store.hydrate();
+    expect(result.status).toBe('empty');
     await expect(store.save(validRecipe('local-b'))).resolves.toBeTruthy();
-    const raw = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
-    expect(raw.recipes).toHaveLength(1);
-    expect(raw.recipes[0].id).toBe('local-b');
   });
 
   it('reports a provably-absent write as an ordinary failure', async () => {

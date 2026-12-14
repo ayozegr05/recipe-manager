@@ -108,6 +108,8 @@ export const es: Messages = {
   'recipeEditor.save': 'Guardar',
   'recipeEditor.saving': 'Guardando…',
   'recipeEditor.saved': 'Receta guardada',
+  'recipeEditor.saveBlocked':
+    'No se pudo verificar el guardado anterior. Reinicia la app para recuperar el estado — tu receta y tus fotos están a salvo.',
   'recipeEditor.saveError':
     'No se pudo guardar la receta. Tus cambios se conservan — inténtalo de nuevo.',
   'recipeEditor.stepCount': 'Paso %{current} de %{total}',

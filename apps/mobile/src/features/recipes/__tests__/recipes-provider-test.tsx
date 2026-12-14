@@ -267,6 +267,71 @@ describe('RecipesProvider', () => {
     expect(mockFiles.has(`doc/recipe-photos/${OWN}`)).toBe(false);
   });
 
+  it('keeps a single coherent collection under concurrent save + remove', async () => {
+    await mount();
+    await waitFor(() => expect(ctx.status).toBe('empty'));
+    await act(async () => {
+      await ctx.saveLocalRecipe(makeLocalRecipe('local-a', 'A'));
+      await ctx.saveLocalRecipe(makeLocalRecipe('local-b', 'B'));
+    });
+    // save(c) and remove(a) race — the store serializes them, and the
+    // provider mirrors the confirmed collection in the same order: the
+    // save must not be dropped by the remove's update (or vice versa).
+    await act(async () => {
+      await Promise.all([
+        ctx.saveLocalRecipe(makeLocalRecipe('local-c', 'C')),
+        ctx.removeLocalRecipe('local-a'),
+      ]);
+    });
+    expect(ctx.localRecipes.map((r) => r.id)).toEqual(['local-b', 'local-c']);
+    // And the other order: remove(b) + save(d).
+    await act(async () => {
+      await Promise.all([
+        ctx.removeLocalRecipe('local-b'),
+        ctx.saveLocalRecipe(makeLocalRecipe('local-d', 'D')),
+      ]);
+    });
+    expect(ctx.localRecipes.map((r) => r.id)).toEqual(['local-c', 'local-d']);
+  });
+
+  it('reaps a dropped photo on edit only when no confirmed recipe shares it', async () => {
+    const SHARED = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg';
+    const OWN = '11111111-2222-4333-8444-555555555555.jpg';
+    const a = {
+      ...makeLocalRecipe('local-a', 'A'),
+      photos: [
+        { id: 'p1', fileName: SHARED },
+        { id: 'p2', fileName: OWN },
+      ],
+      coverPhotoId: 'p1',
+    };
+    const b = {
+      ...makeLocalRecipe('local-b', 'B'),
+      photos: [{ id: 'p3', fileName: SHARED }],
+      coverPhotoId: 'p3',
+    };
+    const store: RecipeStore = {
+      hydrate: async () => ({ status: 'ready', recipes: [a, b] }),
+      save: jest.fn(async (r: LocalRecipe) => r),
+      remove: jest.fn(async () => {}),
+    };
+    mockFiles.set(`doc/recipe-photos/${SHARED}`, 'x');
+    mockFiles.set(`doc/recipe-photos/${OWN}`, 'x');
+    await mount(store);
+    await waitFor(() => expect(ctx.status).toBe('ready'));
+    // Edit A to keep only the shared photo — the exclusive file is
+    // reaped, the shared one survives because B still references it.
+    await act(async () => {
+      await ctx.saveLocalRecipe({
+        ...a,
+        photos: [{ id: 'p1', fileName: SHARED }],
+        updatedAt: '2026-01-02T00:00:00.000Z',
+      });
+    });
+    expect(mockFiles.has(`doc/recipe-photos/${SHARED}`)).toBe(true);
+    expect(mockFiles.has(`doc/recipe-photos/${OWN}`)).toBe(false);
+  });
+
   it('keeps photo files when the removal outcome is uncertain', async () => {
     const a = {
       ...makeLocalRecipe('local-a', 'A'),

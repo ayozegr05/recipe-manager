@@ -113,6 +113,8 @@ export const en = {
   'recipeEditor.saving': 'Saving…',
   'recipeEditor.saved': 'Recipe saved',
   'recipeEditor.saveError': 'The recipe could not be saved. Your changes are kept — try again.',
+  'recipeEditor.saveBlocked':
+    'The previous save could not be verified. Restart the app to recover safely — your recipe and photos are kept.',
   'recipeEditor.stepCount': 'Step %{current} of %{total}',
   'recipeEditor.step.general': 'General',
   'recipeEditor.step.ingredients': 'Ingredients',

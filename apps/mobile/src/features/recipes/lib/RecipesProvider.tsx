@@ -56,11 +56,18 @@ export function RecipesProvider({
   const [status, setStatus] = useState<RecipesStatus>('loading');
   const [localRecipes, setLocalRecipes] = useState<LocalRecipe[]>([]);
   const storeRef = useRef(store);
+  // The confirmed collection — the single source of truth. Mutated
+  // ONLY at points where the store confirmed a write (hydration,
+  // save, remove), never during render: a discarded concurrent render
+  // can never roll it back, and concurrent mutations see each other
+  // because the store serializes them in order.
+  const confirmedRef = useRef<LocalRecipe[]>([]);
 
   useEffect(() => {
     let cancelled = false;
     storeRef.current.hydrate().then((result) => {
       if (cancelled) return;
+      confirmedRef.current = result.recipes;
       setStatus(result.status);
       setLocalRecipes(result.recipes);
       // Orphan cleanup runs only on a CLEAN hydration — never after
@@ -79,29 +86,34 @@ export function RecipesProvider({
   }, []);
 
   const saveLocalRecipe = useCallback(async (recipe: LocalRecipe) => {
+    // The confirmed record this save replaces — its dropped photo
+    // files leave only after the write commits.
+    const before = confirmedRef.current.find((r) => r.id === recipe.id);
     const saved = await storeRef.current.save(recipe);
-    setLocalRecipes((current) => {
-      const exists = current.some((r) => r.id === saved.id);
-      return exists ? current.map((r) => (r.id === saved.id ? saved : r)) : [...current, saved];
+    const current = confirmedRef.current;
+    const exists = current.some((r) => r.id === saved.id);
+    const next = exists ? current.map((r) => (r.id === saved.id ? saved : r)) : [...current, saved];
+    confirmedRef.current = next;
+    setLocalRecipes(next);
+    // Photo files dropped by this edit are deleted only when NO
+    // confirmed recipe still references them — another recipe may
+    // share the file (over-keeping is safe: orphan cleanup reaps
+    // unreferenced files on hydration).
+    const stillUsed = new Set(next.flatMap((r) => r.photos.map((p) => p.fileName)));
+    before?.photos.forEach((p) => {
+      if (!stillUsed.has(p.fileName)) deletePhotoFile(p.fileName);
     });
     return saved;
   }, []);
 
-  // Snapshot of the committed collection — lets removeLocalRecipe run
-  // its photo bookkeeping synchronously after the store confirms, and
-  // keeps concurrent removals consistent (each sees the others).
-  const localRef = useRef(localRecipes);
-  localRef.current = localRecipes;
-
   const removeLocalRecipe = useCallback(async (id: string) => {
     await storeRef.current.remove(id);
     // The write is confirmed — files the removed recipe owned can leave
-    // once no remaining recipe still references them (over-keeping is
-    // safe: orphan cleanup reaps unreferenced files on hydration).
-    const removed = localRef.current.find((r) => r.id === id);
-    const next = localRef.current.filter((r) => r.id !== id);
+    // once no remaining confirmed recipe still references them.
+    const removed = confirmedRef.current.find((r) => r.id === id);
+    const next = confirmedRef.current.filter((r) => r.id !== id);
     const stillUsed = new Set(next.flatMap((r) => r.photos.map((p) => p.fileName)));
-    localRef.current = next;
+    confirmedRef.current = next;
     setLocalRecipes(next);
     removed?.photos.forEach((p) => {
       if (!stillUsed.has(p.fileName)) deletePhotoFile(p.fileName);
