@@ -119,30 +119,45 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
   // fresh, reliable hydrate() — conservative by design.
   let writesBlocked = false;
   let cache: LocalRecipe[] = [];
+  // The exact bytes of the last confirmed persisted state — null when
+  // the known state is "no file" (empty hydration, before any write).
+  // Reconciliation is byte-exact: only what we provably know counts.
+  let lastConfirmedRaw: string | null = null;
   // Serializes every mutation — ordering guaranteed under concurrency.
   let queue: Promise<void> = Promise.resolve();
 
-  async function persist(recipes: LocalRecipe[]): Promise<void> {
+  function serialize(recipes: LocalRecipe[]): string {
     const payload: StoredFile = { version: STORAGE_VERSION, recipes };
-    await storage.setItem(LOCAL_RECIPES_STORAGE_KEY, JSON.stringify(payload));
+    return JSON.stringify(payload);
   }
 
   /**
-   * Persists a candidate snapshot, reconciling ambiguous failures: when
-   * the adapter raised AFTER the bytes landed, a read-back confirms the
-   * snapshot and the call resolves. When the outcome cannot be proven
-   * either way the error surfaces as 'write-uncertain', so callers keep
-   * any photo files the persisted snapshot may already reference.
+   * Persists a candidate snapshot, reconciling ambiguous failures
+   * byte-exactly against the KNOWN states — nothing else proves
+   * anything:
+   *  - read-back === candidate bytes          → the write landed:
+   *                                             confirmed, resolves.
+   *  - read-back === last confirmed bytes
+   *    (or both null — a vanished file only
+   *    proves failure when absence was the
+   *    known state)                          → previous confirmed
+   *                                             snapshot intact:
+   *                                             ordinary write error.
+   *  - anything else (other snapshot, corrupt
+   *    content, vanished file, read error or
+   *    read timeout)                         → 'write-uncertain' and
+   *                                             writes blocked until
+   *                                             a reliable hydrate().
    */
   async function persistCandidate(candidate: LocalRecipe[]): Promise<void> {
+    const expectedRaw = serialize(candidate);
     try {
-      await persist(candidate);
+      await storage.setItem(LOCAL_RECIPES_STORAGE_KEY, expectedRaw);
+      lastConfirmedRaw = expectedRaw;
     } catch (writeError) {
       // Ambiguous failure: the adapter may have raised AFTER the
       // bytes were already flushed. Read the storage back before
-      // reporting — a confirmed snapshot reconciles to success. The
-      // read-back is bounded by the same timeout as hydration: a hung
-      // read cannot leave the outcome pending forever.
+      // reporting — bounded by the same timeout as hydration.
       let raw: string | null | typeof LOAD_TIMEOUT | undefined;
       try {
         raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
@@ -153,33 +168,25 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       } catch {
         raw = undefined;
       }
-      let settled: 'confirmed' | 'absent' | 'unknown';
-      if (raw === LOAD_TIMEOUT || raw === undefined) {
-        settled = 'unknown';
-      } else if (raw == null) {
-        // Nothing stored — the write provably never landed.
-        settled = 'absent';
-      } else {
-        const stored = parseStoredRecipes(raw);
-        // Only a RECOGNIZABLE snapshot can refute the write — valid
-        // JSON with a foreign version/shape/content proves nothing.
-        settled =
-          stored == null
-            ? 'unknown'
-            : JSON.stringify(stored) === JSON.stringify(candidate)
-              ? 'confirmed'
-              : 'absent';
+      if (raw === expectedRaw) {
+        // The candidate snapshot landed despite the reported failure.
+        lastConfirmedRaw = expectedRaw;
+        return;
       }
-      if (settled === 'confirmed') return;
-      // 'absent' — the write provably did not land: ordinary
-      // failure, previous content intact, the real error surfaces.
-      if (settled === 'absent') throw writeError;
-      // 'unknown' — the cache can no longer be trusted to match the
-      // persisted file: the stored snapshot may already reference this
-      // recipe's photo files (callers keep them — the orphan sweeper
-      // reaps them later) AND any further candidate would be built on
-      // a stale base. Writes stay blocked until hydrate() re-reads a
-      // reliable state.
+      if (raw === lastConfirmedRaw) {
+        // Byte-equal to the last confirmed persisted state — the
+        // write provably did not land: ordinary failure, previous
+        // content intact, the real error surfaces. (null === null:
+        // absence confirmed only because absence was the known state.)
+        throw writeError;
+      }
+      // Any other outcome — a different snapshot, unrecognizable or
+      // vanished content, a read error or a read timeout — proves
+      // nothing: the cache can no longer be trusted to match the
+      // persisted file. It may already reference this recipe's photo
+      // files (callers keep them — the orphan sweeper reaps them
+      // later) AND any further candidate would be built on a stale
+      // base. Writes stay blocked until hydrate() confirms a state.
       writesBlocked = true;
       throw new LocalRecipeStoreError(
         'write-uncertain',
@@ -206,10 +213,8 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
 
   return {
     async hydrate() {
-      // A fresh read re-evaluates everything — the only way out of a
-      // post-'write-uncertain' block is this reliable re-hydration (or
-      // an app restart, which hydrates on launch anyway).
-      writesBlocked = false;
+      // Writes stay blocked while a re-hydration is pending — only a
+      // CONFIRMED valid state below lifts the block.
       let raw: string | null | typeof LOAD_TIMEOUT;
       try {
         raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
@@ -232,7 +237,9 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       }
       if (raw == null) {
         writeAllowed = true;
+        writesBlocked = false;
         cache = [];
+        lastConfirmedRaw = null;
         return { status: 'empty', recipes: [] };
       }
       const recipes = parseStoredRecipes(raw);
@@ -258,6 +265,8 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       }
       cache = recipes;
       writeAllowed = true;
+      writesBlocked = false;
+      lastConfirmedRaw = raw;
       return { status: 'ready', recipes: [...cache] };
     },
 

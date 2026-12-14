@@ -336,6 +336,98 @@ describe('local-recipe-store', () => {
     });
   });
 
+  it('a different valid snapshot on read-back is write-uncertain, not absent', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    // The write fails; the read-back returns a structurally valid file
+    // that is NEITHER the candidate NOR the previous confirmed
+    // snapshot — a foreign valid state proves nothing.
+    storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage.getItem.mockResolvedValueOnce(
+      JSON.stringify({ version: STORAGE_VERSION, recipes: [validRecipe('local-other')] }),
+    );
+    await expect(store.save({ ...validRecipe('local-a'), title: 'X' })).rejects.toMatchObject({
+      reason: 'write-uncertain',
+    });
+    await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
+      reason: 'writes-blocked',
+    });
+  });
+
+  it('a vanished file is not proof of failure — write-uncertain', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a')); // a file provably exists now
+    storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage.getItem.mockResolvedValueOnce(null); // ...yet it is gone?!
+    await expect(store.save({ ...validRecipe('local-a'), title: 'X' })).rejects.toMatchObject({
+      reason: 'write-uncertain',
+    });
+    await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
+      reason: 'writes-blocked',
+    });
+  });
+
+  it('an absent file IS an ordinary failure when absence was the known state', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate(); // empty — known state: no file
+    storage.setItem.mockRejectedValueOnce(new Error('quota'));
+    // Read-back: still nothing stored — coherent with the known state,
+    // so the write provably did not land and the real error surfaces.
+    await expect(store.save(validRecipe())).rejects.toThrow('quota');
+    // And because the persisted state is provably intact, writes keep
+    // flowing (unlike the 'writes-blocked' outcome).
+    await expect(store.save(validRecipe('local-b'))).resolves.toBeTruthy();
+  });
+
+  it('a read-back equal to the previous confirmed snapshot is an ordinary failure', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    storage.setItem.mockRejectedValueOnce(new Error('quota'));
+    // The read-back returns the previous confirmed file byte-for-byte —
+    // the write provably did not land: ordinary error, writes continue.
+    await expect(store.save({ ...validRecipe('local-a'), title: 'X' })).rejects.toThrow('quota');
+    await expect(store.save({ ...validRecipe('local-a'), title: 'Y' })).resolves.toBeTruthy();
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes[0].title).toBe('Y');
+  });
+
+  it('keeps writes blocked while a recovery re-hydration is pending', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
+    await expect(store.save(validRecipe())).rejects.toMatchObject({
+      reason: 'write-uncertain',
+    });
+    // Recovery hydration in flight — writes stay blocked until it
+    // confirms a valid state, not a moment sooner.
+    let resolveRead: ((v: string | null) => void) | undefined;
+    storage.getItem.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveRead = resolve;
+        }),
+    );
+    const pending = store.hydrate();
+    await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
+      reason: 'writes-blocked',
+    });
+    resolveRead?.(JSON.stringify({ version: STORAGE_VERSION, recipes: [validRecipe('local-a')] }));
+    const result = await pending;
+    expect(result.status).toBe('ready');
+    await expect(store.save(validRecipe('local-b'))).resolves.toBeTruthy();
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes.map((r: LocalRecipe) => r.id)).toEqual(['local-a', 'local-b']);
+  });
+
   it('a reliable re-hydration lifts the post-uncertain block', async () => {
     const storage = fakeStorage();
     const store = createLocalRecipeStore(storage);
