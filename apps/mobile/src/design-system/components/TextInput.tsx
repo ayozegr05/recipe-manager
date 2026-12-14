@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import {
   StyleSheet,
   TextInput as RNTextInput,
@@ -7,11 +8,19 @@ import {
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { radii, spacing, states, textVariants } from '@/design-system/tokens';
 import { AppText } from './AppText';
+import { FieldLabel } from './FieldLabel';
+import { useFocusReveal } from './KeyboardAvoidingLayout';
 
 export interface TextInputProps extends RNTextInputProps {
   label?: string;
   /** Error message — renders under the field and marks it invalid. */
   error?: string;
+  /** Read-only unit hint rendered inside the field's right edge (e.g. "min"). */
+  suffix?: string;
+  /** Editor styling: semibold label in the primary text role. */
+  emphasizeLabel?: boolean;
+  /** Marks the field as required with an asterisk on the label. */
+  required?: boolean;
 }
 
 /**
@@ -20,8 +29,19 @@ export interface TextInputProps extends RNTextInputProps {
  * announced via accessibilityState and rendered as visible text —
  * never color alone.
  */
-export function TextInput({ label, error, style, editable, ...rest }: TextInputProps) {
+export function TextInput({
+  label,
+  error,
+  suffix,
+  emphasizeLabel,
+  required,
+  style,
+  editable,
+  ...rest
+}: TextInputProps) {
   const { colors } = useTheme();
+  const reveal = useFocusReveal();
+  const focused = useRef(false);
   const disabled = editable === false;
   const v = textVariants.body;
 
@@ -31,29 +51,49 @@ export function TextInput({ label, error, style, editable, ...rest }: TextInputP
         // The visible label is hidden from the screen reader and exposed
         // as the input's accessibilityLabel instead — one announcement,
         // no duplication.
-        <AppText variant="label" color="textSecondary" style={styles.label} accessible={false}>
-          {label}
-        </AppText>
+        <FieldLabel label={label} required={required} emphasis={emphasizeLabel} />
       ) : null}
-      <RNTextInput
-        {...rest}
-        editable={editable}
-        accessibilityLabel={rest.accessibilityLabel ?? label}
-        accessibilityState={{ disabled }}
-        placeholderTextColor={colors.textSecondary}
-        style={[
-          styles.input,
-          {
-            backgroundColor: colors.surface,
-            borderColor: error ? colors.error : colors.borderStrong,
-            color: colors.text,
-            fontFamily: v.fontFamily,
-            fontSize: v.fontSize,
-          },
-          error && { borderColor: colors.error },
-          style,
-        ]}
-      />
+      <View style={styles.inputWrap}>
+        <RNTextInput
+          {...rest}
+          editable={editable}
+          onFocus={(e) => {
+            focused.current = true;
+            rest.onFocus?.(e);
+            reveal?.();
+          }}
+          onBlur={(e) => {
+            focused.current = false;
+            rest.onBlur?.(e);
+          }}
+          onContentSizeChange={(e) => {
+            rest.onContentSizeChange?.(e);
+            // A growing multiline field must keep its caret line visible.
+            if (focused.current) reveal?.();
+          }}
+          accessibilityLabel={rest.accessibilityLabel ?? label}
+          accessibilityState={{ disabled }}
+          placeholderTextColor={colors.textSecondary}
+          style={[
+            styles.input,
+            {
+              backgroundColor: colors.surface,
+              borderColor: error ? colors.error : colors.borderStrong,
+              color: colors.text,
+              fontFamily: v.fontFamily,
+              fontSize: v.fontSize,
+            },
+            suffix ? { paddingRight: spacing.xl + spacing.md } : null,
+            error && { borderColor: colors.error },
+            style,
+          ]}
+        />
+        {suffix ? (
+          <AppText variant="body" color="textSecondary" style={styles.suffix} accessible={false}>
+            {suffix}
+          </AppText>
+        ) : null}
+      </View>
       {error ? (
         <AppText
           variant="caption"
@@ -70,7 +110,8 @@ export function TextInput({ label, error, style, editable, ...rest }: TextInputP
 
 const styles = StyleSheet.create({
   wrapper: { gap: spacing.xs },
-  label: { marginLeft: spacing.xs },
+  inputWrap: { justifyContent: 'center' },
+  suffix: { position: 'absolute', right: spacing.md },
   input: {
     minHeight: states.minTouchTarget,
     borderWidth: 1,

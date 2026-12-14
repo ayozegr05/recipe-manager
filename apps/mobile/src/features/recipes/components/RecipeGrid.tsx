@@ -3,11 +3,11 @@ import { FlatList, StyleSheet, type LayoutChangeEvent } from 'react-native';
 import { router } from 'expo-router';
 import { EmptyState } from '@/design-system/components';
 import { spacing } from '@/design-system/tokens';
-import type { DemoRecipe } from '../data/demo-recipes';
+import type { Recipe } from '../data/local-recipe';
 import { RecipeCard } from './RecipeCard';
 
 export interface RecipeGridProps {
-  recipes: readonly DemoRecipe[];
+  recipes: readonly Recipe[];
   /** Empty-state copy when the list has nothing to show. */
   emptyTitle: string;
   emptyMessage: string;
@@ -30,7 +30,7 @@ export interface RecipeGridProps {
  * column regardless of row occupancy.
  */
 export function RecipeGrid({ recipes, emptyTitle, emptyMessage, listResetKey }: RecipeGridProps) {
-  const listRef = useRef<FlatList<DemoRecipe>>(null);
+  const listRef = useRef<FlatList<Recipe>>(null);
   const [listWidth, setListWidth] = useState(0);
   const itemWidth = listWidth > 0 ? (listWidth - spacing.md) / 2 : 0;
 
@@ -48,7 +48,7 @@ export function RecipeGrid({ recipes, emptyTitle, emptyMessage, listResetKey }: 
       ref={listRef}
       testID="recipe-grid"
       onLayout={handleLayout}
-      data={recipes as DemoRecipe[]}
+      data={recipes as Recipe[]}
       keyExtractor={(item) => item.id}
       numColumns={2}
       columnWrapperStyle={styles.row}

@@ -48,6 +48,11 @@ and verified** — ticking a box requires code + tests, not intent.
       root layout gate (`fontsLoaded || fontError`) stays false and the
       app never paints. Add a bounded settle (e.g. `withTimeout` like the
       preference loads) or document the accepted limitation.
+- [ ] **Gallery permission minimization (Phase 2E)** — in a standalone
+      Android/iOS build, verify the effective permissions requested by
+      `expo-image-picker`'s gallery flow and avoid a broad gallery
+      access prompt when the native photo picker does not require it.
+      Manual verification in Expo Go is acceptable until then.
 - [x] **Internationalization infrastructure** for English and Spanish —
       implemented in Phase 2A: `expo-localization` + `i18n-js`, persisted
       `auto|en|es`, compile-time + runtime key parity, fallback,
@@ -146,11 +151,36 @@ and verified** — ticking a box requires code + tests, not intent.
       multiple asynchronous favorites writes are outstanding (rapid
       toggles under real storage latency); writes must settle to the
       latest in-memory state, not resolve out of order.
-- [ ] **Validate ingredient model field combinations (Phase 2D/4)** —
-      when editable recipes land, explicitly validate the ingredient
-      entry contract (catalog ref vs `customName`, numeric `quantity` +
-      `unit` vs `toTaste`, optional `note`) so malformed combinations
-      are rejected instead of degrading silently in the UI.
+- [x] ~~**Validate ingredient model field combinations (Phase 2D/4)**~~ —
+      implemented in Phase 2D: `validateIngredientEntry`
+      (`lib/recipe-draft.ts`) enforces catalog-ref XOR `customName`,
+      `quantity`+`unit` XOR `toTaste`, positive finite quantities and
+      optional `note`; the same contract is re-validated on storage
+      hydration (`validateStoredRecipe`). Covered by unit tests.
+- [ ] **Catalog-specific unit nouns (Phase 5)** — only garlic defines a
+      `pieceKey` today (clove/cloves, diente/dientes). Extend the
+      catalog with specific piece denominations where natural (e.g.
+      onion head, egg, lemon wedge, bread slice), always keeping the
+      canonical `unit` in the model and localizing through `pieceKey`.
+      Not implemented in Phase 2D by decision.
+- [ ] **Real-device editor verification (Phase 2E)** — exercise the
+      recipe editor on device: drag-and-drop reorder vs vertical scroll
+      and keyboard, accessible arrow reordering, camera/gallery
+      permission prompts (granted/denied/canceled), bottom-sheet
+      dismissal via Android back, and the unsaved-changes guard on
+      navigation and Android back. Prop-level tests cover structure;
+      gesture and permission flows need physical verification.
+      *Status (2D):* manual acceptance passed on Vivo X300 Pro
+      (2026-12-14): drag-and-drop reorder, anchored detail menu,
+      duplicate-ingredient dialog, recipe deletion, post-save
+      navigation and the unsaved-changes guard all verified on device.
+      Still open for the Phase 2E accessibility/permission deep pass.
+- [ ] **Plural-tolerant duplicate matching is a heuristic (Phase 4)** —
+      `ingredient-match.ts` collapses +s/+es plurals and the -z→-ces
+      swap per word; it is not a dictionary and can over-match
+      (a false positive only raises the prompt, never merges). Revisit
+      if further locales need proper stemming or if over-matching
+      proves noisy in real use.
 - [ ] **Decide and document cooking-session persistence (Phase 4)** —
       the detail screen's servings/prepared/done state is intentionally
       in-memory in Phase 2C. Decide whether it should survive app

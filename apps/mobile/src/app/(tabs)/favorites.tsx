@@ -2,7 +2,7 @@ import { StyleSheet } from 'react-native';
 import { useI18n } from '@/i18n';
 import { spacing } from '@/design-system/tokens';
 import { AppText, Screen } from '@/design-system/components';
-import { DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
+import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { RecipeGrid } from '@/features/recipes/components/RecipeGrid';
 
@@ -13,7 +13,8 @@ import { RecipeGrid } from '@/features/recipes/components/RecipeGrid';
 export default function FavoritesScreen() {
   const { t } = useI18n();
   const { isFavorite } = useFavorites();
-  const favorites = DEMO_RECIPES.filter((recipe) => isFavorite(recipe.id));
+  const { recipes } = useRecipes();
+  const favorites = recipes.filter((recipe) => isFavorite(recipe.id));
 
   return (
     <Screen>

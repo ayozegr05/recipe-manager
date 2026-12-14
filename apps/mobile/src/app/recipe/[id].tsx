@@ -1,40 +1,32 @@
-import type { ComponentType } from 'react';
-import { StyleSheet, View } from 'react-native';
-import { Stack, useLocalSearchParams } from 'expo-router';
-import { Heart } from 'lucide-react-native';
+import { useLocalSearchParams, Stack, router } from 'expo-router';
+import { StyleSheet, View, type HostInstance } from 'react-native';
+import { useRef, useState, type ComponentType } from 'react';
 import type { SvgProps } from 'react-native-svg';
+import { EllipsisVertical, Heart } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
-import { radii, spacing } from '@/design-system/tokens';
-import { AppText, Badge, EmptyState, IconButton, Screen } from '@/design-system/components';
-import { CATEGORY_LABEL_KEYS, DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
-import { RecipeImage } from '@/features/recipes/components/RecipeImage';
-import { RecipeMetadata } from '@/features/recipes/components/RecipeMetadata';
-import { ServingSelector } from '@/features/recipes/components/ServingSelector';
-import { IngredientList } from '@/features/recipes/components/IngredientList';
-import { PreparationList } from '@/features/recipes/components/PreparationList';
-import { useCookingSession } from '@/features/recipes/lib/useCookingSession';
+import { EmptyState, IconButton, Screen, type Anchor } from '@/design-system/components';
 import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
-
-/** Hero photo aspect — a wider 16:9 suits the full-width detail layout. */
-const HERO_ASPECT = 16 / 9;
+import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
+import { isLocalRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
+import { RecipeDetailView } from '@/features/recipes/components/RecipeDetailView';
+import {
+  ConfirmDeleteRecipeDialog,
+  RecipeDetailMenu,
+} from '@/features/recipes/components/RecipeDetailMenu';
 
 /**
- * Full recipe detail + cooking session: hero photo, category badge,
- * metadata, bounded serving adjuster, ingredient checklist and ordered
- * steps. Cooking state (servings, prepared ingredients, done steps) is
- * in-memory session state reset per recipe — never persisted. The heart
- * in the header stays in sync with FavoritesProvider like the cards.
- *
- * Edges: the Stack header already consumes the top inset (applying it
- * again would double it), while the screen sits outside the tab bar, so
- * the bottom inset is required to keep content clear of the Android
- * navigation bar.
+ * Recipe detail — resolves the id through RecipesProvider so demo and
+ * user recipes share the same screen. The header heart stays in sync
+ * with FavoritesProvider like the cards; locally stored recipes get a
+ * ⋮ menu with edit (shared editor form) and delete (explicit confirm,
+ * serialized store removal, safe photo cleanup, back to the list).
  */
 export default function RecipeDetailScreen() {
   const { t, locale } = useI18n();
   const { id } = useLocalSearchParams<{ id: string }>();
-  const recipe = DEMO_RECIPES.find((item) => item.id === id);
+  const { getRecipe } = useRecipes();
+  const recipe = getRecipe(id);
 
   if (!recipe) {
     return (
@@ -47,83 +39,120 @@ export default function RecipeDetailScreen() {
   return <RecipeDetail recipe={recipe} locale={locale} />;
 }
 
-function RecipeDetail({
-  recipe,
-  locale,
-}: {
-  recipe: (typeof DEMO_RECIPES)[number];
-  locale: string;
-}) {
+function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
   const { t } = useI18n();
   const { colors } = useTheme();
   const { isFavorite, toggleFavorite } = useFavorites();
-  const session = useCookingSession(recipe.id, recipe.servings);
+  const { removeLocalRecipe } = useRecipes();
   const favorite = isFavorite(recipe.id);
+  const editable = isLocalRecipe(recipe);
+  const [menuOpen, setMenuOpen] = useState(false);
+  // Window rect of the ⋮ button — the floating menu anchors under it.
+  const menuAnchorRef = useRef<HostInstance>(null);
+  const [menuAnchor, setMenuAnchor] = useState<Anchor | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Synchronous guard — double taps and repeat confirms never start a
+  // second removal while one is being persisted.
+  const deletingRef = useRef(false);
 
   // Filled vs outline heart — same shape-change cue as the cards.
   const HeartIcon: ComponentType<SvgProps & { size?: number; strokeWidth?: number }> = (props) => (
     <Heart {...props} fill={favorite ? colors.primary : 'none'} />
   );
 
+  const confirmDelete = async () => {
+    if (deletingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await removeLocalRecipe(recipe.id);
+      // The removal is confirmed — drop the favorite reference and head
+      // back to the collection (deep links fall back to the tab root).
+      if (isFavorite(recipe.id)) toggleFavorite(recipe.id);
+      if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.replace('/');
+      }
+    } catch (error) {
+      // Failed or ambiguous write — the recipe and its photo files are
+      // untouched; the reason stays visible inside the dialog.
+      setDeleteError(error instanceof Error ? error.message : String(error));
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
+    }
+  };
+
   return (
     <Screen scroll edges={['left', 'right', 'bottom']}>
       <Stack.Screen
         options={{
           headerRight: () => (
-            <IconButton
-              icon={HeartIcon}
-              accessibilityLabel={t(favorite ? 'favorites.remove' : 'favorites.add')}
-              tone={favorite ? 'primary' : 'text'}
-              onPress={() => toggleFavorite(recipe.id)}
-              testID="detail-favorite"
-            />
+            <View style={styles.headerActions}>
+              <IconButton
+                icon={HeartIcon}
+                accessibilityLabel={t(favorite ? 'favorites.remove' : 'favorites.add')}
+                tone={favorite ? 'primary' : 'text'}
+                onPress={() => toggleFavorite(recipe.id)}
+                testID="detail-favorite"
+              />
+              {editable ? (
+                <View ref={menuAnchorRef} collapsable={false}>
+                  <IconButton
+                    icon={EllipsisVertical}
+                    accessibilityLabel={t('recipeDetail.menu')}
+                    tone="text"
+                    onPress={() => {
+                      setMenuOpen(true);
+                      menuAnchorRef.current?.measureInWindow((x, y, width, height) =>
+                        setMenuAnchor({ x, y, width, height }),
+                      );
+                    }}
+                    testID="detail-menu-button"
+                  />
+                </View>
+              ) : null}
+            </View>
           ),
         }}
       />
-      <RecipeImage
-        source={recipe.image}
-        aspectRatio={HERO_ASPECT}
-        borderRadius={radii.lg}
-        testID="detail-image"
-      />
-      <View style={styles.body}>
-        <Badge label={t(CATEGORY_LABEL_KEYS[recipe.categoryId])} variant="accent" />
-        <AppText variant="display" testID="detail-title">
-          {recipe.title}
-        </AppText>
-        {recipe.description && (
-          <AppText variant="body" color="textSecondary" testID="detail-description">
-            {recipe.description}
-          </AppText>
-        )}
-        <RecipeMetadata recipe={recipe} />
-        <ServingSelector
-          servings={session.servings}
-          minServings={session.minServings}
-          maxServings={session.maxServings}
-          onDecrement={session.decrementServings}
-          onIncrement={session.incrementServings}
-        />
-        <IngredientList
-          ingredients={recipe.ingredients}
-          servings={session.servings}
-          baseServings={recipe.servings}
-          preparedIds={session.preparedIds}
-          onToggle={session.togglePrepared}
-          onReset={session.resetPrepared}
-          locale={locale}
-        />
-        <PreparationList
-          steps={recipe.steps}
-          doneStepIds={session.doneStepIds}
-          onToggle={session.toggleStep}
-          onReset={session.resetSteps}
-        />
-      </View>
+      <RecipeDetailView recipe={recipe} locale={locale} />
+      {editable ? (
+        <>
+          <RecipeDetailMenu
+            visible={menuOpen}
+            anchor={menuAnchor}
+            onEdit={() => {
+              setMenuOpen(false);
+              router.push({ pathname: '/recipe/form', params: { id: recipe.id } });
+            }}
+            onDelete={() => {
+              setMenuOpen(false);
+              setDeleteError(null);
+              setConfirmOpen(true);
+            }}
+            onClose={() => setMenuOpen(false)}
+          />
+          <ConfirmDeleteRecipeDialog
+            visible={confirmOpen}
+            error={deleteError}
+            busy={deleting}
+            onConfirm={confirmDelete}
+            onCancel={() => {
+              if (deletingRef.current) return;
+              setConfirmOpen(false);
+            }}
+          />
+        </>
+      ) : null}
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  body: { marginTop: spacing.lg, gap: spacing.lg, paddingBottom: spacing.xl },
+  headerActions: { flexDirection: 'row', alignItems: 'center' },
 });

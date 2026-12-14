@@ -6,11 +6,8 @@ import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, spacing } from '@/design-system/tokens';
 import { AppText, Badge, Card, Screen, SearchInput } from '@/design-system/components';
-import {
-  DEMO_RECIPES,
-  RECIPE_CATEGORIES,
-  type CategoryId,
-} from '@/features/recipes/data/demo-recipes';
+import { RECIPE_CATEGORIES, type CategoryId } from '@/features/recipes/data/demo-recipes';
+import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { filterRecipes } from '@/features/recipes/lib/filter';
 import { CategoryChips } from '@/features/recipes/components/CategoryChips';
 import { RecipeGrid } from '@/features/recipes/components/RecipeGrid';
@@ -27,6 +24,7 @@ function isCategoryId(value: unknown): value is CategoryId {
 export default function RecipesScreen() {
   const { t } = useI18n();
   const { colors } = useTheme();
+  const { recipes } = useRecipes();
   const params = useLocalSearchParams<{ category?: string }>();
   const [query, setQuery] = useState('');
   const [categoryId, setCategoryId] = useState<CategoryId | undefined>();
@@ -47,8 +45,8 @@ export default function RecipesScreen() {
   };
 
   const results = useMemo(
-    () => filterRecipes(DEMO_RECIPES, { query, categoryId }),
-    [query, categoryId],
+    () => filterRecipes(recipes, { query, categoryId }),
+    [recipes, query, categoryId],
   );
   const hasActiveFilter = query.trim() !== '' || categoryId !== undefined;
 

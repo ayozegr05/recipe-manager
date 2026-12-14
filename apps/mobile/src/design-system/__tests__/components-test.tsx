@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { Heart } from 'lucide-react-native';
 import { useState } from 'react';
-import { Text } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
+
 import { FontsProvider } from '@/design-system/fonts';
 import { ThemeProvider } from '@/design-system/theme/ThemeProvider';
 import {
@@ -12,6 +13,7 @@ import {
   EmptyState,
   ErrorState,
   IconButton,
+  KeyboardAvoidingLayout,
   LoadingState,
   Screen,
   SearchInput,
@@ -230,5 +232,39 @@ describe('Screen', () => {
       </Screen>,
     );
     await waitFor(() => expect(screen.getByText('inside')).toBeTruthy());
+  });
+});
+
+describe('KeyboardAvoidingLayout', () => {
+  it('keeps a 12dp gutter under bottom chrome even with the keyboard closed', async () => {
+    const { toJSON } = await renderWithProviders(
+      <KeyboardAvoidingLayout>
+        <View />
+      </KeyboardAvoidingLayout>,
+    );
+    // The container carries the shared clearance above the nav area.
+    interface JsonNode {
+      props?: { collapsable?: boolean; style?: unknown };
+      children?: (JsonNode | string)[] | null;
+    }
+    const findPadded = (node: JsonNode | null): JsonNode | null => {
+      if (!node) return null;
+      if (
+        node.props?.collapsable === false &&
+        StyleSheet.flatten(node.props.style as never)?.paddingBottom != null
+      ) {
+        return node;
+      }
+      for (const child of node.children ?? []) {
+        if (typeof child !== 'string') {
+          const hit = findPadded(child);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    const container = findPadded(toJSON() as JsonNode | null);
+    expect(container).toBeTruthy();
+    expect(StyleSheet.flatten(container?.props?.style as never)?.paddingBottom).toBe(spacing.md);
   });
 });

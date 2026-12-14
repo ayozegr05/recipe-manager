@@ -4,11 +4,8 @@ import { router, type Href } from 'expo-router';
 import { useI18n } from '@/i18n';
 import { spacing } from '@/design-system/tokens';
 import { AppText, Badge, Card, Screen } from '@/design-system/components';
-import {
-  CATEGORY_LABEL_KEYS,
-  DEMO_RECIPES,
-  RECIPE_CATEGORIES,
-} from '@/features/recipes/data/demo-recipes';
+import { CATEGORY_LABEL_KEYS, RECIPE_CATEGORIES } from '@/features/recipes/data/demo-recipes';
+import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { countByCategory } from '@/features/recipes/lib/filter';
 import type { MessageKey } from '@/i18n/locales/en';
 
@@ -18,7 +15,8 @@ import type { MessageKey } from '@/i18n/locales/en';
  */
 export default function CategoriesScreen() {
   const { t } = useI18n();
-  const counts = useMemo(() => countByCategory(DEMO_RECIPES), []);
+  const { recipes } = useRecipes();
+  const counts = useMemo(() => countByCategory(recipes), [recipes]);
 
   return (
     <Screen>

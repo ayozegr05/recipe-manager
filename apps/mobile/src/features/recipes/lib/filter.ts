@@ -1,4 +1,5 @@
-import { RECIPE_CATEGORIES, type CategoryId, type DemoRecipe } from '../data/demo-recipes';
+import { RECIPE_CATEGORIES, type CategoryId } from '../data/demo-recipes';
+import type { Recipe } from '../data/local-recipe';
 
 /**
  * Case-insensitive AND accent-insensitive search normalization.
@@ -22,14 +23,14 @@ export interface RecipeFilter {
 }
 
 /**
- * Combined search + category filtering over the demo collection.
+ * Combined search + category filtering over the merged recipe collection (demo + local).
  * Matches query against title and tag metadata — always by normalized
  * text so "tortilla española" matches "espaniola"-style queries too.
  */
 export function filterRecipes(
-  recipes: readonly DemoRecipe[],
+  recipes: readonly Recipe[],
   { query, categoryId }: RecipeFilter,
-): DemoRecipe[] {
+): Recipe[] {
   const q = normalizeText(query);
   return recipes.filter((recipe) => {
     if (categoryId && recipe.categoryId !== categoryId) return false;
@@ -40,7 +41,7 @@ export function filterRecipes(
 }
 
 /** Recipes per category id — for counts on the categories screen. */
-export function countByCategory(recipes: readonly DemoRecipe[]): Record<CategoryId, number> {
+export function countByCategory(recipes: readonly Recipe[]): Record<CategoryId, number> {
   const counts = {} as Record<CategoryId, number>;
   for (const id of RECIPE_CATEGORIES) counts[id] = 0;
   for (const recipe of recipes) counts[recipe.categoryId] += 1;

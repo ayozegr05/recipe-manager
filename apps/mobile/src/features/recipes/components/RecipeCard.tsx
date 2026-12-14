@@ -6,12 +6,12 @@ import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, spacing } from '@/design-system/tokens';
 import { AppText, Card, IconButton } from '@/design-system/components';
 import { useI18n } from '@/i18n';
-import type { DemoRecipe } from '../data/demo-recipes';
+import { recipeCoverSource, type Recipe } from '../data/local-recipe';
 import { useFavorites } from '../lib/FavoritesProvider';
 import { RecipeImage } from './RecipeImage';
 
 export interface RecipeCardProps {
-  recipe: DemoRecipe;
+  recipe: Recipe;
   /** Card navigation — kept separate from the favorite action. */
   onPress: () => void;
   style?: StyleProp<ViewStyle>;
@@ -40,7 +40,11 @@ export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
 
   return (
     <Card onPress={onPress} accessibilityLabel={recipe.title} style={[styles.card, style]}>
-      <RecipeImage source={recipe.image} aspectRatio={IMAGE_ASPECT} testID="card-image" />
+      <RecipeImage
+        source={recipeCoverSource(recipe)}
+        aspectRatio={IMAGE_ASPECT}
+        testID="card-image"
+      />
       <View style={styles.body}>
         <AppText variant="label" numberOfLines={2} style={styles.title}>
           {recipe.title}
@@ -69,14 +73,18 @@ export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
 
 const styles = StyleSheet.create({
   card: { padding: 0, overflow: 'hidden' },
-  // Two label lines (2 × 20 px) reserved so meta rows align across cards
-  // in a row regardless of title length; vertical padding stays tight.
-  body: { paddingHorizontal: spacing.md, paddingTop: spacing.sm, paddingBottom: spacing.xs },
-  title: { minHeight: spacing.huge, marginBottom: spacing.xxs },
+  // Two label lines (2 × 20 px) stay reserved so meta rows align across
+  // cards regardless of title length. The meta row keeps its full 44 px
+  // touch target (the heart) but is pulled up over the reserved space's
+  // bottom padding — the heart glyph is centered in its target, so the
+  // visible gap shrinks without clipping or shrinking the hit area.
+  body: { paddingHorizontal: spacing.md, paddingTop: spacing.sm, paddingBottom: 0 },
+  title: { minHeight: spacing.huge },
   metaRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    marginTop: -spacing.sm,
   },
   meta: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
   favorite: { marginRight: -spacing.sm },

@@ -15,6 +15,8 @@ export type IngredientId =
   | 'chicken'
   | 'green-beans'
   | 'tomato'
+  | 'tomate-frito'
+  | 'tomate-seco'
   | 'saffron'
   | 'chicken-stock'
   | 'salt'
@@ -83,6 +85,18 @@ export const INGREDIENT_CATALOG: readonly CatalogIngredient[] = [
     hasImage: false,
   },
   { id: 'tomato', labelKey: 'ingredients.tomato', aliases: ['tomate'], hasImage: true },
+  {
+    id: 'tomate-frito',
+    labelKey: 'ingredients.tomate-frito',
+    aliases: ['tomate frito', 'salsa de tomate'],
+    hasImage: false,
+  },
+  {
+    id: 'tomate-seco',
+    labelKey: 'ingredients.tomate-seco',
+    aliases: ['tomate seco', 'tomate deshidratado'],
+    hasImage: false,
+  },
   { id: 'saffron', labelKey: 'ingredients.saffron', aliases: ['azafrán'], hasImage: false },
   {
     id: 'chicken-stock',
@@ -228,4 +242,9 @@ const BY_ID = new Map(INGREDIENT_CATALOG.map((entry) => [entry.id, entry]));
 
 export function getCatalogIngredient(id: IngredientId): CatalogIngredient | undefined {
   return BY_ID.get(id);
+}
+
+/** Type guard for strings arriving from untyped sources (storage, input). */
+export function isIngredientId(value: string): value is IngredientId {
+  return BY_ID.has(value as IngredientId);
 }

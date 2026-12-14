@@ -21,6 +21,7 @@ const TEXT_PAIRS: [keyof ColorScheme, keyof ColorScheme][] = [
   ['onPrimary', 'primary'],
   ['onError', 'error'],
   ['onAccent', 'accent'],
+  ['onCoverBadge', 'coverBadge'], // cover badge text/symbols on soft gold
   ['text', 'surfaceSecondary'],
   ['primary', 'background'], // links, functional icons, selected chips
   ['primary', 'surface'],
@@ -32,6 +33,8 @@ const NON_TEXT_PAIRS: [keyof ColorScheme, keyof ColorScheme][] = [
   ['borderStrong', 'background'],
   ['borderStrong', 'surface'],
   ['progressFill', 'surfaceSecondary'], // progress fill vs its track
+  ['coverStarStroke', 'surface'], // cover star outline on plain surfaces
+  ['coverStarStroke', 'coverBadge'], // cover star outline on the gold badge
 ];
 
 describe.each(Object.keys(THEMES) as ('light' | 'dark')[])('%s theme color tokens', (theme) => {
