@@ -35,6 +35,49 @@ required parent update. Re-verify on every Expo SDK or Jest major bump.
 
 ## Known residual risk (accepted, documented)
 
+### Audit snapshot — 2026-12 dependency maintenance review
+
+`npm audit` currently reports **27 moderate-severity findings** against
+`main@c962e2b` (re-verified after the PR #20 merge and the
+`lucide-react-native@1.90.0` bump — count unchanged). The raw count is
+inflated by transitive listing: it collapses to **4 root advisories on
+3 vulnerable packages**:
+
+| Root advisory | Vulnerable package | Affected range | Patched | Reach via | Scope |
+|---|---|---|---|---|---|
+| GHSA-c6wh-w8c3-cv3g | `glob@7.2.3` | `<=14.0.5` | none for 7.x (API removed in ≥8) | `test-exclude@6` ← `babel-plugin-istanbul` ← jest coverage chain | **dev-only** |
+| GHSA-4x64-245j-54h4, GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff | `css-what@6.2.2` | `2.0.0–8.0.0` | `8.1.0` | `react-native-svg@15.16.0` → `css-select@5.2.2` | **production bundle** (unreachable — see below) |
+| (same trio, parent entry) | `css-select@5.2.2` | `2.1.0–6.0.0` | `7.0.0` | `react-native-svg@15.16.0` | production bundle (unreachable) |
+
+The remaining ~24 findings are jest toolchain packages flagged solely
+for *depending* on the packages above (`jest`, `jest-expo`,
+`babel-jest`, `@jest/*`, `ts-jest`, `@testing-library/react-native`,
+`expo-router`, `lucide-react-native`, …). `npm audit`'s suggested
+remediations are all **semver-major downgrades** (jest 30→25,
+jest-expo 58→37, ts-jest →29.1.2, expo-router →5.1.11) that would
+break the pinned Expo SDK 58 toolchain — none are applicable.
+
+**Dev vs production scope:** ~23 of 27 findings exist only in the
+jest/coverage toolchain and never ship in the Metro bundle or run in
+the API process. The 4 findings on the `react-native-svg` chain are
+bundled but carry **no reachable input path** (detailed analysis
+below). This is not a claim of zero risk — see the residual-risk
+statements and reassessment triggers in each entry.
+
+**Mitigation status:** all applicable non-breaking mitigations are
+already in place (parent-scoped `overrides` for `glob`/`minimatch`
+where the parent's API survives the new major). The three remaining
+roots have **no compatible fix today**: `glob@7` cannot be overridden
+to ≥8 through `test-exclude@6` (callback API removed), and
+`react-native-svg@15.16.x` still declares `css-select@^5`.
+
+**Reevaluation conditions:** every Expo SDK or jest-expo major bump,
+Phase 10 dependency audit, any feature that would feed externally
+supplied SVG/CSS to `react-native-svg`, and any coverage run moved to
+a path containing braces.
+
+---
+
 **GHSA-c6wh-w8c3-cv3g** (moderate) — `glob@7.2.3`, reachable only
 through `test-exclude@6` ← `babel-plugin-istanbul@6` ←
 `@jest/transform@29` ← `babel-jest@29` ← `@react-native/jest-preset`

@@ -257,6 +257,45 @@ and verified** — ticking a box requires code + tests, not intent.
       (final review): `.gitattributes` pins `text=auto eol=lf` with
       explicit binary rules for images/fonts/bundles; `npm run
       format:check` verified green from a normalized Windows worktree.
+- [ ] **Unify TypeScript versions across workspaces** — root,
+      `apps/api` and `packages/shared` declare `^5.9.3` while
+      `apps/mobile` declares `~6.0.3`. Align all four on a single
+      `~6.0.x` line (the newest major supported by
+      `typescript-eslint@8.x`, peer `>=4.8.4 <6.1.0`). Registered in the
+      2026-12 dependency audit; blocked by nothing — small chore PR.
+- [ ] **TypeScript 7 adoption** — postponed (Dependabot PR #13 closed).
+      TS 7 (`tsgo`, native port) ships no programmatic API and
+      `typescript-eslint` does not support it yet (peer range caps at
+      `<6.1.0`; typescript-eslint/typescript-eslint#12518).
+      *Unblock when:* typescript-eslint declares official TS 7 support
+      — then migrate deliberately (Microsoft's interim path is an
+      `npm:@typescript/typescript6` alias alongside `@typescript/native`).
+- [ ] **AsyncStorage 3.x migration** — postponed (Dependabot PR #16
+      closed). v3 is a rewrite: instance-based storage via
+      `createAsyncStorage`, renamed native module (`RNAsyncStorage`,
+      SQLite/Room), new Android install step (`local_repo` Maven entry
+      in `android/build.gradle`), dropped callbacks, renamed batch API
+      (`getMany`/`setMany`/`removeMany`), removed `mergeItem` and
+      `useAsyncStorage`, changed Jest mock subpath. RecipMe's usage is
+      limited to `getItem`/`setItem`/`clear` via the default export
+      (which keeps the v2 backend), but the native side is not bundled
+      in Expo Go 58.
+      *Unblock when:* (a) a native development-build / config-plugin
+      workflow exists (or Expo Go bundles v3 natively), and (b) a data
+      migration plan guarantees preservation of persisted theme, i18n
+      locale, favorites and local recipes (v3 changes the on-device
+      storage backend). Re-verify the Jest mock import path at that
+      time.
+- [ ] **Expo SDK 59 migration** — postponed (Dependabot PR #18 closed).
+      SDK upgrades are dedicated migrations, not routine bumps: they
+      require a compatibility-matrix review, re-alignment of the
+      `overrides` pins (`react`, `react-dom`, `gesture-handler`,
+      `reanimated`, `worklets` — currently bound to SDK 58 lines),
+      `expo install`/`expo-doctor`/`expo export` validation, Expo Go 59
+      on the reference device, and a full physical-device regression.
+      *Unblock when:* scheduled as its own phase after current work
+      stabilizes; check RN 0.89 breaking changes and the vendored
+      React Navigation in `expo-router` before starting.
 - Standing constraint (not a checkbox): **the required `ci` status check
   in `protect-main` must remain enabled** — do not remove it when
   editing branch protections or CI job names (a rename would orphan the
