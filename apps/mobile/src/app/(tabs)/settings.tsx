@@ -1,5 +1,6 @@
-import { StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import Constants from 'expo-constants';
+import { router } from 'expo-router';
 import { useI18n } from '@/i18n';
 import type { LanguagePreference } from '@/i18n';
 import type { MessageKey } from '@/i18n/locales/en';
@@ -80,6 +81,16 @@ export default function SettingsScreen() {
             {t('settings.about.version', { version: APP_VERSION })}
           </AppText>
         </View>
+        <Pressable
+          onPress={() => router.push('/credits')}
+          accessibilityRole="button"
+          hitSlop={8}
+          style={styles.creditsRow}
+        >
+          <AppText variant="body" color="primary">
+            {t('settings.about.credits')}
+          </AppText>
+        </Pressable>
       </Card>
 
       <AppText variant="heading" style={styles.sectionTitle}>
@@ -100,4 +111,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  creditsRow: { marginTop: spacing.sm, minHeight: 44, justifyContent: 'center' },
 });

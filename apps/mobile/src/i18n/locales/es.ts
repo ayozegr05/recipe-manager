@@ -269,6 +269,15 @@ export const es: Messages = {
   'settings.title': 'Ajustes',
   'settings.about.title': 'Acerca de',
   'settings.about.version': 'Versión %{version}',
+  'settings.about.credits': 'Créditos de imágenes',
+  'credits.title': 'Créditos de imágenes',
+  'credits.recipes': 'Fotografías de recetas',
+  'credits.ingredients': 'Fotografías de ingredientes',
+  'credits.photoBy': 'Foto de %{artist}',
+  'credits.source': 'Fuente',
+  'credits.license': 'Licencia: %{license}',
+  'credits.modified':
+    'Recortada al centro a proporción 1:1 y redimensionada a 384×384 a partir del original',
   'settings.developer.title': 'Desarrollo',
   'settings.developer.showcase': 'Vitrina del sistema de diseño',
 

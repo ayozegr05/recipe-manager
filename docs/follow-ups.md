@@ -29,15 +29,25 @@ and verified** — ticking a box requires code + tests, not intent.
       coverage across the catalog. Every replacement must keep full
       provenance: author, source, license, license URL, modifications and
       attribution in the folder's `CREDITS.json`.
+      _Done in PR #13: catalog coverage went from 20/45 to 43/45 images,
+      all reprocessed to uniform 384×384 JPEGs with complete provenance.
+      Still pending: `fish-sauce` and `mascarpone` — no adequate,
+      license-verifiable photograph was found; both keep the generic
+      fallback until a suitable image is sourced._
 - [ ] **TalkBack coverage for ingredient rows (Phase 2E)** — verify on a
       real device that each prepared-ingredient row announces its name,
       quantity, preparation note and checked/prepared state in the right
       order. The three-line layout plus drawn strikethrough must not
       fragment or drop announcements.
-- [ ] **Verify unknown-authorship image credits (Phase 2E)** — audit
+- [x] **Verify unknown-authorship image credits (Phase 2E)** — audit
       `assets/demo/ingredients/CREDITS.json` (and the recipes registry)
       for entries whose author or provenance cannot be confirmed, and
       replace those images when attribution cannot be verified.
+      _Done in PR #13: the chickpeas photo (author "Unknown") was
+      replaced, two BY-ND picks (bread, cocoa) were rejected because
+      NoDerivatives forbids the crop/resize derivative, and the
+      `image-credits-test` suite now enforces complete provenance for
+      every bundled asset._
 - [ ] **Extend the custom-font fallback beyond `AppText`** — `FontsProvider`
       currently degrades `AppText` to system fonts when Inter/Lora fail to
       load, but `TextInput` (and any future typography consumer) still
@@ -258,6 +268,7 @@ and verified** — ticking a box requires code + tests, not intent.
       link) — e.g. a credits entry under Settings — and BY-SA
       derivatives (the resized bundles) remain under their same
       license. Remove or replace if the demo dataset is dropped before
-      release.
+      release. _(Attribution shipped in PR #13: Settings → About →
+      "Image credits" renders every credit from CREDITS.json.)_
 - [ ] **Gate:** no unresolved critical or high-severity issues may remain
       before public distribution.
