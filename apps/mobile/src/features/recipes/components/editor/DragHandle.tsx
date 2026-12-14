@@ -1,4 +1,9 @@
-import { StyleSheet, Pressable, type AccessibilityActionEvent } from 'react-native';
+import {
+  AccessibilityInfo,
+  StyleSheet,
+  Pressable,
+  type AccessibilityActionEvent,
+} from 'react-native';
 import { GripVertical } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
@@ -12,6 +17,8 @@ export interface ReorderAction {
   name: string;
   label: string;
   onPerform: () => void;
+  /** Spoken after the action runs — the item's resulting position. */
+  announcement?: string;
 }
 
 /**
@@ -40,8 +47,14 @@ export function useLongPressDrag(onDragStart: () => void, onDragEnd: () => void)
 export function reorderAccessibility(actions: ReorderAction[]) {
   return {
     accessibilityActions: actions.map(({ name, label }) => ({ name, label })),
-    onAccessibilityAction: (event: AccessibilityActionEvent) =>
-      actions.find((a) => a.name === event.nativeEvent.actionName)?.onPerform(),
+    onAccessibilityAction: (event: AccessibilityActionEvent) => {
+      const action = actions.find((a) => a.name === event.nativeEvent.actionName);
+      if (!action) return;
+      action.onPerform();
+      if (action.announcement) {
+        AccessibilityInfo.announceForAccessibility(action.announcement);
+      }
+    },
   };
 }
 

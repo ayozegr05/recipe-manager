@@ -35,11 +35,11 @@ export default function SettingsScreen() {
 
   return (
     <Screen scroll>
-      <AppText variant="display" style={styles.title}>
+      <AppText variant="display" style={styles.title} accessibilityRole="header">
         {t('settings.title')}
       </AppText>
 
-      <AppText variant="heading" style={styles.sectionTitle}>
+      <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
         {t('common.appearance.title')}
       </AppText>
       <Card style={styles.section}>
@@ -55,7 +55,7 @@ export default function SettingsScreen() {
         </View>
       </Card>
 
-      <AppText variant="heading" style={styles.sectionTitle}>
+      <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
         {t('common.language.title')}
       </AppText>
       <Card style={styles.section}>
@@ -71,7 +71,7 @@ export default function SettingsScreen() {
         </View>
       </Card>
 
-      <AppText variant="heading" style={styles.sectionTitle}>
+      <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
         {t('settings.about.title')}
       </AppText>
       <Card style={styles.section}>
@@ -93,7 +93,7 @@ export default function SettingsScreen() {
         </Pressable>
       </Card>
 
-      <AppText variant="heading" style={styles.sectionTitle}>
+      <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
         {t('settings.developer.title')}
       </AppText>
       <DevHealthCard />

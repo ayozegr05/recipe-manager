@@ -61,8 +61,8 @@ export function PhotoSourceDialog({
           accessibilityRole="button"
           accessibilityLabel={t('common.cancel')}
         />
-        <View style={[styles.card, { backgroundColor: colors.surface }]}>
-          <AppText variant="heading" style={styles.title}>
+        <View accessibilityViewIsModal style={[styles.card, { backgroundColor: colors.surface }]}>
+          <AppText variant="heading" accessibilityRole="header" style={styles.title}>
             {t('recipeEditor.source.title')}
           </AppText>
           {row('gallery', Images, t('recipeEditor.source.gallery'), onGallery)}

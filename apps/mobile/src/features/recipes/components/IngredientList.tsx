@@ -39,7 +39,7 @@ export function IngredientList({
   return (
     <View style={styles.section} testID="ingredient-list">
       <View style={styles.header}>
-        <AppText variant="heading" style={styles.title}>
+        <AppText variant="heading" style={styles.title} accessibilityRole="header">
           {t('recipeDetail.ingredients')}
         </AppText>
         <View style={styles.headerRight}>

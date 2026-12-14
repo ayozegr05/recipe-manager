@@ -27,7 +27,7 @@ export function PreparationList({ steps, doneStepIds, onToggle, onReset }: Prepa
   return (
     <View style={styles.section} testID="preparation-list">
       <View style={styles.header}>
-        <AppText variant="heading" style={styles.title}>
+        <AppText variant="heading" style={styles.title} accessibilityRole="header">
           {t('recipeDetail.steps')}
         </AppText>
         <View style={styles.headerRight}>

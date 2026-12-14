@@ -6,6 +6,7 @@ import {
   type TextInputProps as RNTextInputProps,
 } from 'react-native';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
+import { useFontsLoaded } from '@/design-system/fonts';
 import { radii, spacing, states, textVariants } from '@/design-system/tokens';
 import { AppText } from './AppText';
 import { FieldLabel } from './FieldLabel';
@@ -40,6 +41,7 @@ export function TextInput({
   ...rest
 }: TextInputProps) {
   const { colors } = useTheme();
+  const fontsLoaded = useFontsLoaded();
   const reveal = useFocusReveal();
   const focused = useRef(false);
   const disabled = editable === false;
@@ -80,7 +82,9 @@ export function TextInput({
               backgroundColor: colors.surface,
               borderColor: error ? colors.error : colors.borderStrong,
               color: colors.text,
-              fontFamily: v.fontFamily,
+              // Same fallback contract as AppText: only name the custom
+              // family when the faces actually loaded.
+              fontFamily: fontsLoaded ? v.fontFamily : undefined,
               fontSize: v.fontSize,
             },
             suffix ? { paddingRight: spacing.xl + spacing.md } : null,

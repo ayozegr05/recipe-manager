@@ -79,7 +79,10 @@ describe('Select — anchored popover', () => {
     await renderWithProviders(<Select label="Unit" options={options} onChange={jest.fn()} />);
     await fireEvent.press(screen.getByTestId('select-field'));
     expect(screen.getByTestId('select-option-a')).toBeTruthy();
-    await fireEvent.press(screen.getByTestId('select-backdrop'));
+    // The modal list marks itself accessibilityViewIsModal, so the
+    // backdrop is intentionally hidden from the a11y tree — query it
+    // with hidden elements included.
+    await fireEvent.press(screen.getByTestId('select-backdrop', { includeHiddenElements: true }));
     expect(screen.queryByTestId('select-option-a')).toBeNull();
   });
 });

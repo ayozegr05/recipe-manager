@@ -54,7 +54,7 @@ export function RecipeDetailView({
       </View>
       <View style={styles.body}>
         <Badge label={t(CATEGORY_LABEL_KEYS[recipe.categoryId])} variant="accent" />
-        <AppText variant="display" testID="detail-title">
+        <AppText variant="display" testID="detail-title" accessibilityRole="header">
           {recipe.title}
         </AppText>
         {recipe.description ? (

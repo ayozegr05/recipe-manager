@@ -35,8 +35,15 @@ export function ServingSelector({
       testID="serving-selector"
     >
       <View style={styles.labelSide}>
-        <Users size={iconSizes.md} strokeWidth={iconStrokeWidth} color={colors.textSecondary} />
-        <AppText variant="label">{t('recipeDetail.servings')}</AppText>
+        <Users
+          size={iconSizes.md}
+          strokeWidth={iconStrokeWidth}
+          color={colors.textSecondary}
+          accessible={false}
+        />
+        <AppText variant="label" style={styles.labelText}>
+          {t('recipeDetail.servings')}
+        </AppText>
       </View>
       <View style={styles.controls}>
         <IconButton
@@ -77,7 +84,15 @@ const styles = StyleSheet.create({
     paddingRight: spacing.xs,
     minHeight: 56,
   },
-  labelSide: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  labelSide: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    flexShrink: 1,
+  },
+  // The label may wrap/shrink at large font scales instead of
+  // squeezing the decrement/increment controls out of reach.
+  labelText: { flexShrink: 1 },
   controls: { flexDirection: 'row', alignItems: 'center' },
   count: { minWidth: 40, textAlign: 'center' },
 });

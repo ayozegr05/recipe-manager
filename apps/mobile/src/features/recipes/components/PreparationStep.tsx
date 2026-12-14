@@ -28,11 +28,18 @@ export function PreparationStep({ step, index, done, onToggle }: PreparationStep
   const { t } = useI18n();
   const CheckIcon = done ? CheckSquare : Square;
 
+  // One coherent announcement: step number + instruction. The done
+  // state comes from accessibilityState.checked; the action is the hint.
+  const stepLabel = [t('recipeDetail.stepLabel', { n: index + 1 }), step.heading, step.text]
+    .filter(Boolean)
+    .join('. ');
+
   return (
     <Pressable
       accessibilityRole="checkbox"
       accessibilityState={{ checked: done }}
-      accessibilityLabel={`${done ? t('recipeDetail.stepUncheck') : t('recipeDetail.stepCheck')} ${index + 1}`}
+      accessibilityLabel={stepLabel}
+      accessibilityHint={done ? t('recipeDetail.stepUncheck') : t('recipeDetail.stepCheck')}
       onPress={() => onToggle(step.id)}
       style={({ pressed }) => [
         styles.row,
@@ -70,7 +77,7 @@ export function PreparationStep({ step, index, done, onToggle }: PreparationStep
           {step.text}
         </AppText>
       </View>
-      <View style={styles.check} testID={`step-${step.id}-check`}>
+      <View style={styles.check} testID={`step-${step.id}-check`} accessible={false}>
         <CheckIcon
           size={iconSizes.lg}
           strokeWidth={iconStrokeWidth}

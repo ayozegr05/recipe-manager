@@ -129,6 +129,10 @@ export function StepsEditor({
                               name: 'moveUp',
                               label: t('recipeEditor.moveUp'),
                               onPerform: () => move(item.id, -1),
+                              announcement: t('recipeEditor.movedTo', {
+                                n: index,
+                                total: steps.length,
+                              }),
                             },
                           ]
                         : []),
@@ -138,6 +142,10 @@ export function StepsEditor({
                               name: 'moveDown',
                               label: t('recipeEditor.moveDown'),
                               onPerform: () => move(item.id, 1),
+                              announcement: t('recipeEditor.movedTo', {
+                                n: index + 2,
+                                total: steps.length,
+                              }),
                             },
                           ]
                         : []),

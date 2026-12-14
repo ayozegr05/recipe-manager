@@ -69,6 +69,7 @@ export function StrikeText({ struck, testID, onTextLayout, ...rest }: StrikeText
           <View
             key={index}
             pointerEvents="none"
+            accessible={false}
             testID={testID ? `${testID}-strike-${index}` : undefined}
             style={[
               styles.strike,

@@ -167,9 +167,17 @@ export function IngredientsEditor({
               testID={`${testID}-row-${index}`}
             >
               {image ? (
-                <Image source={image} style={styles.thumb} testID={`${testID}-img-${index}`} />
+                <Image
+                  source={image}
+                  style={styles.thumb}
+                  accessible={false}
+                  testID={`${testID}-img-${index}`}
+                />
               ) : (
-                <View style={[styles.thumb, { backgroundColor: colors.surfaceSecondary }]}>
+                <View
+                  accessible={false}
+                  style={[styles.thumb, { backgroundColor: colors.surfaceSecondary }]}
+                >
                   <Carrot
                     size={iconSizes.sm}
                     strokeWidth={iconStrokeWidth}
@@ -226,6 +234,10 @@ export function IngredientsEditor({
                             name: 'moveUp',
                             label: t('recipeEditor.moveUp'),
                             onPerform: () => move(entry.id, -1),
+                            announcement: t('recipeEditor.movedTo', {
+                              n: index,
+                              total: ingredients.length,
+                            }),
                           },
                         ]
                       : []),
@@ -235,6 +247,10 @@ export function IngredientsEditor({
                             name: 'moveDown',
                             label: t('recipeEditor.moveDown'),
                             onPerform: () => move(entry.id, 1),
+                            announcement: t('recipeEditor.movedTo', {
+                              n: index + 2,
+                              total: ingredients.length,
+                            }),
                           },
                         ]
                       : []),

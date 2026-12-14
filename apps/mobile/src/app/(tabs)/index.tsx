@@ -53,7 +53,9 @@ export default function RecipesScreen() {
   return (
     <Screen>
       <View style={styles.header}>
-        <AppText variant="display">{t('app.name')}</AppText>
+        <AppText variant="display" accessibilityRole="header">
+          {t('app.name')}
+        </AppText>
         <AppText variant="caption" color="textSecondary" style={styles.tagline}>
           {t('app.tagline')}
         </AppText>
@@ -84,7 +86,12 @@ export default function RecipesScreen() {
       <CategoryChips selected={categoryId} onSelect={handleCategorySelect} />
 
       <View style={styles.sectionHeader}>
-        <AppText variant="heading" numberOfLines={1} style={styles.sectionTitle}>
+        <AppText
+          variant="heading"
+          numberOfLines={1}
+          style={styles.sectionTitle}
+          accessibilityRole="header"
+        >
           {t('recipes.collection.title')}
         </AppText>
         <AppText variant="caption" color="textSecondary" numberOfLines={1}>

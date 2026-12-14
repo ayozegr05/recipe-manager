@@ -78,16 +78,20 @@ export function IngredientRow({
     }
   }
 
-  const checkLabel = prepared
-    ? `${t('recipeDetail.unmarkPrepared')}: ${name}`
-    : `${t('recipeDetail.markPrepared')}: ${name}`;
+  // One coherent announcement: name + quantity + note. The prepared
+  // state is communicated by accessibilityState.checked, and the
+  // available action goes in the hint — nothing is repeated.
+  const rowLabel = [name, quantityText, entry.note].filter(Boolean).join(', ');
   const CheckIcon = prepared ? CheckCircle2 : Circle;
 
   return (
     <Pressable
       accessibilityRole="checkbox"
       accessibilityState={{ checked: prepared }}
-      accessibilityLabel={checkLabel}
+      accessibilityLabel={rowLabel}
+      accessibilityHint={
+        prepared ? t('recipeDetail.unmarkPrepared') : t('recipeDetail.markPrepared')
+      }
       onPress={() => onToggle(entry.id)}
       style={({ pressed }) => [
         styles.row,
@@ -101,11 +105,13 @@ export function IngredientRow({
           source={image}
           style={[styles.thumb, { borderRadius: radii.md }]}
           resizeMode="cover"
+          accessible={false}
           accessibilityIgnoresInvertColors
           testID={`ingredient-${entry.id}-image`}
         />
       ) : (
         <View
+          accessible={false}
           style={[
             styles.thumb,
             styles.thumbFallback,
@@ -145,6 +151,7 @@ export function IngredientRow({
         size={iconSizes.lg}
         strokeWidth={iconStrokeWidth}
         color={prepared ? colors.primary : colors.textSecondary}
+        accessible={false}
       />
     </Pressable>
   );

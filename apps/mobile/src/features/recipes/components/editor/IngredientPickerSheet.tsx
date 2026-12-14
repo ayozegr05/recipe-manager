@@ -171,9 +171,14 @@ export function IngredientPickerSheet({
   const thumb = (id: IngredientId, size: number) => {
     const image = INGREDIENT_IMAGES[id];
     return image ? (
-      <Image source={image} style={[styles.thumb, { width: size, height: size }]} />
+      <Image
+        source={image}
+        style={[styles.thumb, { width: size, height: size }]}
+        accessible={false}
+      />
     ) : (
       <View
+        accessible={false}
         style={[
           styles.thumb,
           { width: size, height: size, backgroundColor: colors.surfaceSecondary },
@@ -205,16 +210,22 @@ export function IngredientPickerSheet({
       testID={testID}
     >
       <View style={[styles.backdrop, { backgroundColor: colors.scrim }]}>
-        <Pressable style={styles.backdropTap} onPress={onClose} accessibilityRole="button" />
+        <Pressable
+          style={styles.backdropTap}
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel={t('common.close')}
+        />
         <KeyboardAvoidingLayout style={mode === 'pick' ? styles.wrapPick : styles.wrapDetails}>
           <SafeAreaView
             edges={['bottom']}
+            accessibilityViewIsModal
             style={[styles.sheet, styles.sheetFill, { backgroundColor: colors.surface }]}
           >
             {mode === 'pick' ? (
               <View style={styles.fill} testID={`${testID}-state-pick`}>
                 <View style={styles.header}>
-                  <AppText variant="heading" style={styles.title}>
+                  <AppText variant="heading" accessibilityRole="header" style={styles.title}>
                     {t('recipeEditor.searchTitle')}
                   </AppText>
                   {closeButton}
@@ -286,7 +297,7 @@ export function IngredientPickerSheet({
                     onPress={backToCatalog}
                     testID={`${testID}-back`}
                   />
-                  <AppText variant="heading" style={styles.title}>
+                  <AppText variant="heading" accessibilityRole="header" style={styles.title}>
                     {t(initial ? 'recipeEditor.editIngredient' : 'recipeEditor.addIngredient')}
                   </AppText>
                   {closeButton}
