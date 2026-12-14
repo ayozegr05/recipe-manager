@@ -135,7 +135,7 @@ export const INGREDIENT_CATALOG: readonly CatalogIngredient[] = [
     id: 'fish-sauce',
     labelKey: 'ingredients.fish-sauce',
     aliases: ['salsa de pescado', 'nam pla'],
-    hasImage: false,
+    hasImage: true,
   },
   { id: 'sugar', labelKey: 'ingredients.sugar', aliases: ['azúcar'], hasImage: true },
   {
@@ -208,7 +208,7 @@ export const INGREDIENT_CATALOG: readonly CatalogIngredient[] = [
     id: 'mascarpone',
     labelKey: 'ingredients.mascarpone',
     aliases: ['queso mascarpone'],
-    hasImage: false,
+    hasImage: true,
   },
   {
     id: 'coffee',

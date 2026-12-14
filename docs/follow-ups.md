@@ -29,11 +29,11 @@ and verified** — ticking a box requires code + tests, not intent.
       coverage across the catalog. Every replacement must keep full
       provenance: author, source, license, license URL, modifications and
       attribution in the folder's `CREDITS.json`.
-      _Done in PR #13: catalog coverage went from 20/45 to 43/45 images,
+      _Done in PR #19: catalog coverage went from 20/45 to 45/45 images,
       all reprocessed to uniform 384×384 JPEGs with complete provenance.
-      Still pending: `fish-sauce` and `mascarpone` — no adequate,
-      license-verifiable photograph was found; both keep the generic
-      fallback until a suitable image is sourced._
+      The final pass added `fish-sauce` (Commons, CC0) and `mascarpone`
+      (Commons, CC BY-SA 4.0) and replaced the chicken-stock and
+      black-olives shots with more representative photographs._
 - [ ] **TalkBack coverage for ingredient rows (Phase 2E)** — verify on a
       real device that each prepared-ingredient row announces its name,
       quantity, preparation note and checked/prepared state in the right
@@ -43,7 +43,7 @@ and verified** — ticking a box requires code + tests, not intent.
       `assets/demo/ingredients/CREDITS.json` (and the recipes registry)
       for entries whose author or provenance cannot be confirmed, and
       replace those images when attribution cannot be verified.
-      _Done in PR #13: the chickpeas photo (author "Unknown") was
+      _Done in PR #19: the chickpeas photo (author "Unknown") was
       replaced, two BY-ND picks (bread, cocoa) were rejected because
       NoDerivatives forbids the crop/resize derivative, and the
       `image-credits-test` suite now enforces complete provenance for
@@ -173,6 +173,17 @@ and verified** — ticking a box requires code + tests, not intent.
       onion head, egg, lemon wedge, bread slice), always keeping the
       canonical `unit` in the model and localizing through `pieceKey`.
       Not implemented in Phase 2D by decision.
+- [ ] **Expand the ingredient catalog (Phase 5)** — the current
+      45-ingredient catalog is a planning baseline, not the product
+      target. Grow toward approximately 150–200 common ingredients with
+      stable ids, multilingual aliases, appropriate measurement units
+      and representative photographs that keep the same provenance and
+      licensing standards (author, source, license, license URL,
+      modifications — enforced by `image-credits-test`). Before public
+      release, evaluate further expansion toward 300–500 ingredients
+      based on real recipe coverage and usability. These numbers are
+      planning targets, not justification for unverified or redundant
+      entries.
 - [ ] **Real-device editor verification (Phase 2E)** — exercise the
       recipe editor on device: drag-and-drop reorder vs vertical scroll
       and keyboard, accessible arrow reordering, camera/gallery
@@ -268,7 +279,7 @@ and verified** — ticking a box requires code + tests, not intent.
       link) — e.g. a credits entry under Settings — and BY-SA
       derivatives (the resized bundles) remain under their same
       license. Remove or replace if the demo dataset is dropped before
-      release. _(Attribution shipped in PR #13: Settings → About →
+      release. _(Attribution shipped in PR #19: Settings → About →
       "Image credits" renders every credit from CREDITS.json.)_
 - [ ] **Gate:** no unresolved critical or high-severity issues may remain
       before public distribution.

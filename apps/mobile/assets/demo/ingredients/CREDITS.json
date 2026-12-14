@@ -3,21 +3,23 @@
     "id": "avocado",
     "title": "Avocado Fruit",
     "url": "https://cdn.stocksnap.io/img-thumbs/960w/GM3FAABVJ8.jpg",
-    "artist": "Krzysztof%20Puszczy%u0144ski",
+    "artist": "Krzysztof Puszczyński",
     "license": "CC0 1.0",
     "source": "https://stocksnap.io/photo/avocado-fruit-GM3FAABVJ8",
     "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "baking-powder",
     "title": "File:Backpulver RZ.jpg",
     "url": "https://upload.wikimedia.org/wikipedia/commons/d/d9/Backpulver_RZ.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
-    "artist": "Rainer Z ...",
+    "artist": "Rainer Zenz",
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:Backpulver_RZ.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "bean-sprouts",
@@ -27,7 +29,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://www.flickr.com/photos/87232391@N00/4253053211",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "bell-pepper",
@@ -37,17 +40,19 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/61446950@N06/9256258416",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "black-olives",
-    "title": "Black Olive on White Background",
-    "url": "https://live.staticflickr.com/8558/8697583927_43d9475190_b.jpg",
-    "artist": "zeevveez",
-    "license": "CC BY 2.0",
-    "source": "https://www.flickr.com/photos/29001414@N00/8697583927",
-    "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "title": "File:Aceitunas negras.JPG",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/b/b5/Aceitunas_negras.JPG",
+    "artist": "Wotancito",
+    "license": "CC BY-SA 3.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Aceitunas_negras.JPG",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0",
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "black-pepper",
@@ -57,7 +62,8 @@
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:Indian_pepper.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "bread",
@@ -67,7 +73,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/21001756@N06/2852527000",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "butter",
@@ -76,8 +83,9 @@
     "artist": "Meanos",
     "license": "Public domain",
     "source": "https://commons.wikimedia.org/wiki/File%3AButter_block.JPG",
-    "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "licenseUrl": "https://creativecommons.org/publicdomain/mark/1.0/",
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "chicken",
@@ -87,17 +95,19 @@
     "license": "CC BY 3.0",
     "source": "https://commons.wikimedia.org/wiki/File%3ARaw_chicken_thighs.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/3.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "chicken-stock",
-    "title": "spicy chicken broth w/tortillas & avocado",
-    "url": "https://live.staticflickr.com/5044/5355451436_34374d45aa_b.jpg",
-    "artist": "Paul Keller",
-    "license": "CC BY 2.0",
-    "source": "https://www.flickr.com/photos/18259771@N00/5355451436",
-    "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "title": "File:Bouillon de volaille.jpg",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/f/fa/Bouillon_de_volaille.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+    "artist": "Kui-Doraku",
+    "license": "CC BY-SA 4.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Bouillon_de_volaille.jpg",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "chickpeas",
@@ -107,27 +117,30 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/155807330@N05/45508607031",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "cilantro",
     "title": "File:13-01-19-kichererbsensalat-06.jpg",
     "url": "https://upload.wikimedia.org/wikipedia/commons/8/8b/13-01-19-kichererbsensalat-06.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
-    "artist": "Ralf Roletschek (talk) - Infos über Fahrräder auf fahrradmonteur.de",
+    "artist": "Ralf Roletschek",
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:13-01-19-kichererbsensalat-06.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "cocoa",
     "title": "File:Cocoa-powder-1883108.jpg",
     "url": "https://upload.wikimedia.org/wikipedia/commons/d/d4/Cocoa-powder-1883108.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
     "artist": "thecakeschool",
-    "license": "CC0",
+    "license": "CC0 1.0",
     "source": "https://commons.wikimedia.org/wiki/File:Cocoa-powder-1883108.jpg",
-    "licenseUrl": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0",
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "coffee",
@@ -137,7 +150,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://commons.wikimedia.org/wiki/File%3AA_small_cup_of_coffee.JPG",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "cucumber",
@@ -147,7 +161,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://www.flickr.com/photos/44124390461@N01/4782586685",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "cumin",
@@ -157,7 +172,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/70757891@N00/7160308468",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "egg",
@@ -167,7 +183,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/37176760@N06/4161038758",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "eggplant",
@@ -177,7 +194,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://www.flickr.com/photos/25918339@N00/237807924",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "feta",
@@ -187,7 +205,8 @@
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File%3AFeta_Greece_2.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "flour",
@@ -197,27 +216,30 @@
     "license": "CC BY 3.0",
     "source": "https://commons.wikimedia.org/wiki/File%3AWhole_wheat_grain_flour_being_scooped.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/3.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "garlic",
     "title": "File:Opened garlic bulb with garlic clove.jpg",
     "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/49/Opened_garlic_bulb_with_garlic_clove.jpg/960px-Opened_garlic_bulb_with_garlic_clove.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
-    "artist": "Dubravko Sorić SoraZG on Flickr",
+    "artist": "Dubravko Sorić",
     "license": "CC BY 2.0",
     "source": "https://commons.wikimedia.org/wiki/File%3AOpened_garlic_bulb_with_garlic_clove.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "green-beans",
     "title": "File:FrenchBeans.JPG",
     "url": "https://upload.wikimedia.org/wikipedia/commons/7/76/FrenchBeans.JPG?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
     "artist": "Simon Speed",
-    "license": "CC0",
+    "license": "CC0 1.0",
     "source": "https://commons.wikimedia.org/wiki/File:FrenchBeans.JPG",
-    "licenseUrl": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0",
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "ladyfingers",
@@ -227,7 +249,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/70253321@N00/3900361372",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "lemon",
@@ -237,7 +260,8 @@
     "license": "CC BY-SA 2.5",
     "source": "https://commons.wikimedia.org/wiki/File%3ALemon.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.5/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "lime",
@@ -247,7 +271,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://www.flickr.com/photos/22451763@N00/69667785",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "milk",
@@ -256,18 +281,20 @@
     "artist": "Janine Chedid",
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:Glass_of_milk_on_tablecloth.jpg",
-    "licenseUrl": "http://creativecommons.org/licenses/by-sa/3.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "olive-oil",
     "title": "File:Italian olive oil 2007.jpg",
     "url": "https://upload.wikimedia.org/wikipedia/commons/e/e9/Italian_olive_oil_2007.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled",
-    "artist": "my friend",
+    "artist": "Alex Ex",
     "license": "CC BY 2.5",
     "source": "https://commons.wikimedia.org/wiki/File%3AItalian_olive_oil_2007.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.5/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "onion",
@@ -277,7 +304,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://www.flickr.com/photos/31797858@N00/2990656711",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "oregano",
@@ -287,7 +315,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/37996646802@N01/10095976314",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "peanuts",
@@ -297,7 +326,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/26865339@N00/2351628831",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "potato",
@@ -307,7 +337,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/53255320@N07/6762195603",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "rice",
@@ -317,7 +348,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/22662305@N04/3475038759",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "rice-noodles",
@@ -327,7 +359,8 @@
     "license": "CC BY-SA 4.0",
     "source": "https://commons.wikimedia.org/wiki/File:Idiappam.JPG",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "saffron",
@@ -337,7 +370,8 @@
     "license": "CC BY-SA 1.0",
     "source": "https://commons.wikimedia.org/wiki/File:Saffron-spice_adjusted.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/1.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "salt",
@@ -347,7 +381,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/80522246@N00/386171060",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "sugar",
@@ -357,7 +392,8 @@
     "license": "CC BY 2.0",
     "source": "https://www.flickr.com/photos/25187937@N05/5094315388",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "tahini",
@@ -367,7 +403,8 @@
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:EgFoodTahina.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "tomate-frito",
@@ -377,7 +414,8 @@
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:Homemade_tomato_sauce_-_2.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "tomate-seco",
@@ -387,7 +425,8 @@
     "license": "CC BY 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:Sun-dried_tomatoes.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "tomato",
@@ -397,7 +436,8 @@
     "license": "CC BY-SA 4.0",
     "source": "https://commons.wikimedia.org/wiki/File%3ARed_tomatoes._img_03.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "vinegar",
@@ -407,7 +447,8 @@
     "license": "CC BY-SA 4.0",
     "source": "https://commons.wikimedia.org/wiki/File:Goddard%27s_Pies_chilli_vinegar_bottles.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "water",
@@ -417,7 +458,8 @@
     "license": "CC BY 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:Cold_water_(1733066814).jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   },
   {
     "id": "zucchini",
@@ -427,6 +469,29 @@
     "license": "CC BY-SA 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:3_Zuchini_(5290072891).jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0",
-    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original"
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
+  },
+  {
+    "id": "fish-sauce",
+    "title": "File:Red Boat 50 Phamily Reserve in a bowl (cropped).jpg",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/d/d1/Red_Boat_50_Phamily_Reserve_in_a_bowl_%28cropped%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+    "artist": "Valereee",
+    "license": "CC0 1.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Red_Boat_50_Phamily_Reserve_in_a_bowl_(cropped).jpg",
+    "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0",
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
+  },
+  {
+    "id": "mascarpone",
+    "title": "File:Mascarpone 3.jpg",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/1/1e/Mascarpone_3.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+    "artist": "Ramagliolo9",
+    "license": "CC BY-SA 4.0",
+    "source": "https://commons.wikimedia.org/wiki/File:Mascarpone_3.jpg",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "modified": "Center-cropped to 1:1 and resized to 384×384 from the original",
+    "modificationType": "cropped-resized"
   }
 ]

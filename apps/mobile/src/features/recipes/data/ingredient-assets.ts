@@ -18,12 +18,14 @@ import cuminImg from '../../../../assets/demo/ingredients/cumin.jpg';
 import eggImg from '../../../../assets/demo/ingredients/egg.jpg';
 import eggplantImg from '../../../../assets/demo/ingredients/eggplant.jpg';
 import fetaImg from '../../../../assets/demo/ingredients/feta.jpg';
+import fishSauceImg from '../../../../assets/demo/ingredients/fish-sauce.jpg';
 import flourImg from '../../../../assets/demo/ingredients/flour.jpg';
 import garlicImg from '../../../../assets/demo/ingredients/garlic.jpg';
 import greenBeansImg from '../../../../assets/demo/ingredients/green-beans.jpg';
 import ladyfingersImg from '../../../../assets/demo/ingredients/ladyfingers.jpg';
 import lemonImg from '../../../../assets/demo/ingredients/lemon.jpg';
 import limeImg from '../../../../assets/demo/ingredients/lime.jpg';
+import mascarponeImg from '../../../../assets/demo/ingredients/mascarpone.jpg';
 import milkImg from '../../../../assets/demo/ingredients/milk.jpg';
 import oliveOilImg from '../../../../assets/demo/ingredients/olive-oil.jpg';
 import onionImg from '../../../../assets/demo/ingredients/onion.jpg';
@@ -72,12 +74,14 @@ export const INGREDIENT_IMAGES: Partial<Record<IngredientId, ImageSourcePropType
   egg: eggImg,
   eggplant: eggplantImg,
   feta: fetaImg,
+  'fish-sauce': fishSauceImg,
   flour: flourImg,
   garlic: garlicImg,
   'green-beans': greenBeansImg,
   ladyfingers: ladyfingersImg,
   lemon: lemonImg,
   lime: limeImg,
+  mascarpone: mascarponeImg,
   milk: milkImg,
   'olive-oil': oliveOilImg,
   onion: onionImg,

@@ -7,7 +7,8 @@
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:Paella_Valenciana.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   },
   {
     "id": "pad-thai",
@@ -17,7 +18,8 @@
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:Phat_Thai_kung_Chang_Khien_street_stall.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   },
   {
     "id": "ratatouille",
@@ -27,7 +29,8 @@
     "license": "CC BY 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:Crispy_Polenta_Cakes_with_Ratatouille_(14743032251).jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "None — bundled as downloaded"
+    "modified": "None — bundled as downloaded",
+    "modificationType": "unmodified"
   },
   {
     "id": "tortilla-patatas",
@@ -37,7 +40,8 @@
     "license": "CC BY-SA 3.0",
     "source": "https://commons.wikimedia.org/wiki/File:Tortilla_de_Patatas_(Corte_transversal).jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   },
   {
     "id": "hummus",
@@ -47,7 +51,8 @@
     "license": "CC BY 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:Noura_Restaurant_(3385997679).jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   },
   {
     "id": "guacamole",
@@ -57,7 +62,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:El_tango_guacamole.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   },
   {
     "id": "gazpacho",
@@ -67,7 +73,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:Gazpacho_ingredients.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   },
   {
     "id": "greek-salad",
@@ -77,7 +84,8 @@
     "license": "CC BY-SA 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:Flickr_-_cyclonebill_-_Gr%C3%A6sk_salat.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   },
   {
     "id": "tiramisu",
@@ -87,16 +95,18 @@
     "license": "CC BY 2.0",
     "source": "https://commons.wikimedia.org/wiki/File:Dessert_Tiramisu.jpg",
     "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   },
   {
     "id": "pancakes",
     "title": "File:Eating Pancakes (Unsplash).jpg",
     "url": "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/88/Eating_Pancakes_%28Unsplash%29.jpg/960px-Eating_Pancakes_%28Unsplash%29.jpg",
     "artist": "Gabriel Gurrola gabrielgurrola",
-    "license": "CC0",
+    "license": "CC0 1.0",
     "source": "https://commons.wikimedia.org/wiki/File:Eating_Pancakes_(Unsplash).jpg",
     "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
-    "modified": "Resized to 960 px width from the original"
+    "modified": "Resized to 960 px width from the original",
+    "modificationType": "resized"
   }
 ]

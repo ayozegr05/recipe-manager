@@ -275,9 +275,16 @@ export const es: Messages = {
   'credits.ingredients': 'Fotografías de ingredientes',
   'credits.photoBy': 'Foto de %{artist}',
   'credits.source': 'Fuente',
+  'credits.sourceOf': 'Fuente: %{title}',
   'credits.license': 'Licencia: %{license}',
-  'credits.modified':
-    'Recortada al centro a proporción 1:1 y redimensionada a 384×384 a partir del original',
+  'credits.more': 'Detalles',
+  'credits.less': 'Ocultar detalles',
+  'credits.originalTitle': 'Obra original: %{title}',
+  'credits.linkError': 'No se pudo abrir el enlace.',
+  'credits.mod.croppedResized': 'Recortada y redimensionada',
+  'credits.mod.resized': 'Redimensionada',
+  'credits.mod.unmodified': 'Sin modificar',
+  'credits.mod.other': 'Modificada a partir del original',
   'settings.developer.title': 'Desarrollo',
   'settings.developer.showcase': 'Vitrina del sistema de diseño',
 
