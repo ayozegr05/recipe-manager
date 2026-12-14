@@ -247,6 +247,18 @@ and verified** — ticking a box requires code + tests, not intent.
       upgrade and at the Phase 10 dependency audit. Removal conditions
       are documented in `SECURITY.md` — drop each override when its
       parent ships a range that already resolves patched.
+- [ ] **Bump the scoped `glob` override pin to `14.0.8`** — the current
+      pin (`14.0.6`) falls inside GHSA-hp5p-9wvv-f553's affected range
+      (`>=14.0.6, <14.0.8`, incomplete fix for GHSA-c6wh). Analysis in
+      `SECURITY.md` shows no live exposure (no call site passes `ignore`
+      together with `windowsPathsNoEscape`), so there is no urgency —
+      but a patch-level bump fully remediates the advisory and should
+      ride along with the next approved dependency change.
+- [ ] **Reassess GHSA-hp5p-9wvv-f553 in `npm audit`** — published
+      2026-12-06 but not yet indexed by the npm audit feed (audit count
+      unchanged at 27). Re-run `npm audit` periodically; once indexed,
+      confirm the finding appears and that the `glob→14.0.8` pin bump
+      clears it.
 - [ ] **Reassess the `css-what` advisories** (GHSA-4x64-245j-54h4,
       GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff — moderate, bundled but
       unreachable: no external CSS is parsed). Full analysis in
