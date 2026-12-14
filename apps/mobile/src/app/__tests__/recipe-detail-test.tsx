@@ -286,11 +286,13 @@ describe('RecipeDetailScreen', () => {
   });
 
   it('falls back to a generic icon for ingredients without a photo', async () => {
+    mockParams = { id: 'pad-thai' };
     await renderWithProviders(<RecipeDetailScreen />);
-    // Gazpacho bread has no bundled photo — generic fallback box.
-    expect(screen.getByTestId('ingredient-gaz-bread-fallback')).toBeTruthy();
-    // Tomato does — a real thumbnail instead.
-    expect(screen.getByTestId('ingredient-gaz-tomato-image')).toBeTruthy();
+    // Pad thai's custom-name tamarind paste has no catalog photo — generic
+    // fallback box. Catalog ingredients (fish sauce, rice noodles) do.
+    expect(screen.getByTestId('ingredient-padthai-tamarind-fallback')).toBeTruthy();
+    expect(screen.getByTestId('ingredient-padthai-fishsauce-image')).toBeTruthy();
+    expect(screen.getByTestId('ingredient-padthai-noodles-image')).toBeTruthy();
   });
 
   it('syncs the header favorite with FavoritesProvider', async () => {
