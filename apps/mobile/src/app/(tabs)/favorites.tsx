@@ -18,7 +18,7 @@ export default function FavoritesScreen() {
 
   return (
     <Screen>
-      <AppText variant="display" style={styles.title}>
+      <AppText variant="display" style={styles.title} accessibilityRole="header">
         {t('favorites.title')}
       </AppText>
       <RecipeGrid

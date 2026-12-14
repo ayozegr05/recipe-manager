@@ -20,7 +20,7 @@ export default function CategoriesScreen() {
 
   return (
     <Screen>
-      <AppText variant="display" style={styles.title}>
+      <AppText variant="display" style={styles.title} accessibilityRole="header">
         {t('categories.title')}
       </AppText>
       <View style={styles.list}>

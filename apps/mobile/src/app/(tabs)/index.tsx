@@ -53,7 +53,9 @@ export default function RecipesScreen() {
   return (
     <Screen>
       <View style={styles.header}>
-        <AppText variant="display">{t('app.name')}</AppText>
+        <AppText variant="display" accessibilityRole="header">
+          {t('app.name')}
+        </AppText>
         <AppText variant="caption" color="textSecondary" style={styles.tagline}>
           {t('app.tagline')}
         </AppText>
@@ -71,7 +73,9 @@ export default function RecipesScreen() {
           <Share2 size={iconSizes.lg} strokeWidth={iconStrokeWidth} color={colors.primary} />
           <View style={styles.importText}>
             <View style={styles.importTitleRow}>
-              <AppText variant="label">{t('recipes.importCta.title')}</AppText>
+              <AppText variant="label" style={styles.importTitle}>
+                {t('recipes.importCta.title')}
+              </AppText>
               <Badge label={t('common.comingSoon')} variant="neutral" />
             </View>
             <AppText variant="caption" color="textSecondary">
@@ -84,7 +88,12 @@ export default function RecipesScreen() {
       <CategoryChips selected={categoryId} onSelect={handleCategorySelect} />
 
       <View style={styles.sectionHeader}>
-        <AppText variant="heading" numberOfLines={1} style={styles.sectionTitle}>
+        <AppText
+          variant="heading"
+          numberOfLines={1}
+          style={styles.sectionTitle}
+          accessibilityRole="header"
+        >
           {t('recipes.collection.title')}
         </AppText>
         <AppText variant="caption" color="textSecondary" numberOfLines={1}>
@@ -113,7 +122,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.sm,
+    flexWrap: 'wrap',
   },
+  // Let the title shrink under font scaling so the badge never leaves the card.
+  importTitle: { flexShrink: 1 },
   // Section header: 16 dp below the chips, 12 dp above the grid — fixed
   // spacing regardless of the result count.
   sectionHeader: {

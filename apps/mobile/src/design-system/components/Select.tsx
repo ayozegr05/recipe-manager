@@ -193,6 +193,7 @@ export function Select({
           testID={`${testID}-backdrop`}
         />
         <View
+          accessibilityViewIsModal
           style={[
             styles.list,
             popover.placement === 'above' ? { bottom: popover.bottom } : { top: popover.top },

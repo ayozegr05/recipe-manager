@@ -1,4 +1,9 @@
-import { StyleSheet, Pressable, type AccessibilityActionEvent } from 'react-native';
+import {
+  AccessibilityInfo,
+  StyleSheet,
+  Pressable,
+  type AccessibilityActionEvent,
+} from 'react-native';
 import { GripVertical } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
@@ -11,7 +16,10 @@ export const DRAG_LONG_PRESS_MS = 200;
 export interface ReorderAction {
   name: string;
   label: string;
-  onPerform: () => void;
+  /** Returns whether the move was accepted — rejected moves stay silent. */
+  onPerform: () => boolean;
+  /** Spoken only when the move was accepted — the item's resulting position. */
+  announcement?: string;
 }
 
 /**
@@ -40,8 +48,13 @@ export function useLongPressDrag(onDragStart: () => void, onDragEnd: () => void)
 export function reorderAccessibility(actions: ReorderAction[]) {
   return {
     accessibilityActions: actions.map(({ name, label }) => ({ name, label })),
-    onAccessibilityAction: (event: AccessibilityActionEvent) =>
-      actions.find((a) => a.name === event.nativeEvent.actionName)?.onPerform(),
+    onAccessibilityAction: (event: AccessibilityActionEvent) => {
+      const action = actions.find((a) => a.name === event.nativeEvent.actionName);
+      if (!action) return;
+      if (action.onPerform() && action.announcement) {
+        AccessibilityInfo.announceForAccessibility(action.announcement);
+      }
+    },
   };
 }
 

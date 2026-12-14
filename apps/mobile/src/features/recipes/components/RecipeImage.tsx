@@ -78,6 +78,7 @@ export function RecipeImage({
           source={source}
           style={[styles.image, corners, { aspectRatio }, height != null && { height }]}
           resizeMode="cover"
+          accessible={false}
           accessibilityIgnoresInvertColors
           onError={() => setFailed(true)}
         />

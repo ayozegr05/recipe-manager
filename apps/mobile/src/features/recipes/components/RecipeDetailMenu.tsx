@@ -90,6 +90,7 @@ export function RecipeDetailMenu({
         testID={`${testID}-backdrop`}
       />
       <View
+        accessibilityViewIsModal
         style={[
           styles.menu,
           {
@@ -145,8 +146,10 @@ export function ConfirmDeleteRecipeDialog({
       testID={testID}
     >
       <View style={[styles.backdrop, { backgroundColor: colors.scrim }]}>
-        <View style={[styles.card, { backgroundColor: colors.surface }]}>
-          <AppText variant="heading">{t('recipeDetail.deleteTitle')}</AppText>
+        <View accessibilityViewIsModal style={[styles.card, { backgroundColor: colors.surface }]}>
+          <AppText variant="heading" accessibilityRole="header">
+            {t('recipeDetail.deleteTitle')}
+          </AppText>
           <AppText variant="body" color="textSecondary">
             {t('recipeDetail.deleteBody')}
           </AppText>

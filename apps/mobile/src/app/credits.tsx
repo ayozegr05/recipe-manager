@@ -30,6 +30,10 @@ type Credit = {
 const recipeImages = new Map(DEMO_RECIPES.map((r) => [r.id, r.image]));
 const recipeTitles = new Map(DEMO_RECIPES.map((r) => [r.id, r.title]));
 
+// Vertical-only hit expansion: adjacent controls share a wrapped row,
+// so a horizontal hitSlop would make neighbouring targets overlap.
+const LINK_HIT_SLOP = { top: 8, bottom: 8 } as const;
+
 const MOD_KEYS: Record<ModificationType, MessageKey> = {
   'cropped-resized': 'credits.mod.croppedResized',
   resized: 'credits.mod.resized',
@@ -58,7 +62,12 @@ export default function CreditsScreen() {
     return (
       <View key={credit.id} style={styles.entry}>
         {image ? (
-          <Image source={image} style={styles.thumb} accessibilityIgnoresInvertColors />
+          <Image
+            source={image}
+            style={styles.thumb}
+            accessible={false}
+            accessibilityIgnoresInvertColors
+          />
         ) : null}
         <View style={styles.entryBody}>
           <AppText variant="body" numberOfLines={2}>
@@ -72,7 +81,7 @@ export default function CreditsScreen() {
               onPress={() => openLink(credit.source)}
               accessibilityRole="link"
               accessibilityLabel={t('credits.sourceOf', { title: credit.title })}
-              hitSlop={8}
+              hitSlop={LINK_HIT_SLOP}
               style={styles.link}
             >
               <AppText variant="caption" color="primary" style={styles.linkText}>
@@ -86,7 +95,7 @@ export default function CreditsScreen() {
               onPress={() => openLink(credit.licenseUrl)}
               accessibilityRole="link"
               accessibilityLabel={t('credits.license', { license: credit.license })}
-              hitSlop={8}
+              hitSlop={LINK_HIT_SLOP}
               style={styles.link}
             >
               <AppText variant="caption" color="primary" style={styles.linkText}>
@@ -100,7 +109,7 @@ export default function CreditsScreen() {
               onPress={() => setExpandedId(expanded ? null : credit.id)}
               accessibilityRole="button"
               accessibilityState={{ expanded }}
-              hitSlop={8}
+              hitSlop={LINK_HIT_SLOP}
               style={styles.link}
             >
               <AppText variant="caption" color="primary" style={styles.linkText}>
@@ -128,7 +137,7 @@ export default function CreditsScreen() {
 
   return (
     <Screen scroll>
-      <AppText variant="heading" style={styles.groupTitle}>
+      <AppText variant="heading" style={styles.groupTitle} accessibilityRole="header">
         {t('credits.recipes')}
       </AppText>
       <Card style={styles.group}>
@@ -144,7 +153,7 @@ export default function CreditsScreen() {
         ))}
       </Card>
 
-      <AppText variant="heading" style={styles.groupTitle}>
+      <AppText variant="heading" style={styles.groupTitle} accessibilityRole="header">
         {t('credits.ingredients')}
       </AppText>
       <Card style={styles.group}>

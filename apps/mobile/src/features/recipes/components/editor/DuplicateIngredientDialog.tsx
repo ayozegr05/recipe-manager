@@ -57,10 +57,10 @@ export function DuplicateIngredientDialog({
           accessibilityRole="button"
           accessibilityLabel={t('common.cancel')}
         />
-        <View style={[styles.card, { backgroundColor: colors.surface }]}>
+        <View accessibilityViewIsModal style={[styles.card, { backgroundColor: colors.surface }]}>
           {/* Title (semibold, text) → description (regular,
               textSecondary) → actions, 8/16 dp per approved spec. */}
-          <AppText variant="heading" testID={`${testID}-title`}>
+          <AppText variant="heading" accessibilityRole="header" testID={`${testID}-title`}>
             {t('recipeEditor.duplicate.title')}
           </AppText>
           <AppText

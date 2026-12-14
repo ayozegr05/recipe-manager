@@ -13,9 +13,12 @@ and verified** — ticking a box requires code + tests, not intent.
       *Acceptance:* tokens and base components meet WCAG AA contrast and
       remain usable at maximum font scale; verified on a real device.
       *Status (2A):* token-level AA enforced by automated contrast tests;
-      roles/labels/44 px targets in base components. **Still open** for
-      per-screen checks, focus order and max-font-scale verification as
-      screens land in 2B+.
+      roles/labels/44 px targets in base components.
+      *Status (2E.2):* per-screen semantics pass — coherent composite
+      labels on checklist rows, `header` roles on section titles,
+      decorative imagery/icons hidden, `accessibilityViewIsModal` on
+      dialogs/sheets/popovers, reorder position announcements, bounded
+      font loading. **Still open** for real-device verification.
 - [ ] **Real-device accessibility verification (Phase 2E)** — exercise the
       shipped screens with TalkBack, maximum system font scaling, focus
       order and real touch interaction. Simulator checks and prop-level
@@ -39,6 +42,11 @@ and verified** — ticking a box requires code + tests, not intent.
       quantity, preparation note and checked/prepared state in the right
       order. The three-line layout plus drawn strikethrough must not
       fragment or drop announcements.
+      _Code side done in Phase 2E.2: `IngredientRow` and
+      `PreparationStep` now compose one accessibilityLabel with name,
+      quantity, note / step number + heading + instruction; the checked
+      state comes from `accessibilityState` and the action from
+      `accessibilityHint`. Awaiting physical TalkBack acceptance._
 - [x] **Verify unknown-authorship image credits (Phase 2E)** — audit
       `assets/demo/ingredients/CREDITS.json` (and the recipes registry)
       for entries whose author or provenance cannot be confirmed, and
@@ -48,16 +56,16 @@ and verified** — ticking a box requires code + tests, not intent.
       NoDerivatives forbids the crop/resize derivative, and the
       `image-credits-test` suite now enforces complete provenance for
       every bundled asset._
-- [ ] **Extend the custom-font fallback beyond `AppText`** — `FontsProvider`
-      currently degrades `AppText` to system fonts when Inter/Lora fail to
-      load, but `TextInput` (and any future typography consumer) still
-      names the custom family unconditionally. Apply the same conditional
-      fontFamily everywhere typography is rendered.
-- [ ] **Bound font-loading startup** — `useFonts()` has no internal
-      timeout: if the operation never settles (no resolve, no error) the
-      root layout gate (`fontsLoaded || fontError`) stays false and the
-      app never paints. Add a bounded settle (e.g. `withTimeout` like the
-      preference loads) or document the accepted limitation.
+- [x] ~~**Extend the custom-font fallback beyond `AppText`**~~ — implemented
+      in Phase 2E.2: `TextInput` now gates `fontFamily` on
+      `useFontsLoaded()` like `AppText`/`FieldLabel`/`PhotoManager` — no
+      consumer names the bundled families unconditionally.
+- [x] ~~**Bound font-loading startup**~~ — implemented in Phase 2E.2:
+      `useFontReadiness` (`design-system/fonts.tsx`) releases the root
+      layout gate after `FONT_LOAD_TIMEOUT_MS` (5 s) when `useFonts()`
+      never settles; a late resolution still flips `fontsLoaded` for the
+      `FontsProvider`, and the timer is cleaned up on unmount. Covered
+      by deterministic fake-timer tests.
 - [ ] **Gallery permission minimization (Phase 2E)** — in a standalone
       Android/iOS build, verify the effective permissions requested by
       `expo-image-picker`'s gallery flow and avoid a broad gallery

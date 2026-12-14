@@ -15,7 +15,7 @@ import {
   Inter_700Bold,
 } from '@expo-google-fonts/inter';
 import { Lora_500Medium, Lora_600SemiBold } from '@expo-google-fonts/lora';
-import { FontsProvider } from '@/design-system/fonts';
+import { FontsProvider, useFontReadiness } from '@/design-system/fonts';
 import { ThemeProvider, useTheme } from '@/design-system/theme/ThemeProvider';
 import { I18nProvider, useI18n } from '@/i18n';
 import { FavoritesProvider, useFavorites } from '@/features/recipes/lib/FavoritesProvider';
@@ -36,14 +36,12 @@ function RootShell() {
     Lora_600SemiBold,
   });
 
-  // Resilient startup: a font-loading failure degrades to system fonts
-  // (AppText falls back gracefully) instead of blocking the app.
+  // Resilient startup: a font-loading failure (or a load that never
+  // settles within the bound) degrades to system fonts — AppText and
+  // TextInput fall back gracefully — instead of blocking the app.
+  const fontsReady = useFontReadiness(fontsLoaded || fontError != null);
   const ready =
-    themeReady &&
-    i18nReady &&
-    favoritesReady &&
-    recipesStatus !== 'loading' &&
-    (fontsLoaded || fontError != null);
+    themeReady && i18nReady && favoritesReady && recipesStatus !== 'loading' && fontsReady;
   if (!ready) return null;
 
   const navBase = mode === 'dark' ? DarkTheme : DefaultTheme;

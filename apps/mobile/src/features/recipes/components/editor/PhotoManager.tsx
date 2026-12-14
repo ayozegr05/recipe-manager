@@ -34,7 +34,8 @@ export interface PhotoManagerProps {
   onSetCover: (id: string) => void;
   onRemove: (id: string) => void;
   onReplace: (id: string) => void;
-  onMove: (id: string, direction: -1 | 1) => void;
+  /** Returns whether the move was accepted — rejected moves stay silent. */
+  onMove: (id: string, direction: -1 | 1) => boolean;
   /** Drag-and-drop result: move the photo at `from` to position `to`. */
   onReorder: (from: number, to: number) => void;
   /** Localized note, e.g. permission denied. */
@@ -69,7 +70,7 @@ interface PhotoThumbProps {
   isSelected: boolean;
   isActive: boolean;
   onSelect: () => void;
-  onMove: (direction: -1 | 1) => void;
+  onMove: (direction: -1 | 1) => boolean;
   /** Long-press begins the drag; release without moving cancels it. */
   onLongPress: () => void;
   onPressOut: () => void;
@@ -99,10 +100,24 @@ function PhotoThumb({
   const { colors } = useTheme();
   const actions = [
     ...(index > 0
-      ? [{ name: 'moveLeft', label: t('recipeEditor.moveLeft'), onPerform: () => onMove(-1) }]
+      ? [
+          {
+            name: 'moveLeft',
+            label: t('recipeEditor.moveLeft'),
+            onPerform: () => onMove(-1),
+            announcement: t('recipeEditor.movedTo', { n: index, total }),
+          },
+        ]
       : []),
     ...(index < total - 1
-      ? [{ name: 'moveRight', label: t('recipeEditor.moveRight'), onPerform: () => onMove(1) }]
+      ? [
+          {
+            name: 'moveRight',
+            label: t('recipeEditor.moveRight'),
+            onPerform: () => onMove(1),
+            announcement: t('recipeEditor.movedTo', { n: index + 2, total }),
+          },
+        ]
       : []),
   ];
   return (
@@ -114,7 +129,12 @@ function PhotoThumb({
       onPress={onSelect}
       accessibilityRole="button"
       accessibilityState={{ selected: isSelected }}
-      accessibilityLabel={`${t('recipeEditor.photos')} ${index + 1}`}
+      accessibilityLabel={[
+        t('recipeDetail.photoPosition', { current: index + 1, total }),
+        isCover ? t('recipeEditor.isCover') : null,
+      ]
+        .filter(Boolean)
+        .join(', ')}
       accessibilityHint={t('recipeEditor.dragHandleHint')}
       style={[
         styles.slotBase,
@@ -130,6 +150,7 @@ function PhotoThumb({
       <Image
         source={{ uri: photoFileUri(photo.fileName) }}
         style={styles.slotImage}
+        accessible={false}
         testID={testID.replace('-item-', '-image-')}
       />
       {isCover ? (
@@ -291,6 +312,7 @@ export function PhotoManager({
       <View style={styles.header}>
         <AppText
           variant="label"
+          accessibilityRole="header"
           style={fontsLoaded ? { fontFamily: fontFamily.interSemiBold } : undefined}
         >
           {t('recipeEditor.photos')}

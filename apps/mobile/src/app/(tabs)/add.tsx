@@ -17,7 +17,7 @@ export default function AddScreen() {
 
   return (
     <Screen>
-      <AppText variant="display" style={styles.title}>
+      <AppText variant="display" style={styles.title} accessibilityRole="header">
         {t('add.title')}
       </AppText>
       <AppText variant="body" color="textSecondary" style={styles.subtitle}>
