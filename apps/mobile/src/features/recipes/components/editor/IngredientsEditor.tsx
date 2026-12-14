@@ -14,24 +14,19 @@ import { DuplicateIngredientDialog } from './DuplicateIngredientDialog';
 import { IngredientPickerSheet } from './IngredientPickerSheet';
 import { SortableList } from './SortableList';
 import { findDuplicateIngredient, sumQuantities } from '../../lib/ingredient-match';
+import { moveItem, reorderById } from '../../lib/reorder';
 import { UNIT_LABEL_KEYS } from '../IngredientRow';
 import type { MessageKey } from '@/i18n/locales/en';
 
 export interface IngredientsEditorProps {
   ingredients: RecipeIngredient[];
-  onChange: (ingredients: RecipeIngredient[]) => void;
+  /** Returning false rejects the mutation (e.g. a save in flight). */
+  onChange: (ingredients: RecipeIngredient[]) => boolean | void;
   locale: string;
   error?: string;
   /** Content rendered above the list inside the same scroll surface. */
   header?: ReactNode;
   testID?: string;
-}
-
-function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
-  const next = [...list];
-  const [item] = next.splice(from, 1);
-  next.splice(to, 0, item);
-  return next;
 }
 
 /**
@@ -135,10 +130,8 @@ export function IngredientsEditor({
   };
   const remove = (id: string) => onChange(ingredients.filter((i) => i.id !== id));
   const move = (id: string, direction: -1 | 1) => {
-    const index = ingredients.findIndex((i) => i.id === id);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= ingredients.length) return;
-    onChange(moveItem(ingredients, index, target));
+    const next = reorderById(ingredients, id, direction);
+    return next != null && onChange(next) !== false;
   };
 
   return (

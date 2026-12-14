@@ -34,7 +34,8 @@ export interface PhotoManagerProps {
   onSetCover: (id: string) => void;
   onRemove: (id: string) => void;
   onReplace: (id: string) => void;
-  onMove: (id: string, direction: -1 | 1) => void;
+  /** Returns whether the move was accepted — rejected moves stay silent. */
+  onMove: (id: string, direction: -1 | 1) => boolean;
   /** Drag-and-drop result: move the photo at `from` to position `to`. */
   onReorder: (from: number, to: number) => void;
   /** Localized note, e.g. permission denied. */
@@ -69,7 +70,7 @@ interface PhotoThumbProps {
   isSelected: boolean;
   isActive: boolean;
   onSelect: () => void;
-  onMove: (direction: -1 | 1) => void;
+  onMove: (direction: -1 | 1) => boolean;
   /** Long-press begins the drag; release without moving cancels it. */
   onLongPress: () => void;
   onPressOut: () => void;

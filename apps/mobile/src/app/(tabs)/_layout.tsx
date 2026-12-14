@@ -53,6 +53,7 @@ export default function TabsLayout() {
         name="index"
         options={{
           title: t('nav.recipes'),
+          tabBarAccessibilityLabel: t('nav.recipes'),
           tabBarIcon: ({ color, size }) => (
             <BookOpen color={color} size={size} strokeWidth={iconStrokeWidth} />
           ),
@@ -62,6 +63,7 @@ export default function TabsLayout() {
         name="categories"
         options={{
           title: t('nav.categories'),
+          tabBarAccessibilityLabel: t('nav.categories'),
           tabBarIcon: ({ color, size }) => (
             <FolderOpen color={color} size={size} strokeWidth={iconStrokeWidth} />
           ),
@@ -71,6 +73,7 @@ export default function TabsLayout() {
         name="add"
         options={{
           title: t('nav.add'),
+          tabBarAccessibilityLabel: t('nav.add'),
           tabBarButton: (props) => <AddTabButton {...props} />,
         }}
       />
@@ -78,6 +81,7 @@ export default function TabsLayout() {
         name="favorites"
         options={{
           title: t('nav.favorites'),
+          tabBarAccessibilityLabel: t('nav.favorites'),
           tabBarIcon: ({ color, size }) => (
             <Heart color={color} size={size} strokeWidth={iconStrokeWidth} />
           ),
@@ -87,6 +91,7 @@ export default function TabsLayout() {
         name="settings"
         options={{
           title: t('nav.settings'),
+          tabBarAccessibilityLabel: t('nav.settings'),
           tabBarIcon: ({ color, size }) => (
             <Settings color={color} size={size} strokeWidth={iconStrokeWidth} />
           ),

@@ -18,9 +18,14 @@ const rowSizes = () =>
     .map((row) => within(row).queryAllByTestId(/^meta-(?!row)/).length);
 
 describe('metadataColumns', () => {
-  it('keeps three items on a single row at any width or font scale', () => {
-    expect(metadataColumns(3, 200, 1)).toBe(3);
-    expect(metadataColumns(3, 360, 2)).toBe(3);
+  it('keeps three items on a single row while each column fits', () => {
+    expect(metadataColumns(3, 360, 1)).toBe(3);
+    expect(metadataColumns(3, 392, 1.5)).toBe(3);
+  });
+
+  it('falls back to 2+1 for three items when narrow or font-scaled', () => {
+    expect(metadataColumns(3, 200, 1)).toBe(2);
+    expect(metadataColumns(3, 360, 2)).toBe(2);
   });
 
   it('uses four equal columns when each fits at the current font scale', () => {
@@ -34,10 +39,11 @@ describe('metadataColumns', () => {
     expect(metadataColumns(4, 360, 2)).toBe(2);
   });
 
-  it('never yields a 3+1 split', () => {
+  it('never yields an unbalanced 3+1 or 1+2 split', () => {
     for (let width = 150; width <= 800; width += 10) {
       for (const scale of [0.85, 1, 1.15, 1.3, 1.5, 2]) {
         expect([2, 4]).toContain(metadataColumns(4, width, scale));
+        expect([2, 3]).toContain(metadataColumns(3, width, scale));
       }
     }
   });

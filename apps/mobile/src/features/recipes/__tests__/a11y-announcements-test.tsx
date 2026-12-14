@@ -1,11 +1,18 @@
 import { AccessibilityInfo } from 'react-native';
-import { act, renderHook, screen } from '@testing-library/react-native';
+import { act, fireEvent, renderHook, screen } from '@testing-library/react-native';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { FONT_LOAD_TIMEOUT_MS, useFontReadiness } from '@/design-system/fonts';
 import { IngredientRow } from '../components/IngredientRow';
 import { PreparationStep } from '../components/PreparationStep';
 import { reorderAccessibility } from '../components/editor/DragHandle';
-import type { RecipeIngredient } from '../data/demo-recipes';
+import { reorderById } from '../lib/reorder';
+import { StepsEditor } from '../components/editor/StepsEditor';
+import type { RecipeIngredient, RecipeStep } from '../data/demo-recipes';
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('react-native-reanimated', () => require('@/test-utils/reanimated-mock'));
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('react-native-gesture-handler', () => require('@/test-utils/gesture-handler-mock'));
 
 jest.spyOn(AccessibilityInfo, 'announceForAccessibility').mockImplementation(() => {});
 
@@ -103,8 +110,8 @@ describe('PreparationStep accessibility', () => {
 });
 
 describe('reorderAccessibility', () => {
-  it('announces the resulting position after a move action', () => {
-    const move = jest.fn();
+  it('announces the resulting position only after an accepted move', () => {
+    const move = jest.fn().mockReturnValue(true);
     const props = reorderAccessibility([
       {
         name: 'moveUp',
@@ -120,14 +127,105 @@ describe('reorderAccessibility', () => {
     );
   });
 
+  it('stays silent when the move is rejected — no misleading confirmation', () => {
+    const move = jest.fn().mockReturnValue(false);
+    const props = reorderAccessibility([
+      {
+        name: 'moveUp',
+        label: 'Move up',
+        onPerform: move,
+        announcement: 'Moved to position 2 of 5',
+      },
+    ]);
+    props.onAccessibilityAction({ nativeEvent: { actionName: 'moveUp' } } as never);
+    // The action ran — only the announcement is withheld.
+    expect(move).toHaveBeenCalledTimes(1);
+    expect(AccessibilityInfo.announceForAccessibility).not.toHaveBeenCalled();
+  });
+
   it('ignores unknown action names safely', () => {
-    const move = jest.fn();
+    const move = jest.fn().mockReturnValue(true);
     const props = reorderAccessibility([{ name: 'moveUp', label: 'Move up', onPerform: move }]);
     props.onAccessibilityAction({ nativeEvent: { actionName: 'nope' } } as never);
     expect(move).not.toHaveBeenCalled();
     expect(AccessibilityInfo.announceForAccessibility).not.toHaveBeenCalledWith(
       expect.stringContaining('position'),
     );
+  });
+});
+
+describe('reorderById', () => {
+  const list = [
+    { id: 'a', text: 'First' },
+    { id: 'b', text: 'Second' },
+    { id: 'c', text: 'Third' },
+  ];
+
+  it('moves an item one slot and preserves ids', () => {
+    expect(reorderById(list, 'a', 1)?.map((i) => i.id)).toEqual(['b', 'a', 'c']);
+    expect(reorderById(list, 'c', -1)?.map((i) => i.id)).toEqual(['a', 'c', 'b']);
+  });
+
+  it('rejects boundary moves instead of clamping', () => {
+    expect(reorderById(list, 'a', -1)).toBeNull();
+    expect(reorderById(list, 'c', 1)).toBeNull();
+  });
+
+  it('rejects missing or stale item ids', () => {
+    expect(reorderById(list, 'ghost', 1)).toBeNull();
+    expect(reorderById([], 'a', 1)).toBeNull();
+  });
+});
+
+describe('StepsEditor reorder announcements', () => {
+  const twoSteps: RecipeStep[] = [
+    { id: 'a', text: 'Primero' },
+    { id: 'b', text: 'Segundo' },
+  ];
+
+  it('announces the new position once a move is accepted', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(<StepsEditor steps={twoSteps} onChange={onChange} />);
+    await fireEvent(screen.getByTestId('steps-editor-grip-0'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'moveDown' },
+    });
+    expect(onChange).toHaveBeenCalledWith([
+      { id: 'b', text: 'Segundo' },
+      { id: 'a', text: 'Primero' },
+    ]);
+    expect(AccessibilityInfo.announceForAccessibility).toHaveBeenCalledWith(
+      'Moved to position 2 of 2',
+    );
+  });
+
+  it('stays silent when the editor rejects the move (save in flight)', async () => {
+    // onChange returning false mirrors patchDraft refusing during a save.
+    await renderWithProviders(<StepsEditor steps={twoSteps} onChange={() => false} />);
+    await fireEvent(screen.getByTestId('steps-editor-grip-0'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'moveDown' },
+    });
+    expect(AccessibilityInfo.announceForAccessibility).not.toHaveBeenCalled();
+  });
+
+  it('offers no out-of-range action at the boundary — and stays silent if one fires anyway', async () => {
+    const onChange = jest.fn();
+    await renderWithProviders(<StepsEditor steps={twoSteps} onChange={onChange} />);
+    const firstGrip = screen.getByTestId('steps-editor-grip-0');
+    expect(firstGrip.props.accessibilityActions.map((a: { name: string }) => a.name)).toEqual([
+      'moveDown',
+    ]);
+    // A stale dispatch against the current fiber resolves nothing.
+    await fireEvent(firstGrip, 'accessibilityAction', {
+      nativeEvent: { actionName: 'moveUp' },
+    });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(AccessibilityInfo.announceForAccessibility).not.toHaveBeenCalled();
+  });
+
+  it('rejects a stale id silently — the guard lives in reorderById', async () => {
+    // The same guard both editors call: an id that vanished mid-session
+    // yields null, so `move` reports rejection and nothing is announced.
+    expect(reorderById(twoSteps, 'deleted-step', 1)).toBeNull();
   });
 });
 

@@ -17,13 +17,14 @@ const MIN_COLUMN_WIDTH = 76;
 const FALLBACK_GUTTER = 32;
 
 /**
- * Column count for the metadata grid. Three items always share one row
- * (approved layout); four items use four equal columns only when each
- * column fits comfortably at the current font scale, otherwise an
- * explicit 2×2 — never 3+1. Pure so the rule is directly testable.
+ * Column count for the metadata grid. Every item shares one row while
+ * each column fits comfortably at the current font scale (the approved
+ * layout); otherwise items fall back to pairs — 2×2 for four items,
+ * 2+1 for three — so labels never break mid-word at extreme scales.
+ * Pure so the rule is directly testable.
  */
 export function metadataColumns(count: number, availableWidth: number, fontScale: number): number {
-  if (count <= 3) return Math.max(1, count);
+  if (count <= 2) return Math.max(1, count);
   const needed = MIN_COLUMN_WIDTH * Math.max(1, fontScale);
   return availableWidth / count >= needed ? count : Math.ceil(count / 2);
 }

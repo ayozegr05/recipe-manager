@@ -7,23 +7,18 @@ import { radii, spacing } from '@/design-system/tokens';
 import { AppText, Button, IconButton, TextInput } from '@/design-system/components';
 import type { RecipeStep } from '../../data/demo-recipes';
 import { createId } from '../../lib/recipe-photos';
+import { moveItem, reorderById } from '../../lib/reorder';
 import { DragHandle } from './DragHandle';
 import { SortableList } from './SortableList';
 
 export interface StepsEditorProps {
   steps: RecipeStep[];
-  onChange: (steps: RecipeStep[]) => void;
+  /** Returning false rejects the mutation (e.g. a save in flight). */
+  onChange: (steps: RecipeStep[]) => boolean | void;
   error?: string;
   /** Content rendered above the list inside the same scroll surface. */
   header?: ReactNode;
   testID?: string;
-}
-
-function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
-  const next = [...list];
-  const [item] = next.splice(from, 1);
-  next.splice(to, 0, item);
-  return next;
 }
 
 /**
@@ -69,10 +64,8 @@ export function StepsEditor({
     onChange(steps.map((s) => (s.id === id ? { ...s, text } : s)));
   };
   const move = (id: string, direction: -1 | 1) => {
-    const index = steps.findIndex((s) => s.id === id);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= steps.length) return;
-    onChange(moveItem(steps, index, target));
+    const next = reorderById(steps, id, direction);
+    return next != null && onChange(next) !== false;
   };
 
   return (

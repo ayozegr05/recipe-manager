@@ -73,7 +73,9 @@ export default function RecipesScreen() {
           <Share2 size={iconSizes.lg} strokeWidth={iconStrokeWidth} color={colors.primary} />
           <View style={styles.importText}>
             <View style={styles.importTitleRow}>
-              <AppText variant="label">{t('recipes.importCta.title')}</AppText>
+              <AppText variant="label" style={styles.importTitle}>
+                {t('recipes.importCta.title')}
+              </AppText>
               <Badge label={t('common.comingSoon')} variant="neutral" />
             </View>
             <AppText variant="caption" color="textSecondary">
@@ -120,7 +122,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.sm,
+    flexWrap: 'wrap',
   },
+  // Let the title shrink under font scaling so the badge never leaves the card.
+  importTitle: { flexShrink: 1 },
   // Section header: 16 dp below the chips, 12 dp above the grid — fixed
   // spacing regardless of the result count.
   sectionHeader: {

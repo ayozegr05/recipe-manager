@@ -20,7 +20,7 @@ export interface GeneralInfoStepProps {
     onSetCover: (id: string) => void;
     onRemove: (id: string) => void;
     onReplace: (id: string) => void;
-    onMove: (id: string, direction: -1 | 1) => void;
+    onMove: (id: string, direction: -1 | 1) => boolean;
     onReorder: (from: number, to: number) => void;
     notice?: string;
     busy?: boolean;

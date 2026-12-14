@@ -16,8 +16,9 @@ export const DRAG_LONG_PRESS_MS = 200;
 export interface ReorderAction {
   name: string;
   label: string;
-  onPerform: () => void;
-  /** Spoken after the action runs — the item's resulting position. */
+  /** Returns whether the move was accepted — rejected moves stay silent. */
+  onPerform: () => boolean;
+  /** Spoken only when the move was accepted — the item's resulting position. */
   announcement?: string;
 }
 
@@ -50,8 +51,7 @@ export function reorderAccessibility(actions: ReorderAction[]) {
     onAccessibilityAction: (event: AccessibilityActionEvent) => {
       const action = actions.find((a) => a.name === event.nativeEvent.actionName);
       if (!action) return;
-      action.onPerform();
-      if (action.announcement) {
+      if (action.onPerform() && action.announcement) {
         AccessibilityInfo.announceForAccessibility(action.announcement);
       }
     },

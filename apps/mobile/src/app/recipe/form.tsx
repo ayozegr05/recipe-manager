@@ -232,8 +232,9 @@ export default function RecipeFormScreen() {
    * disabled props on the controls.
    */
   const patchDraft = (patch: Partial<RecipeDraft>) => {
-    if (savingRef.current) return;
+    if (savingRef.current) return false;
     updateDraft(patch);
+    return true;
   };
 
   const goNext = () => {
@@ -332,14 +333,15 @@ export default function RecipeFormScreen() {
   };
 
   const movePhoto = (photoId: string, direction: -1 | 1) => {
-    if (savingRef.current || photoBusyRef.current) return;
+    if (savingRef.current || photoBusyRef.current) return false;
     const index = draft.photos.findIndex((p) => p.id === photoId);
     const target = index + direction;
-    if (index < 0 || target < 0 || target >= draft.photos.length) return;
+    if (index < 0 || target < 0 || target >= draft.photos.length) return false;
     const photos = [...draft.photos];
     const [item] = photos.splice(index, 1);
     photos.splice(target, 0, item);
     updateDraft({ photos });
+    return true;
   };
 
   const replacePhoto = async (photoId: string) => {
@@ -576,6 +578,6 @@ const styles = StyleSheet.create({
   scrollContent: { flexGrow: 1 },
   stack: { gap: spacing.lg, paddingBottom: spacing.lg },
   footer: { paddingTop: spacing.sm },
-  navRow: { flexDirection: 'row', gap: spacing.sm, alignItems: 'center' },
+  navRow: { flexDirection: 'row', gap: spacing.sm, alignItems: 'center', flexWrap: 'wrap' },
   navSpacer: { flex: 1 },
 });
