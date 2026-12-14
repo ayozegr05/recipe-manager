@@ -170,6 +170,17 @@ and verified** — ticking a box requires code + tests, not intent.
       dismissal via Android back, and the unsaved-changes guard on
       navigation and Android back. Prop-level tests cover structure;
       gesture and permission flows need physical verification.
+      *Status (2D):* manual acceptance passed on Vivo X300 Pro
+      (2026-12-14): drag-and-drop reorder, anchored detail menu,
+      duplicate-ingredient dialog, recipe deletion, post-save
+      navigation and the unsaved-changes guard all verified on device.
+      Still open for the Phase 2E accessibility/permission deep pass.
+- [ ] **Plural-tolerant duplicate matching is a heuristic (Phase 4)** —
+      `ingredient-match.ts` collapses +s/+es plurals and the -z→-ces
+      swap per word; it is not a dictionary and can over-match
+      (a false positive only raises the prompt, never merges). Revisit
+      if further locales need proper stemming or if over-matching
+      proves noisy in real use.
 - [ ] **Decide and document cooking-session persistence (Phase 4)** —
       the detail screen's servings/prepared/done state is intentionally
       in-memory in Phase 2C. Decide whether it should survive app
