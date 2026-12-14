@@ -93,27 +93,28 @@ export default function CreditsScreen() {
                 {credit.license}
               </AppText>
             </Pressable>
-          </View>
-          {credit.modificationType !== 'unmodified' ? (
             <AppText variant="caption" color="textSecondary">
-              {t(MOD_KEYS[credit.modificationType] ?? MOD_KEYS.other)}
+              {' · '}
             </AppText>
-          ) : null}
-          <Pressable
-            onPress={() => setExpandedId(expanded ? null : credit.id)}
-            accessibilityRole="button"
-            accessibilityState={{ expanded }}
-            hitSlop={8}
-            style={styles.link}
-          >
-            <AppText variant="caption" color="primary" style={styles.linkText}>
-              {expanded ? t('credits.less') : t('credits.more')}
-            </AppText>
-          </Pressable>
+            <Pressable
+              onPress={() => setExpandedId(expanded ? null : credit.id)}
+              accessibilityRole="button"
+              accessibilityState={{ expanded }}
+              hitSlop={8}
+              style={styles.link}
+            >
+              <AppText variant="caption" color="primary" style={styles.linkText}>
+                {expanded ? t('credits.less') : t('credits.more')}
+              </AppText>
+            </Pressable>
+          </View>
           {expanded ? (
             <View style={styles.detail}>
               <AppText variant="caption" color="textSecondary">
                 {t('credits.originalTitle', { title: credit.title })}
+              </AppText>
+              <AppText variant="caption" color="textSecondary">
+                {t(MOD_KEYS[credit.modificationType] ?? MOD_KEYS.other)}
               </AppText>
               <AppText variant="caption" color="textSecondary">
                 {credit.modified}
@@ -177,7 +178,12 @@ const styles = StyleSheet.create({
     marginRight: spacing.md,
   },
   entryBody: { flex: 1 },
-  linkRow: { flexDirection: 'row', alignItems: 'center', marginTop: spacing.xs },
+  linkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    marginTop: spacing.xs,
+  },
   link: { minHeight: 28, justifyContent: 'center' },
   linkText: { textDecorationLine: 'underline' },
   detail: { marginTop: spacing.xs },

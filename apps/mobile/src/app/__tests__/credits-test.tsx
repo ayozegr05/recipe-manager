@@ -16,12 +16,12 @@ describe('CreditsScreen', () => {
     expect(screen.getAllByText(/^CC /).length).toBeGreaterThanOrEqual(40);
   });
 
-  it('shows localized modification notices matching each photo provenance', async () => {
+  it('keeps collapsed entries free of repeated modification notices', async () => {
     await renderWithProviders(<CreditsScreen />);
-    // Ingredients are all center-cropped + resized to 384×384.
-    expect(screen.getAllByText('Cropped and resized').length).toBeGreaterThanOrEqual(40);
-    // Recipe photos are resized to 960 px; ratatouille ships unmodified.
-    expect(screen.getAllByText('Resized').length).toBe(9);
+    // The modification notice lives in the expandable details — collapsed
+    // rows show only name, author and the Source · License · Details row.
+    expect(screen.queryByText('Cropped and resized')).toBeNull();
+    expect(screen.queryByText('Resized')).toBeNull();
     expect(screen.queryByText('Unmodified')).toBeNull();
   });
 
@@ -52,6 +52,7 @@ describe('CreditsScreen', () => {
     fireEvent.press(screen.getAllByText('Details')[0]);
     await act(async () => {});
     expect(screen.getByText(/^Original work: File:/)).toBeTruthy();
+    expect(screen.getByText('Resized')).toBeTruthy();
     expect(screen.getByText(/^Resized to 960 px width/)).toBeTruthy();
   });
 });
