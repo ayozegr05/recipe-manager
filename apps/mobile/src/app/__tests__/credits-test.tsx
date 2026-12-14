@@ -17,7 +17,7 @@ describe('CreditsScreen', () => {
   });
 
   it('opens the source page when its link is pressed', async () => {
-    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+    const openURL = jest.spyOn(Linking, 'openURL').mockImplementation(() => Promise.resolve());
     await renderWithProviders(<CreditsScreen />);
     fireEvent.press(screen.getAllByRole('link')[0]);
     expect(openURL).toHaveBeenCalledWith(expect.stringMatching(/^https?:\/\//));
