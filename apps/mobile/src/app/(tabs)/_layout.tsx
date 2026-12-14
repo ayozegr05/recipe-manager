@@ -14,15 +14,17 @@ import { iconSizes, iconStrokeWidth, radii, spacing } from '@/design-system/toke
 type AddTabButtonProps = {
   onPress?: PressableProps['onPress'];
   accessibilityLabel?: string;
+  // React Navigation forwards tabBarAccessibilityLabel as 'aria-label'.
+  'aria-label'?: string;
 };
 
-function AddTabButton({ onPress, accessibilityLabel }: AddTabButtonProps) {
+function AddTabButton({ onPress, accessibilityLabel, 'aria-label': ariaLabel }: AddTabButtonProps) {
   const { colors } = useTheme();
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
+      accessibilityLabel={accessibilityLabel ?? ariaLabel}
       style={({ pressed }) => [styles.addWrap, pressed && { opacity: 0.7 }]}
     >
       <View style={[styles.addButton, { backgroundColor: colors.primary }]}>
