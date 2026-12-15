@@ -107,30 +107,46 @@ and verified** — ticking a box requires code + tests, not intent.
       title like "RecetaADBtest" wraps its final "t" to a second line
       in the home grid at 150 % system font scale. No overlap or
       breakage; decide whether to fix the card layout or accept.
+- [ ] **Further harden `with-release-signing.js` against future Gradle
+      template drift (next native build)** — the plugin validates every
+      substitution and fails on incompatible templates, but future
+      `expo prebuild` template changes or a partially modified
+      `build.gradle` (e.g. upload block present but release not
+      retargeted, or vice versa) could still produce a half-configured
+      signing graph. Extend the regression tests to cover partial-state
+      fixtures and re-verify the fail-closed paths whenever the Expo
+      template or AGP version changes.
+- [ ] **Verify real user-data preservation on the next APK update** —
+      the vc3→vc6 `install -r` chain proved demo recipes and
+      preferences survive, but no *user-created* recipe with
+      photographs existed at update time. On the next necessary APK
+      update: create a real recipe with camera + picker photos, then
+      `install -r` and confirm the recipe, its photos and its metadata
+      survive byte-for-byte.
 
 ## Phase 3 — Auth, users & HTTP client
 
+> Design decisions resolved in `docs/phase-3-plan.md` (audit-approved);
+> checkboxes below track **implementation** in the assigned subphase.
+
 - [ ] Check `expiresAt` explicitly during refresh — do not rely solely on
       the MongoDB TTL index (TTL deletion is lazy, ~60 s granularity).
-- [ ] Reconcile immediate account deactivation with the remaining
-      access-token lifetime (≤15 min window documented in §5; decide if
-      account deletion warrants an explicit session check on every
-      request, a token version bump, or accepting the window).
+      *Design resolved (plan §5.2–5.3): idle + absolute expiry enforced
+      inside the atomic update filter and in `requireAuth`. Assigned
+      3B/3C.*
+- [ ] ~~Reconcile immediate account deactivation with the remaining
+      access-token lifetime~~ — *design superseded: audit-revised D-C
+      requires live session + user checks on every authenticated
+      request, closing the ≤15 min window entirely. Implementation in
+      3B; deletion-during-refresh compensating revocation in 3C.*
 - [ ] Document the limitations of the bounded `previousHashes` history
       (tokens older than the retained 10 rotations are unrecognizable).
-- [ ] Handle **lost responses during rotation** — recovery strategy
-      **pending design**. Scenario: the server rotated but the response
-      with the new tokens never reached the client (network drop). The
-      client's stored token is now in `previousHashes`; within the grace
-      window a retry yields `409 TOKEN_ROTATED`, but **re-reading the
-      locally stored tokens does not recover anything** — the new token
-      only ever existed in the lost response. Open options to decide in
-      Phase 3: (a) within the grace window, let the `409` response carry
-      the currently active refresh token (single-owner, cryptographically
-      bound to `sid`); (b) a dedicated `POST /auth/refresh/recover`
-      endpoint with the same grace-window semantics; (c) accept forced
-      re-login on lost responses. Choose and document before
-      implementing `/auth/refresh`.
+      *Documented in plan §5.5; keep accurate when implementing 3C.*
+- [ ] Handle **lost responses during rotation** — *design resolved:
+      option (c) forced re-login; the API never returns an active
+      refresh token to a stale-token presenter (no recovery endpoint,
+      no token in 409/401 bodies). Client retry bounded per plan §6.2.
+      Implementation in 3C/3D.*
 - [x] ~~**Handle already-aborted external AbortSignals** in `fetchHealth`~~
       — implemented in Phase 2A (final review): the signal is checked
       before the request is issued, `fetch` is never invoked with an
@@ -141,32 +157,55 @@ and verified** — ticking a box requires code + tests, not intent.
       but a slow or stalled asynchronous response-body read
       (`res.json()`/`res.text()`) is not bounded. When the shared
       authenticated client lands, ensure the timeout covers the whole
-      request lifecycle including body consumption.
+      request lifecycle including body consumption. *Assigned 3D
+      (client) / 3B (server timeouts).*
 - [ ] **Review cancellation and timeout semantics** when implementing the
       shared authenticated HTTP client: per-endpoint-class timeouts,
       AbortController composition, and interaction with the token
       refresh flow (a cancelled refresh must not strand callers).
+      *Assigned 3D — cancelled refresh waiters covered by plan §6.2.*
 - [ ] **Extend log-redaction tests to real traffic**: the existing test
       only exercises incoming `Cookie`/`authorization`. Add cases for
       response `Set-Cookie` and request `x-api-key`.
       *Acceptance:* a logged request/response pair proves `[Redacted]`
-      on every path configured in `logger.ts`.
+      on every path configured in `logger.ts`. *Assigned 3B.*
 - [ ] **Sanitize unexpected-error serialization**: prevent sensitive data
       exposure through error messages, custom properties, request bodies
       and nested `cause` chains.
       *Acceptance:* tests assert a controlled log shape for non-Error
       throws, Errors with extra properties, and nested causes.
+      *Assigned 3E.*
 - [ ] **Regression tests for unexpected HTTP 500**: cover the
       non-`AppError` path end to end — no internal leak in the response,
-      stable error contract, exactly-once logging.
+      stable error contract, exactly-once logging. *Assigned 3E.*
 - [ ] **Rate limiting and HTTP security headers**: per-route limits on
       auth endpoints at minimum; helmet-style headers (CSP is
-      API-appropriate subset).
+      API-appropriate subset). *Assigned 3B — limits in plan §8.*
 - [ ] **Graceful shutdown** for Express and MongoDB: SIGTERM/SIGINT drain,
       in-flight request completion, connection close, bounded shutdown
-      timeout.
+      timeout. *Assigned 3A (server.ts hooks) + 3E (regression).*
 
 ## Phase 4/5 — Recipes, search & pagination
+
+- [ ] **Cross-device recipe synchronization (Phase 4)** — owner-approved
+      requirement registered during Phase 3 planning: cloud persistence
+      of recipes, ingredients, preparation steps, photographs and
+      favorites; sync across devices. Boundaries set in
+      `docs/phase-3-plan.md` §10 — no sync during Phase 3.
+- [ ] **Explicit, user-approved migration of local recipes (Phase 4)** —
+      after registration, users with existing local recipes must be
+      offered a clear choice to synchronize their collection or defer
+      migration. Never automatic; local recipes stay `local-`-prefixed
+      and unowned until the user opts in.
+- [ ] **Offline changes + re-sync on connectivity (Phase 4)** — edits
+      made while offline must queue and reconcile when connectivity
+      returns; conflict resolution and duplicate prevention defined
+      before enabling sync.
+- [ ] **Safe account switching (Phase 4)** — switching accounts must
+      never leak or merge one account's cloud data into another's view
+      or local store.
+- [ ] **Recovery of cloud-backed recipes on a new device (Phase 4)** —
+      signing in on a fresh install must restore the synced collection.
 
 - [ ] Pagination is **not immutable**: items whose `updatedAt` changes
       during a scroll may reappear on later pages or be skipped. This is

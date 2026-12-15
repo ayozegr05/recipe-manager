@@ -644,6 +644,12 @@ integration._
 (Cloudinary signed) · 4.4 list/detail/create/edit on mobile ·
 4.5 loading/error/empty states — _verify: CRUD E2E app vs local API._
 
+_Owner-registered during Phase 3 planning (`docs/phase-3-plan.md` §10):_
+cross-device sync · cloud persistence of recipes/ingredients/steps/
+photos/favorites · explicit opt-in migration of local recipes ·
+offline edits + re-sync · conflict resolution + duplicate prevention +
+safe account switching · new-device recovery.
+
 ### Phase 5 — Categories, favorites, search
 
 5.1 category seed + custom CRUD · 5.2 favorite toggle · 5.3 filters +
