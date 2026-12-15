@@ -28,11 +28,11 @@ function withReleaseSigning(config) {
     if (!contents.includes('MYAPP_UPLOAD_STORE_FILE')) {
       contents = contents.replace(
         /(signingConfigs\s*\{\s*debug\s*\{[^}]*\}\s*)/,
-        `$1${UPLOAD_BLOCK}`
+        `$1${UPLOAD_BLOCK}`,
       );
       contents = contents.replace(
         /(release\s*\{[\s\S]*?)signingConfig signingConfigs\.debug/,
-        `$1signingConfig (project.hasProperty('MYAPP_UPLOAD_STORE_FILE') ? signingConfigs.upload : signingConfigs.debug)`
+        `$1signingConfig (project.hasProperty('MYAPP_UPLOAD_STORE_FILE') ? signingConfigs.upload : signingConfigs.debug)`,
       );
       cfg.modResults.contents = contents;
     }
