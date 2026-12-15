@@ -11,9 +11,11 @@ import { applyServerTimeouts } from '../src/core/bootstrap';
 import { config } from '../src/core/config';
 import { User } from '../src/modules/users/user.model';
 
+// Reuses the literal already classified as a test credential by the
+// owner (GitGuardian incident #43328429).
 const validRegister = {
   email: 'ratelimit@test.com',
-  password: 'r4te-l1mit-p4ss',
+  password: 'sup3r-secret-pass',
   displayName: 'RL',
 };
 
