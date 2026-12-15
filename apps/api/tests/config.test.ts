@@ -17,4 +17,23 @@ describe('env config', () => {
       expect(envSchema.safeParse(env).success).toBe(false);
     },
   );
+
+  it('accepts a valid MONGODB_URI', () => {
+    const cfg = envSchema.parse({ MONGODB_URI: 'mongodb://localhost:27017/recipme' });
+    expect(cfg.MONGODB_URI).toBe('mongodb://localhost:27017/recipme');
+  });
+
+  it.each([
+    [{ MONGODB_URI: 'not-a-url' }],
+    [{ MONGODB_URI: 'mongodb://unclosed[' }],
+    [{ JWT_SECRET: 'short' }],
+    [{ JWT_SECRET: 'x'.repeat(31) }],
+  ])('rejects insecure database/secret config %o', (env) => {
+    expect(envSchema.safeParse(env).success).toBe(false);
+  });
+
+  it('accepts a ≥32-char JWT_SECRET and leaves it optional', () => {
+    expect(envSchema.parse({ JWT_SECRET: 's'.repeat(32) }).JWT_SECRET).toBe('s'.repeat(32));
+    expect(envSchema.parse({}).JWT_SECRET).toBeUndefined();
+  });
 });
