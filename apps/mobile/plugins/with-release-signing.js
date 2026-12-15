@@ -5,20 +5,19 @@ const { withAppBuildGradle } = require('expo/config-plugins');
  *
  * The Expo template signs `release` builds with the debug keystore. This
  * plugin inserts an `upload` signing config that reads the internal
- * RecipMe keystore from project properties, and points release builds at
- * it when the properties exist — falling back to the debug config when
- * they do not (e.g. CI machines without credentials).
+ * RecipMe keystore from project properties and points release builds at
+ * it unconditionally — fail-closed: a release build on a machine
+ * without credentials errors out rather than silently signing with the
+ * debug keystore.
  *
  * The properties themselves live in ~/.gradle/gradle.properties on the
  * build machine — never committed. See docs/standalone-build.md.
  */
 const UPLOAD_BLOCK = `        upload {
-            if (project.hasProperty('MYAPP_UPLOAD_STORE_FILE')) {
-                storeFile file(MYAPP_UPLOAD_STORE_FILE)
-                storePassword MYAPP_UPLOAD_STORE_PASSWORD
-                keyAlias MYAPP_UPLOAD_KEY_ALIAS
-                keyPassword MYAPP_UPLOAD_KEY_PASSWORD
-            }
+            storeFile file(MYAPP_UPLOAD_STORE_FILE)
+            storePassword MYAPP_UPLOAD_STORE_PASSWORD
+            keyAlias MYAPP_UPLOAD_KEY_ALIAS
+            keyPassword MYAPP_UPLOAD_KEY_PASSWORD
         }
 `;
 
@@ -32,7 +31,7 @@ function withReleaseSigning(config) {
       );
       contents = contents.replace(
         /(release\s*\{[\s\S]*?)signingConfig signingConfigs\.debug/,
-        `$1signingConfig (project.hasProperty('MYAPP_UPLOAD_STORE_FILE') ? signingConfigs.upload : signingConfigs.debug)`,
+        `$1signingConfig signingConfigs.upload`,
       );
       cfg.modResults.contents = contents;
     }

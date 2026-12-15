@@ -12,11 +12,11 @@
     },
     "android": {
       "package": "com.ayozegr.recipme",
-      "versionCode": 2,
+      "versionCode": 3,
       "permissions": ["INTERNET", "CAMERA", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE"],
       "blockedPermissions": ["RECORD_AUDIO", "SYSTEM_ALERT_WINDOW", "VIBRATE"],
       "adaptiveIcon": {
-        "backgroundColor": "#C58B60",
+        "backgroundColor": "#DDE5D2",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
