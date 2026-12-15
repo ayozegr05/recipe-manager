@@ -184,6 +184,16 @@ and verified** — ticking a box requires code + tests, not intent.
 - [ ] **Graceful shutdown** for Express and MongoDB: SIGTERM/SIGINT drain,
       in-flight request completion, connection close, bounded shutdown
       timeout. *Assigned 3A (server.ts hooks) + 3E (regression).*
+- [ ] **Remove `runtimeAdapters: { os }` workaround (NODE-7832)** — the
+      mongodb driver resolves its `os` adapter via a dynamic `import()`,
+      which throws inside jest's VM sandbox; the failure is squashed into
+      empty handshake client metadata `{}` that mongod ≥8.3 rejects
+      (`ClientMetadataMissingField` code 183). `connectDatabase()` passes
+      the adapter explicitly (no-op under plain node). Removal conditions:
+      upstream driver release resolving NODE-7832, or dropping the
+      vm-sandbox constraint (e.g. `--experimental-vm-modules` migration) —
+      whichever lands first; then re-run the api suite without the option.
+      *Registered 3A audit follow-up.*
 
 ## Phase 4/5 — Recipes, search & pagination
 
