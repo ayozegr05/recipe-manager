@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "com.ayozegr.recipme",
-      "versionCode": 4,
+      "versionCode": 5,
       "permissions": ["INTERNET", "CAMERA", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE"],
       "blockedPermissions": ["RECORD_AUDIO", "SYSTEM_ALERT_WINDOW", "VIBRATE"],
       "adaptiveIcon": {
