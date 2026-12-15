@@ -66,11 +66,15 @@ and verified** — ticking a box requires code + tests, not intent.
       never settles; a late resolution still flips `fontsLoaded` for the
       `FontsProvider`, and the timer is cleaned up on unmount. Covered
       by deterministic fake-timer tests.
-- [ ] **Gallery permission minimization (Phase 2E)** — in a standalone
-      Android/iOS build, verify the effective permissions requested by
-      `expo-image-picker`'s gallery flow and avoid a broad gallery
-      access prompt when the native photo picker does not require it.
-      Manual verification in Expo Go is acceptable until then.
+- [x] ~~**Gallery permission minimization (Phase 2E)**~~ — verified in
+      Phase 2E.3 on the merged release manifest of the standalone APK:
+      `expo-image-picker` contributes `READ/WRITE_EXTERNAL_STORAGE`
+      capped at `maxSdkVersion=32`, so API 33+ devices use the native
+      photo picker with no media permission prompt. `RECORD_AUDIO` is
+      blocked (`microphonePermission: false` + `blockedPermissions`);
+      `SYSTEM_ALERT_WINDOW` and `VIBRATE` are also blocked. Effective
+      declared set: `INTERNET`, `CAMERA`, storage ≤32 only. See
+      `docs/standalone-build.md`.
 - [x] **Internationalization infrastructure** for English and Spanish —
       implemented in Phase 2A: `expo-localization` + `i18n-js`, persisted
       `auto|en|es`, compile-time + runtime key parity, fallback,

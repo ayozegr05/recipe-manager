@@ -16,6 +16,7 @@ export default tseslint.config(
       'apps/mobile/babel.config.js',
       'apps/mobile/metro.config.js',
       'apps/mobile/jest.setup.js',
+      'apps/mobile/plugins/**',
     ],
   },
   eslint.configs.recommended,

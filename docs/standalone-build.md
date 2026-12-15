@@ -1,0 +1,119 @@
+# Standalone Android build (Phase 2E.3)
+
+How to build, sign, install and update the RecipMe standalone APK — a
+release build fully independent of Expo Go and Metro, with the
+JavaScript bundle and assets embedded.
+
+> Scope: internal testing on the Vivo X300 Pro only. No Google Play
+> publication, no EAS, no OTA updates.
+
+## Identity
+
+| Field               | Value                   |
+| ------------------- | ----------------------- |
+| applicationId       | `com.ayozegr.recipme`   |
+| App name            | `RecipMe`               |
+| versionName         | `1.0.0`                 |
+| versionCode         | `1` (first build)       |
+| Adaptive icon       | ChefHat glyph `#F7F5EF` on `#C58B60` (provisional, proposal C) |
+| Monochrome icon     | `android-icon-monochrome.png` for Android themed icons |
+| Splash (light/dark) | `#F7F5EF` / `#171B17` background, terracotta glyph |
+
+Brand assets live in `apps/mobile/assets/` and are consumed only through
+`app.json` — replacing them later requires no code change.
+
+## Prerequisites
+
+- JDK 17 (`JAVA_HOME`), Android SDK (`ANDROID_HOME`) with build-tools
+  35/36 and NDK 27.x — all already present on the reference machine.
+- No global Gradle install needed; `android/gradlew` is used.
+- The internal keystore (see below) must exist and `~/.gradle/gradle.properties`
+  must expose the `MYAPP_UPLOAD_*` properties.
+
+## Signing
+
+- Keystore: `C:\Users\asert\Documents\Projects\Recipme\keystore\recipme-internal.jks`
+  — **outside the repository** (`*.jks` is also gitignored). Generate it
+  once with `keytool`; **never regenerate it** — a lost keystore means
+  installed APKs can never be updated (Android rejects signature
+  changes). Keep an offline backup copy.
+- Credentials live in `~/.gradle/gradle.properties` (user home, outside
+  the repo) as `MYAPP_UPLOAD_STORE_FILE`, `MYAPP_UPLOAD_STORE_PASSWORD`,
+  `MYAPP_UPLOAD_KEY_ALIAS`, `MYAPP_UPLOAD_KEY_PASSWORD`. They never
+  enter Git or build logs.
+- `apps/mobile/plugins/with-release-signing.js` is a versioned CNG
+  config plugin that survives `expo prebuild --clean`: it inserts an
+  `upload` signing config reading those properties and points the
+  `release` build type at it, falling back to `debug` when the
+  properties are absent.
+- Release APKs verify under APK Signature Scheme v2.
+  Signing-certificate SHA-256 of the internal keystore:
+  `afa0bcc75367af29c760691669ab6778631fac18b8c334a7fa585750152a4573`
+  — record it to detect an accidental re-sign.
+
+## Build
+
+```bash
+cd apps/mobile
+npx expo prebuild --clean -p android   # regenerates android/ (gitignored)
+cd android
+./gradlew.bat assembleRelease          # ~15 min cold, less incrementally
+```
+
+Output: `android/app/build/outputs/apk/release/app-release.apk`.
+
+The JS bundle is embedded at `assets/index.android.bundle` — the APK
+boots with no Metro, no Expo Go and no PC. `EXPO_PUBLIC_API_BASE_URL`
+is inlined at bundle time from `apps/mobile/.env`; it is read lazily by
+the optional health-check card only, so an absent or unreachable API
+never blocks startup and no cleartext flag is enabled.
+
+## Verify the artifact
+
+```bash
+aapt dump badging app-release.apk | grep -E "package:|uses-permission:"
+apksigner verify --print-certs app-release.apk
+certutil -hashfile app-release.apk SHA256   # or: sha256sum
+```
+
+Expected merged permissions (v1):
+
+| Permission                        | Declared | Why |
+| --------------------------------- | -------- | --- |
+| `INTERNET`                        | yes      | optional health check only |
+| `CAMERA`                          | yes      | in-app photo capture |
+| `READ/WRITE_EXTERNAL_STORAGE`     | ≤ SDK 32 | expo-image-picker library manifest; inert on API 33+ where the native photo picker needs no media permission |
+| `RECORD_AUDIO`                    | blocked  | `microphonePermission: false` + `blockedPermissions` |
+| `SYSTEM_ALERT_WINDOW`, `VIBRATE`  | blocked  | not used by RecipMe (`blockedPermissions`) |
+
+Declared ≠ requested ≠ granted: storage permissions never surface at
+runtime on API 33+; CAMERA is requested at first use and can be denied
+(graceful degradation) or revoked from Settings.
+
+## Install / update (ADB)
+
+```bash
+adb install recipme-1.0.0-vc<N>-<sha7>.apk      # first install
+adb install -r recipme-1.0.0-vc<N+1>-<sha7>.apk # update: same signature,
+                                              # higher versionCode, data kept
+```
+
+To ship an update: bump `versionCode` in `apps/mobile/app.json`, re-run
+prebuild + `assembleRelease`, install with `-r`. Recipes, photos and
+preferences (AsyncStorage + app files) survive because the signature is
+identical.
+
+## Coexistence with Expo Go
+
+`com.ayozegr.recipme` is a separate sandbox from `host.exp.exponent`:
+isolated AsyncStorage, isolated file directory, its own launcher icon.
+The standalone install starts with the bundled demo recipes and an empty
+local store; Expo Go data is untouched and no migration is performed.
+
+## Reproducibility
+
+`android/` is fully regenerated by `prebuild --clean` from `app.json`
+plus versioned config plugins (`plugins/with-release-signing.js`, plugin
+entries for `expo-splash-screen` and `expo-image-picker`). The only
+non-committed inputs are the keystore file and the
+`MYAPP_UPLOAD_*` properties in `~/.gradle/gradle.properties`.
