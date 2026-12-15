@@ -50,9 +50,11 @@ it does not redraw or reinterpret the silhouette.
   config plugin that survives `expo prebuild --clean`. It inserts an
   `upload` signing config (evaluated lazily via `project.hasProperty`)
   and retargets `release` at it — **fail-closed on both axes**:
-  - credentials: a Gradle `doFirst` gate makes `assembleRelease` throw a
-    clear error when `MYAPP_UPLOAD_*` are absent — no silent
-    debug-keystore signing; `assembleDebug` is unaffected;
+  - credentials: a `gradle.taskGraph.whenReady` gate makes any
+    `assembleRelease` invocation throw a clear `GradleException`
+    **before compilation starts** when `MYAPP_UPLOAD_*` are absent —
+    no silent debug-keystore signing and no APK emitted;
+    `assembleDebug` is unaffected;
   - template drift: every substitution is asserted, and a partial
     previous injection (markers without a complete config) aborts
     prebuild with a descriptive error.
@@ -120,6 +122,14 @@ identical.
 isolated AsyncStorage, isolated file directory, its own launcher icon.
 The standalone install starts with the bundled demo recipes and an empty
 local store; Expo Go data is untouched and no migration is performed.
+Recipes created during previous Expo Go testing are **not** expected to
+appear in the standalone app — separate sandboxes, confirmed by the
+owner (not a persistence regression).
+
+**Expo Go remains the development workflow** — the standalone build is
+an internal acceptance artifact only. Phase 3 development continues on
+Expo Go (`npx expo start`); no native project is kept in the repo
+(`android/` is gitignored and regenerated on demand).
 
 ## Reproducibility
 
