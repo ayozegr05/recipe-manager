@@ -24,6 +24,10 @@ and verified** — ticking a box requires code + tests, not intent.
       order and real touch interaction. Simulator checks and prop-level
       tests do not cover gesture navigation, screen-reader traversal or
       clipped text at 200 % font scale.
+      *Status (2E.3):* font scaling verified on the standalone APK at
+      100/150/200 % and **owner-approved**. Audible TalkBack session on
+      the standalone build remains **DEFERRED — not passed** (no audio
+      channel through ADB; needs an owner session).
 - [ ] **Ingredient photo quality pass (Phase 2E)** — homogenize the visual
       quality of the bundled ingredient photographs. Replace weak or
       unrepresentative shots — the chickpeas, avocado and rice photos in
@@ -46,7 +50,9 @@ and verified** — ticking a box requires code + tests, not intent.
       `PreparationStep` now compose one accessibilityLabel with name,
       quantity, note / step number + heading + instruction; the checked
       state comes from `accessibilityState` and the action from
-      `accessibilityHint`. Awaiting physical TalkBack acceptance._
+      `accessibilityHint`. Physical TalkBack acceptance **DEFERRED —
+      not passed** in Phase 2E.3 (see the deferred audible-verification
+      item above)._
 - [x] **Verify unknown-authorship image credits (Phase 2E)** — audit
       `assets/demo/ingredients/CREDITS.json` (and the recipes registry)
       for entries whose author or provenance cannot be confirmed, and
@@ -66,11 +72,15 @@ and verified** — ticking a box requires code + tests, not intent.
       never settles; a late resolution still flips `fontsLoaded` for the
       `FontsProvider`, and the timer is cleaned up on unmount. Covered
       by deterministic fake-timer tests.
-- [ ] **Gallery permission minimization (Phase 2E)** — in a standalone
-      Android/iOS build, verify the effective permissions requested by
-      `expo-image-picker`'s gallery flow and avoid a broad gallery
-      access prompt when the native photo picker does not require it.
-      Manual verification in Expo Go is acceptable until then.
+- [x] ~~**Gallery permission minimization (Phase 2E)**~~ — verified in
+      Phase 2E.3 on the merged release manifest of the standalone APK:
+      `expo-image-picker` contributes `READ/WRITE_EXTERNAL_STORAGE`
+      capped at `maxSdkVersion=32`, so API 33+ devices use the native
+      photo picker with no media permission prompt. `RECORD_AUDIO` is
+      blocked (`microphonePermission: false` + `blockedPermissions`);
+      `SYSTEM_ALERT_WINDOW` and `VIBRATE` are also blocked. Effective
+      declared set: `INTERNET`, `CAMERA`, storage ≤32 only. See
+      `docs/standalone-build.md`.
 - [x] **Internationalization infrastructure** for English and Spanish —
       implemented in Phase 2A: `expo-localization` + `i18n-js`, persisted
       `auto|en|es`, compile-time + runtime key parity, fallback,
@@ -81,6 +91,22 @@ and verified** — ticking a box requires code + tests, not intent.
       `useEffect` cleanup (pattern documented in
       `docs/design/design-system.md`, covered by tests). **Ongoing rule**
       for new fetch-call sites in 2B+.
+
+- [ ] **Reduce chef-hat size ~20 % in brand assets (next necessary native
+      build)** — the owner-supplied master PNG
+      (`apps/mobile/assets/brand/recipme-icon-master.png`) is registered
+      as the **approved visual reference**; the toque in the current
+      launcher icon sits slightly large inside the tile. On the next
+      build that requires native regeneration anyway, shrink the toque
+      ~20 % within the same tile/outline/colors — no design change, no
+      functional change; regenerate derivatives with
+      `apps/mobile/scripts/apply-master-icon.py` and re-verify
+      icon/splash on device.
+- [ ] **Long single-word titles wrap their last character at font
+      150 % (cosmetic)** — observed on the standalone battery: a card
+      title like "RecetaADBtest" wraps its final "t" to a second line
+      in the home grid at 150 % system font scale. No overlap or
+      breakage; decide whether to fix the card layout or accept.
 
 ## Phase 3 — Auth, users & HTTP client
 
@@ -203,7 +229,10 @@ and verified** — ticking a box requires code + tests, not intent.
       (2026-12-14): drag-and-drop reorder, anchored detail menu,
       duplicate-ingredient dialog, recipe deletion, post-save
       navigation and the unsaved-changes guard all verified on device.
-      Still open for the Phase 2E accessibility/permission deep pass.
+      *Status (2E.3):* on the standalone APK the owner executed and
+      **approved drag-and-drop fluidity for ingredients, steps and
+      photographs**, plus camera permission grant/deny/revoke flows.
+      Still open for the Phase 2E accessibility deep pass.
 - [ ] **Plural-tolerant duplicate matching is a heuristic (Phase 4)** —
       `ingredient-match.ts` collapses +s/+es plurals and the -z→-ces
       swap per word; it is not a dictionary and can over-match

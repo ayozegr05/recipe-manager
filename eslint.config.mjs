@@ -33,7 +33,14 @@ export default tseslint.config(
     },
   },
   {
-    files: ['**/*.test.ts', '**/tests/**/*.ts'],
+    files: ['apps/mobile/plugins/**/*.js'],
+    rules: {
+      // Expo config plugins are CommonJS by contract.
+      '@typescript-eslint/no-require-imports': 'off',
+    },
+  },
+  {
+    files: ['**/*.test.ts', '**/*.test.js', '**/tests/**/*.ts', '**/__tests__/**/*.js'],
     languageOptions: {
       globals: { ...globals.node, ...globals.jest },
     },
