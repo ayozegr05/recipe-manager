@@ -1,5 +1,6 @@
 import type { ErrorRequestHandler, RequestHandler } from 'express';
 import { logger } from './logger';
+import { toLogSafeError } from './logsafe';
 
 /**
  * Domain error with an HTTP status and a machine-readable code, matching
@@ -86,7 +87,7 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, next) => {
     return;
   }
 
-  logger.error({ err }, 'unhandled error');
+  logger.error({ err: toLogSafeError(err) }, 'unhandled error');
   res
     .status(500)
     .json({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error', details: {} } });

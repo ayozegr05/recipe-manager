@@ -132,13 +132,14 @@ and verified** — ticking a box requires code + tests, not intent.
 - [ ] Check `expiresAt` explicitly during refresh — do not rely solely on
       the MongoDB TTL index (TTL deletion is lazy, ~60 s granularity).
       *Design resolved (plan §5.2–5.3): idle + absolute expiry enforced
-      inside the atomic update filter and in `requireAuth`. Assigned
-      3B/3C.*
-- [ ] ~~Reconcile immediate account deactivation with the remaining
+      inside the atomic update filter and in `requireAuth`. `requireAuth`
+      side implemented in 3B; atomic refresh-side filter pending in 3C.*
+- [x] ~~Reconcile immediate account deactivation with the remaining
       access-token lifetime~~ — *design superseded: audit-revised D-C
       requires live session + user checks on every authenticated
-      request, closing the ≤15 min window entirely. Implementation in
-      3B; deletion-during-refresh compensating revocation in 3C.*
+      request, closing the ≤15 min window entirely. Implemented in 3B
+      (`requireAuth` live Session + User checks); deletion-during-refresh
+      compensating revocation still pending in 3C.*
 - [ ] Document the limitations of the bounded `previousHashes` history
       (tokens older than the retained 10 rotations are unrecognizable).
       *Documented in plan §5.5; keep accurate when implementing 3C.*
@@ -157,30 +158,37 @@ and verified** — ticking a box requires code + tests, not intent.
       but a slow or stalled asynchronous response-body read
       (`res.json()`/`res.text()`) is not bounded. When the shared
       authenticated client lands, ensure the timeout covers the whole
-      request lifecycle including body consumption. *Assigned 3D
-      (client) / 3B (server timeouts).*
+      request lifecycle including body consumption. *Server side
+      implemented in 3B (request/headers/response socket timeouts in
+      `bootstrap.ts`); client lifecycle bound pending in 3D.*
 - [ ] **Review cancellation and timeout semantics** when implementing the
       shared authenticated HTTP client: per-endpoint-class timeouts,
       AbortController composition, and interaction with the token
       refresh flow (a cancelled refresh must not strand callers).
       *Assigned 3D — cancelled refresh waiters covered by plan §6.2.*
-- [ ] **Extend log-redaction tests to real traffic**: the existing test
+- [x] **Extend log-redaction tests to real traffic**: the existing test
       only exercises incoming `Cookie`/`authorization`. Add cases for
       response `Set-Cookie` and request `x-api-key`.
-      *Acceptance:* a logged request/response pair proves `[Redacted]`
-      on every path configured in `logger.ts`. *Assigned 3B.*
-- [ ] **Sanitize unexpected-error serialization**: prevent sensitive data
+      *Implemented in 3B: `redaction.test.ts` asserts `[Redacted]` on
+      `authorization`, `cookie`, `x-api-key` and response `set-cookie`
+      against the actual serialized log output.*
+- [x] **Sanitize unexpected-error serialization**: prevent sensitive data
       exposure through error messages, custom properties, request bodies
       and nested `cause` chains.
-      *Acceptance:* tests assert a controlled log shape for non-Error
-      throws, Errors with extra properties, and nested causes.
-      *Assigned 3E.*
+      *Implemented in 3B (pulled forward from 3E per audit item 5A):
+      `core/logsafe.ts` produces a controlled diagnostic shape covering
+      nested `cause` chains, custom error properties, non-Error throws
+      and credential redaction in connection strings; asserted in
+      `redaction.test.ts`.*
 - [ ] **Regression tests for unexpected HTTP 500**: cover the
       non-`AppError` path end to end — no internal leak in the response,
       stable error contract, exactly-once logging. *Assigned 3E.*
-- [ ] **Rate limiting and HTTP security headers**: per-route limits on
+- [x] **Rate limiting and HTTP security headers**: per-route limits on
       auth endpoints at minimum; helmet-style headers (CSP is
-      API-appropriate subset). *Assigned 3B — limits in plan §8.*
+      API-appropriate subset). *Implemented in 3B: `helmet`,
+      `express-rate-limit` on register/login (env-tunable via
+      `AUTH_RATE_LIMIT_MAX`), CORS allowlist via `CORS_ORIGINS`,
+      `trust proxy`, bounded JSON body and socket timeouts.*
 - [ ] **Graceful shutdown** for Express and MongoDB: SIGTERM/SIGINT drain,
       in-flight request completion, connection close, bounded shutdown
       timeout. *Assigned 3A (server.ts hooks) + 3E (regression).*

@@ -26,6 +26,16 @@ export interface BootstrapDeps {
   port?: number;
 }
 
+/** Bounded request lifecycle (plan §9 3B): headers and total request deadlines. */
+export const SERVER_HEADERS_TIMEOUT_MS = 15_000;
+export const SERVER_REQUEST_TIMEOUT_MS = 30_000;
+
+/** Applies the bounded request lifecycle to a listening HTTP server. */
+export function applyServerTimeouts(server: Server): void {
+  server.headersTimeout = SERVER_HEADERS_TIMEOUT_MS;
+  server.requestTimeout = SERVER_REQUEST_TIMEOUT_MS;
+}
+
 export async function bootstrap(deps: BootstrapDeps = {}): Promise<Server> {
   const {
     jwtSecret = config.JWT_SECRET,
@@ -33,10 +43,13 @@ export async function bootstrap(deps: BootstrapDeps = {}): Promise<Server> {
     models = [User, Session],
     connect = connectDatabase,
     createIndexes = ensureIndexes,
-    listen = (port: number) =>
-      app.listen(port, () => {
+    listen = (port: number) => {
+      const server = app.listen(port, () => {
         logger.info({ port, env: config.NODE_ENV }, 'api listening');
-      }),
+      });
+      applyServerTimeouts(server);
+      return server;
+    },
     installShutdown = installShutdownHandlers,
     port = config.PORT,
   } = deps;

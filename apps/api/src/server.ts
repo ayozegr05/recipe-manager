@@ -1,5 +1,5 @@
 import { bootstrap } from './core/bootstrap';
-import { sanitizeMongoError } from './core/db';
+import { toLogSafeError } from './core/logsafe';
 import { logger } from './core/logger';
 
 /**
@@ -8,6 +8,6 @@ import { logger } from './core/logger';
  * startup failure is logged with credentials scrubbed before exiting.
  */
 bootstrap().catch((err) => {
-  logger.fatal({ err: sanitizeMongoError(err) }, 'api failed to start');
+  logger.fatal({ err: toLogSafeError(err) }, 'api failed to start');
   process.exit(1);
 });
