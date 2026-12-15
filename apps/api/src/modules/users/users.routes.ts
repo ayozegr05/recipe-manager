@@ -2,11 +2,16 @@ import { Router } from 'express';
 import { updateUserRequestSchema } from '@recipe-manager/shared';
 import { AppError } from '../../core/errors';
 import { requireAuth } from '../../core/middleware/requireAuth';
+import { noStore } from '../../core/middleware/noStore';
 import { validateBody } from '../../core/middleware/validate';
 import { User, toPublicUser } from './user.model';
 
-/** /api/v1/users/me — Phase 3B. requireAuth performs live session+user checks. */
+/**
+ * /api/v1/users/me — Phase 3B. requireAuth performs live session+user
+ * checks; profile payloads are account-sensitive → never cached.
+ */
 export const usersRouter = Router();
+usersRouter.use(noStore);
 
 usersRouter.get('/me', requireAuth, async (req, res) => {
   const user = await User.findById(req.auth!.userId);

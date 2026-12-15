@@ -26,14 +26,44 @@ export interface BootstrapDeps {
   port?: number;
 }
 
-/** Bounded request lifecycle (plan §9 3B): headers and total request deadlines. */
-export const SERVER_HEADERS_TIMEOUT_MS = 15_000;
-export const SERVER_REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * Bounded request lifecycle (plan §9, Phase 3B audit finding 3):
+ *
+ * - RECEPTION — `server.setTimeout(headersTimeout)`: any socket idle
+ *   gap (no bytes either direction) longer than the headers budget is
+ *   answered 408 and destroyed. This bounds stalled headers AND stalled
+ *   bodies, which `server.headersTimeout`/`server.requestTimeout` alone
+ *   do not reliably do on current Node — those properties are still set
+ *   for runtimes that enforce them natively (408 on whole-request or
+ *   header deadline), but the socket idle timeout is the mechanism
+ *   verified by the security suite.
+ * - PROCESSING + RESPONSE — the `responseTimeout` middleware in app.ts
+ *   bounds everything after dispatch (body parsing included): it emits
+ *   a single `503 RESPONSE_TIMEOUT`; a late handler write can't produce
+ *   a second response. Work is NOT cancelled — handlers must tolerate
+ *   late completion.
+ */
+export const SERVER_HEADERS_TIMEOUT_MS = config.SERVER_HEADERS_TIMEOUT_MS;
+export const SERVER_REQUEST_TIMEOUT_MS = config.SERVER_REQUEST_TIMEOUT_MS;
+
+export interface ServerTimeouts {
+  /** Socket inactivity bound — the actual reception deadline. */
+  headersTimeout?: number;
+  /** Native whole-request deadline on runtimes that enforce it. */
+  requestTimeout?: number;
+}
+
+const REQUEST_TIMEOUT_RESPONSE =
+  'HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n';
 
 /** Applies the bounded request lifecycle to a listening HTTP server. */
-export function applyServerTimeouts(server: Server): void {
-  server.headersTimeout = SERVER_HEADERS_TIMEOUT_MS;
-  server.requestTimeout = SERVER_REQUEST_TIMEOUT_MS;
+export function applyServerTimeouts(server: Server, t: ServerTimeouts = {}): void {
+  server.headersTimeout = t.headersTimeout ?? SERVER_HEADERS_TIMEOUT_MS;
+  server.requestTimeout = t.requestTimeout ?? SERVER_REQUEST_TIMEOUT_MS;
+  server.setTimeout(server.headersTimeout, (socket) => {
+    socket.end(REQUEST_TIMEOUT_RESPONSE);
+    socket.destroy();
+  });
 }
 
 export async function bootstrap(deps: BootstrapDeps = {}): Promise<Server> {

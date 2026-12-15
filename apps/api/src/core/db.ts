@@ -1,6 +1,7 @@
 import os from 'node:os';
 import mongoose from 'mongoose';
 import { logger } from './logger';
+import { scrubText } from './logsafe';
 
 /**
  * MongoDB lifecycle (Phase 3A). The server bootstrap awaits
@@ -16,14 +17,43 @@ export class DatabaseConfigError extends Error {
 }
 
 /**
- * Strips credentials from mongodb:// URIs inside log/error text.
- * Greedy up to the last `@` before `/` — userinfo itself may contain
- * `@` (e.g. `mongodb://admin:p@ss@host/db`).
+ * Strips credential material from log/error text — delegates to the
+ * shared scrubber (credential URIs of any scheme, Bearer/JWT/refresh
+ * tokens and `key=value` secrets), which matches greedily up to the
+ * last `@` so userinfo containing `@` is handled.
  */
-const URI_CREDENTIALS = /(mongodb(?:\+srv)?):\/\/[^/\s]*@/g;
-
 export function redactCredentials(text: string): string {
-  return text.replace(URI_CREDENTIALS, '$1://<redacted>@');
+  return scrubText(text);
+}
+
+/**
+ * True when `err` is a *genuine database-unavailability* failure —
+ * checked by both the connection state and an explicit allowlist of
+ * driver/network error names. Programming errors (TypeError,
+ * ValidationError, CastError, ...) deliberately do NOT match, so they
+ * keep surfacing as 500 INTERNAL_ERROR instead of being masked as
+ * transient 503s.
+ */
+const DB_DOWN_NAMES = new Set([
+  'MongoServerSelectionError',
+  'MongoNetworkError',
+  'MongoNetworkTimeoutError',
+  'MongoNotConnectedError',
+  'MongoTimeoutError',
+  'MongoServerClosedError',
+  'MongoWaitQueueTimeoutError',
+  'MongooseError', // e.g. operation-buffering timeout when disconnected
+]);
+
+export function isDatabaseUnavailableError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (DB_DOWN_NAMES.has(err.name)) return true;
+  // Mongoose-level error while the connection is down (e.g. buffering
+  // failures during an outage window).
+  return (
+    err instanceof mongoose.Error &&
+    mongoose.connection.readyState !== mongoose.ConnectionStates.connected
+  );
 }
 
 /**

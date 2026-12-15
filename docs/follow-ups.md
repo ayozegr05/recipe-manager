@@ -158,9 +158,13 @@ and verified** — ticking a box requires code + tests, not intent.
       but a slow or stalled asynchronous response-body read
       (`res.json()`/`res.text()`) is not bounded. When the shared
       authenticated client lands, ensure the timeout covers the whole
-      request lifecycle including body consumption. *Server side
-      implemented in 3B (request/headers/response socket timeouts in
-      `bootstrap.ts`); client lifecycle bound pending in 3D.*
+      request lifecycle including body consumption. *Server side (3B,
+      corrected after re-audit): socket inactivity bound
+      (`server.setTimeout`, 408 + close) covers stalled headers and
+      bodies — Node's `headersTimeout`/`requestTimeout` properties alone
+      do not enforce reception deadlines on current Node; the
+      `responseTimeout` middleware covers processing + response with a
+      single 503. Client lifecycle bound pending in 3D.*
 - [ ] **Review cancellation and timeout semantics** when implementing the
       shared authenticated HTTP client: per-endpoint-class timeouts,
       AbortController composition, and interaction with the token
@@ -175,20 +179,30 @@ and verified** — ticking a box requires code + tests, not intent.
 - [x] **Sanitize unexpected-error serialization**: prevent sensitive data
       exposure through error messages, custom properties, request bodies
       and nested `cause` chains.
-      *Implemented in 3B (pulled forward from 3E per audit item 5A):
-      `core/logsafe.ts` produces a controlled diagnostic shape covering
-      nested `cause` chains, custom error properties, non-Error throws
-      and credential redaction in connection strings; asserted in
-      `redaction.test.ts`.*
+      *Implemented in 3B (pulled forward from 3E per audit item 5A,
+      hardened after re-audit finding 2): `core/logsafe.ts` produces an
+      explicitly allowlisted diagnostic shape — `name`, scrubbed
+      `message`/`stack`, allowlisted scalar props (`code`, `errno`, …),
+      surviving property names only (values never logged), bounded
+      `cause` chains with depth cap (circular-safe). `scrubText` strips
+      credential URIs, Bearer/JWT/refresh tokens and `key=value` secrets
+      BEFORE truncation. Non-Error objects are described by key names —
+      never value-serialized. Request URL/query scrubbed via the
+      pino-http request serializer. Asserted by `redaction.test.ts`
+      including synthetic canaries over real HTTP request/error paths.*
 - [ ] **Regression tests for unexpected HTTP 500**: cover the
       non-`AppError` path end to end — no internal leak in the response,
       stable error contract, exactly-once logging. *Assigned 3E.*
 - [x] **Rate limiting and HTTP security headers**: per-route limits on
       auth endpoints at minimum; helmet-style headers (CSP is
       API-appropriate subset). *Implemented in 3B: `helmet`,
-      `express-rate-limit` on register/login (env-tunable via
-      `AUTH_RATE_LIMIT_MAX`), CORS allowlist via `CORS_ORIGINS`,
-      `trust proxy`, bounded JSON body and socket timeouts.*
+      `express-rate-limit` on register/login (env `AUTH_RATE_LIMIT_MAX`,
+      one shared budget per IP), CORS allowlist via `CORS_ORIGINS`,
+      `TRUST_PROXY` defaulting OFF (validated enum — direct clients
+      can't spoof rate-limit identity via X-Forwarded-For), dedicated
+      10kb auth body limit, 1mb general limit, bounded request
+      lifecycle, `Cache-Control: no-store` on auth + profile responses,
+      stable 503 contract for genuine DB unavailability.*
 - [ ] **Graceful shutdown** for Express and MongoDB: SIGTERM/SIGINT drain,
       in-flight request completion, connection close, bounded shutdown
       timeout. *Assigned 3A (server.ts hooks) + 3E (regression).*
@@ -202,6 +216,16 @@ and verified** — ticking a box requires code + tests, not intent.
       vm-sandbox constraint (e.g. `--experimental-vm-modules` migration) —
       whichever lands first; then re-run the api suite without the option.
       *Registered 3A audit follow-up.*
+- [ ] **Logout/refresh atomicity & concurrency (3C)** — design resolved
+      in plan §5.3–5.5, implementation pending: rotation must be a single
+      atomic `findOneAndUpdate` whose filter carries the presented
+      `tokenHash`, `revokedAt: null` and live `expiresAt`/`createdAt`
+      bounds — a concurrent rotation or logout loses atomically, never
+      producing two live children. Logout revokes via a guarded update
+      (`tokenHash` in the filter), so a logout racing a rotation can only
+      land on the still-current family member; a post-grace-window
+      stale token presentation is `reuse_detected` → family revocation.
+      No token material may cross between concurrent requests.*
 
 ## Phase 4/5 — Recipes, search & pagination
 

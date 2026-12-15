@@ -9,4 +9,4 @@ process.env.NODE_ENV ||= 'test';
 process.env.JWT_SECRET ||= randomBytes(48).toString('base64url');
 // Functional suites exercise far more than the production limit;
 // the limiter contract itself is tested in security.test.ts.
-process.env.RATE_LIMIT_AUTH ||= '100000';
+process.env.AUTH_RATE_LIMIT_MAX ||= '100000';

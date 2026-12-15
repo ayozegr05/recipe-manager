@@ -1,4 +1,6 @@
 import type { ErrorRequestHandler, RequestHandler } from 'express';
+import type { Logger } from 'pino';
+import { isDatabaseUnavailableError } from './db';
 import { logger } from './logger';
 import { toLogSafeError } from './logsafe';
 
@@ -61,34 +63,55 @@ const CLIENT_ERRORS: Record<string, { status: number; code: string; message: str
   },
 };
 
-export const errorHandler: ErrorRequestHandler = (err, _req, res, next) => {
-  // Headers already sent: delegate to the Express default handler, which
-  // closes the connection without writing a second response.
-  if (res.headersSent) {
-    next(err);
-    return;
-  }
+/** Factory so the app can inject the same logger pino-http uses (tests capture it). */
+export function createErrorHandler(log: Logger): ErrorRequestHandler {
+  return (err, _req, res, next) => {
+    // Headers already sent: delegate to the Express default handler, which
+    // closes the connection without writing a second response.
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
 
-  if (err instanceof AppError) {
+    if (err instanceof AppError) {
+      res
+        .status(err.statusCode)
+        .json({ error: { code: err.code, message: err.message, details: err.details } });
+      return;
+    }
+
+    const client = typeof err?.type === 'string' ? CLIENT_ERRORS[err.type] : undefined;
+    if (client) {
+      // Expected client failure — log sanitized fields only (never err.body,
+      // which holds the raw payload and may contain sensitive content).
+      log.warn({ errType: err.type, status: client.status }, client.message);
+      res
+        .status(client.status)
+        .json({ error: { code: client.code, message: client.message, details: {} } });
+      return;
+    }
+
+    // Genuine database unavailability → stable 503 contract. The check is
+    // an explicit allowlist (driver/network error names, or a mongoose
+    // error while disconnected) so unrelated programming errors still
+    // surface as 500.
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({
+        error: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: 'Service temporarily unavailable — please retry',
+          details: {},
+        },
+      });
+      return;
+    }
+
+    log.error({ err: toLogSafeError(err) }, 'unhandled error');
     res
-      .status(err.statusCode)
-      .json({ error: { code: err.code, message: err.message, details: err.details } });
-    return;
-  }
+      .status(500)
+      .json({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error', details: {} } });
+  };
+}
 
-  const client = typeof err?.type === 'string' ? CLIENT_ERRORS[err.type] : undefined;
-  if (client) {
-    // Expected client failure — log sanitized fields only (never err.body,
-    // which holds the raw payload and may contain sensitive content).
-    logger.warn({ errType: err.type, status: client.status }, client.message);
-    res
-      .status(client.status)
-      .json({ error: { code: client.code, message: client.message, details: {} } });
-    return;
-  }
-
-  logger.error({ err: toLogSafeError(err) }, 'unhandled error');
-  res
-    .status(500)
-    .json({ error: { code: 'INTERNAL_ERROR', message: 'Internal server error', details: {} } });
-};
+/** Production handler bound to the shared logger. */
+export const errorHandler: ErrorRequestHandler = createErrorHandler(logger);

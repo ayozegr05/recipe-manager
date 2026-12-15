@@ -43,6 +43,7 @@ describe('POST /api/v1/auth/register', () => {
   it('registers, returns public user + token pair, stores only hashes', async () => {
     const res = await register('Chef@Test.COM');
     expect(res.status).toBe(201);
+    expect(res.headers['cache-control']).toBe('no-store'); // token-bearing
     expect(res.body.user.email).toBe('chef@test.com'); // normalized
     expect(res.body.user.displayName).toBe('Chef');
     expect(res.body.tokens.accessToken).toBeTruthy();
@@ -100,6 +101,7 @@ describe('POST /api/v1/auth/login', () => {
     await register(email);
     const res = await login(email.toUpperCase(), 'sup3r-secret-pass');
     expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
     expect(res.body.user.email).toBe(email);
     expect(res.body.tokens.refreshToken).toMatch(/\./);
     expect(JSON.stringify(res.body)).not.toContain('passwordHash');
@@ -131,6 +133,7 @@ describe('POST /api/v1/auth/logout', () => {
     const { accessToken, refreshToken } = reg.body.tokens;
     const res = await request(app).post('/api/v1/auth/logout').send({ refreshToken });
     expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
     const [sid] = refreshToken.split('.');
     const session = await Session.findById(sid);
     expect(session?.revokedAt).not.toBeNull();
@@ -159,6 +162,7 @@ describe('GET /api/v1/users/me', () => {
     const reg = await register();
     const res = await me(reg.body.tokens.accessToken);
     expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store'); // sensitive profile
     expect(res.body.user.email).toBe(reg.body.user.email);
     expect(JSON.stringify(res.body)).not.toContain('passwordHash');
   });

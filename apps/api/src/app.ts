@@ -1,40 +1,90 @@
-import express, { Router } from 'express';
+import express, { Router, type Express } from 'express';
 import helmet from 'helmet';
+import type { Logger } from 'pino';
 import pinoHttp from 'pino-http';
 import { config } from './core/config';
 import { corsMiddleware } from './core/middleware/cors';
-import { errorHandler, notFoundHandler } from './core/errors';
-import { logger } from './core/logger';
-import { authRouter } from './modules/auth/auth.routes';
+import { createRateLimiter } from './core/middleware/rateLimit';
+import { responseTimeout } from './core/middleware/responseTimeout';
+import { createErrorHandler, notFoundHandler } from './core/errors';
+import { logger, serializeRequest } from './core/logger';
+import { createAuthRouter } from './modules/auth/auth.routes';
 import { healthRouter } from './modules/health/health.routes';
 import { usersRouter } from './modules/users/users.routes';
 
 /**
- * Express app without listen() — kept separate from server.ts so tests
- * can exercise it via supertest without opening a port or a DB.
+ * App factory — a fresh Express instance per call so tests can exercise
+ * real routes under different trust/limit/logger configurations without
+ * a shared module-level singleton (Phase 3B audit finding 1).
  */
-export const app = express();
+export interface AppOptions {
+  /**
+   * Value for `app.set('trust proxy', …)`. Default `config.TRUST_PROXY`
+   * which itself defaults to `false`: forwarded headers are ignored, so
+   * a direct client cannot control its rate-limit identity via
+   * X-Forwarded-For. Set the exact hop count (or 'loopback') only when a
+   * known reverse proxy terminates in front of the API and overwrites —
+   * never appends to — the client's X-Forwarded-For.
+   */
+  trustProxy?: boolean | string | number;
+  /** Per-IP /15min budget shared by register+login (config default 10). */
+  authRateLimitMax?: number;
+  /** Auth bodies are tiny (email+password) — 10kb dedicated limit. */
+  authBodyLimit?: string;
+  /** General JSON body limit for non-auth routes. */
+  jsonLimit?: string;
+  /** Response-production deadline (see responseTimeout middleware). */
+  responseTimeoutMs?: number;
+  /** Injectable logger for pino-http (tests capture serialized output). */
+  logger?: Logger;
+}
 
-// Exactly one trusted proxy hop (hosted API behind TLS terminator) —
-// keeps req.ip honest for the rate limiter without trusting arbitrary
-// X-Forwarded-For chains.
-app.set('trust proxy', 1);
-app.disable('x-powered-by');
+export function createApp(options: AppOptions = {}): Express {
+  const {
+    trustProxy = config.TRUST_PROXY,
+    authRateLimitMax = config.AUTH_RATE_LIMIT_MAX,
+    authBodyLimit = '10kb',
+    jsonLimit = '1mb',
+    responseTimeoutMs = config.SERVER_RESPONSE_TIMEOUT_MS,
+    logger: httpLogger = logger,
+  } = options;
 
-app.use(helmet());
-app.use(corsMiddleware(config.CORS_ORIGINS));
-app.use(pinoHttp({ logger }));
-app.use(express.json({ limit: '1mb' }));
+  const app = express();
+  app.set('trust proxy', trustProxy);
+  app.disable('x-powered-by');
 
-// Versioned API surface: feature routers mount here.
-const apiV1 = Router();
-apiV1.use('/auth', authRouter);
-apiV1.use('/users', usersRouter);
-apiV1.use('/health', healthRouter);
-app.use('/api/v1', apiV1);
+  app.use(helmet());
+  app.use(corsMiddleware(config.CORS_ORIGINS));
+  // serializers passed explicitly — pino-http builds its own serializer
+  // map and would ignore the logger-level one.
+  app.use(pinoHttp({ logger: httpLogger, serializers: { req: serializeRequest } }));
+  app.use(responseTimeout(responseTimeoutMs));
 
-// Unversioned infra alias for uptime checks.
-app.use('/health', healthRouter);
+  // Dedicated strict body limit for auth — mounted before the general
+  // parser so /api/v1/auth/* can never consume a 1mb payload.
+  app.use('/api/v1/auth', express.json({ limit: authBodyLimit }));
+  app.use(express.json({ limit: jsonLimit }));
 
-app.use(notFoundHandler);
-app.use(errorHandler);
+  const authLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: authRateLimitMax,
+  });
+
+  // Versioned API surface: feature routers mount here.
+  const apiV1 = Router();
+  apiV1.use('/auth', createAuthRouter(authLimiter));
+  apiV1.use('/users', usersRouter);
+  apiV1.use('/health', healthRouter);
+  app.use('/api/v1', apiV1);
+
+  // Unversioned infra alias for uptime checks.
+  app.use('/health', healthRouter);
+
+  app.use(notFoundHandler);
+  app.use(createErrorHandler(httpLogger));
+
+  return app;
+}
+
+/** Production singleton — tests should use createApp() instead. */
+export const app = createApp();
