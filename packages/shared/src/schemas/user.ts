@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { displayNameSchema } from './auth';
+import { authTokensSchema, displayNameSchema } from './auth';
 
 /**
  * Public user contract — the only shape of user data that may leave
@@ -28,3 +28,13 @@ export const updateUserRequestSchema = z
     message: 'At least one field is required',
   });
 export type UpdateUserRequest = z.infer<typeof updateUserRequestSchema>;
+
+/**
+ * POST /auth/register and /auth/login response envelope (plan §7):
+ * the public user profile plus the token pair.
+ */
+export const authResponseSchema = z.object({
+  user: publicUserSchema,
+  tokens: authTokensSchema,
+});
+export type AuthResponse = z.infer<typeof authResponseSchema>;

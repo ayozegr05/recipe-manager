@@ -17,14 +17,18 @@ export const envSchema = z.object({
    */
   MONGODB_URI: z.string().url().optional(),
   /**
-   * HS256 signing secret — required to be ≥32 chars (~256 bits of
-   * entropy) whenever present. Phase 3B makes it mandatory at the auth
-   * module level; it stays optional here so a pre-auth boot surface
-   * (health-only tooling) can still validate the rest of the env.
+   * HS256 signing secret — base64url-encoded, decoding to ≥32 bytes of
+   * key material (see core/secrets.ts; string length is not entropy).
+   * Optional at schema level so tooling and the app factory can boot
+   * without credentials; `bootstrap()` refuses to start the real API
+   * server without it — no insecure default exists.
    */
   JWT_SECRET: z
     .string()
-    .min(32, 'JWT_SECRET must be at least 32 characters (~256 bits)')
+    .regex(/^[A-Za-z0-9_-]+$/, 'JWT_SECRET must be base64url-encoded (A–Z a–z 0–9 - _)')
+    .refine((v) => Buffer.from(v, 'base64url').length >= 32, {
+      message: 'JWT_SECRET must decode to at least 32 bytes of key material',
+    })
     .optional(),
 });
 

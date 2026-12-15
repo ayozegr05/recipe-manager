@@ -1,4 +1,4 @@
-import { publicUserSchema, updateUserRequestSchema } from '../src/schemas/user';
+import { authResponseSchema, publicUserSchema, updateUserRequestSchema } from '../src/schemas/user';
 
 const pub = {
   id: '507f1f77bcf86cd799439011',
@@ -34,5 +34,25 @@ describe('updateUserRequestSchema', () => {
     expect(updateUserRequestSchema.safeParse({}).success).toBe(false);
     expect(updateUserRequestSchema.safeParse({ displayName: 'New' }).success).toBe(true);
     expect(updateUserRequestSchema.safeParse({ locale: 'en' }).success).toBe(true);
+  });
+});
+
+describe('authResponseSchema', () => {
+  const tokens = {
+    accessToken: 'header.payload.sig',
+    refreshToken: `${'a'.repeat(24)}.${'s'.repeat(43)}`,
+  };
+  it('accepts user + token pair', () => {
+    const res = authResponseSchema.parse({ user: pub, tokens });
+    expect(res.user.email).toBe('a@b.com');
+    expect(res.tokens.refreshToken).toContain('.');
+  });
+  it.each([
+    [{ user: pub }],
+    [{ tokens }],
+    [{ user: { ...pub, email: 'bad' }, tokens }],
+    [{ user: pub, tokens: { accessToken: 'x', refreshToken: 'no-dot-format' } }],
+  ])('rejects malformed response %o', (doc) => {
+    expect(authResponseSchema.safeParse(doc).success).toBe(false);
   });
 });
