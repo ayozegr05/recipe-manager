@@ -107,6 +107,22 @@ and verified** — ticking a box requires code + tests, not intent.
       title like "RecetaADBtest" wraps its final "t" to a second line
       in the home grid at 150 % system font scale. No overlap or
       breakage; decide whether to fix the card layout or accept.
+- [ ] **Further harden `with-release-signing.js` against future Gradle
+      template drift (next native build)** — the plugin validates every
+      substitution and fails on incompatible templates, but future
+      `expo prebuild` template changes or a partially modified
+      `build.gradle` (e.g. upload block present but release not
+      retargeted, or vice versa) could still produce a half-configured
+      signing graph. Extend the regression tests to cover partial-state
+      fixtures and re-verify the fail-closed paths whenever the Expo
+      template or AGP version changes.
+- [ ] **Verify real user-data preservation on the next APK update** —
+      the vc3→vc6 `install -r` chain proved demo recipes and
+      preferences survive, but no *user-created* recipe with
+      photographs existed at update time. On the next necessary APK
+      update: create a real recipe with camera + picker photos, then
+      `install -r` and confirm the recipe, its photos and its metadata
+      survive byte-for-byte.
 
 ## Phase 3 — Auth, users & HTTP client
 
