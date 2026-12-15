@@ -11,10 +11,18 @@
       "supportsTablet": true
     },
     "android": {
+      "package": "com.ayozegr.recipme",
+      "versionCode": 1,
+      "permissions": [
+        "INTERNET",
+        "CAMERA",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE"
+      ],
+      "blockedPermissions": ["RECORD_AUDIO", "SYSTEM_ALERT_WINDOW", "VIBRATE"],
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#C58B60",
         "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false
@@ -29,7 +37,28 @@
         { "supportedLocales": { "ios": ["en", "es"], "android": ["en", "es"] } }
       ],
       "expo-font",
-      "expo-system-ui"
+      "expo-system-ui",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#F7F5EF",
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 200,
+          "dark": {
+            "backgroundColor": "#171B17",
+            "image": "./assets/splash-icon-dark.png"
+          }
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow RecipMe to access your photos to add images to your recipes.",
+          "cameraPermission": "Allow RecipMe to access your camera to photograph your recipes.",
+          "microphonePermission": false
+        }
+      ],
+      "./plugins/with-release-signing"
     ],
     "experiments": {
       "typedRoutes": true
