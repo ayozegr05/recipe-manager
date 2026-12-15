@@ -1,8 +1,10 @@
 # Phase 3 — Auth & Users: diagnosis and implementation plan
 
-> Status: **draft for owner approval + independent technical review**.
-> Diagnosis and planning only — no implementation in this document's PR.
+> Status: **approved in principle with refinements** — all D-A…D-E
+> resolved by the owner; the required refinements below are normative
+> for implementation. Awaiting final independent review.
 > Written against `main` @ `2042144` (post PR #22 merge).
+> This document is planning-only: no code, dependencies or migrations.
 
 ---
 
@@ -13,7 +15,7 @@
 | `main` head | `2042144` — `feat(mobile): add signed standalone Android build` (PR #22 squash merge confirmed) |
 | Working tree | clean (two untracked review artifacts at repo root, outside the tree) |
 | Test baseline | **537 pass** — 516 mobile (37 suites incl. 7 signing-plugin tests) + 16 api (4 suites) + 5 shared |
-| CI | green on PR #22; `protect-main` ruleset active (linear history, PR-only, required `ci` check) |
+| CI | `protect-main` ruleset active (PR-only, linear history, required `ci` check); CI runs **Node 22**; `engines` = `^22.13.0 \|\| ^24.3.0 \|\| >=26.0.0`; local dev on Node 24 |
 | Expo Go workflow | preserved — `android/` is gitignored; development continues via `npx expo start` |
 
 ## 2. Current state of the code (what exists)
@@ -33,198 +35,285 @@
   composed timeout + caller AbortSignal). **No auth context, no
   expo-secure-store, no TanStack Query installed yet.**
 
-## 3. Confirmed architectural decisions (already approved in Phase 0)
-
-These are **settled** — implementation follows them, they are not reopened:
+## 3. Confirmed architectural decisions (Phase 0 — settled)
 
 | Decision | Source |
 | -------- | ------ |
-| **MongoDB + Mongoose**, `timestamps: true`, ObjectIds serialized as `string` | §3, D-level |
+| **MongoDB + Mongoose**, `timestamps: true`, ObjectIds serialized as `string` | §3 |
 | `users` model: `email` (unique, lowercase, idx), `passwordHash`, `displayName`, `avatarUrl?`, `locale` (default `"es"`), `deletedAt?` (soft delete, GDPR purge after 30 days) | §3.1 |
 | `sessions` model = refresh-token **family**: `_id`=`sid`, `tokenHash` (SHA-256, never plaintext), `previousHashes` bounded `$slice:-10` with `rotatedAt`, `deviceInfo?`, `expiresAt` (TTL idx), `revokedAt`, `revokedReason` | §3.2 |
-| Access token: JWT **HS256, 15 min**, `{ sub, sid, typ:"access" }`; refresh: opaque 256-bit, **30 days**, rotated on every use | §5 |
-| `requireAuth` is **stateless** (signature + `exp` + `typ` only); session lookup only at `/auth/refresh` and sensitive operations | §5 |
-| Documented trade-off: revocation does not invalidate an already-issued access token (≤15 min window) | §5 |
-| Atomic rotation via `findOneAndUpdate` on `(sid, tokenHash, revokedAt:null)`; classification of rejected tokens (grace window 30 s → `409 TOKEN_ROTATED`; real reuse → family revoke + `401`; unknown → `401`) | §5.1 |
-| Passwords: **argon2id** (D9) | D9 |
-| Mobile token storage: `expo-secure-store` (works inside Expo Go) — never AsyncStorage | §5 |
-| API hardening: helmet, restricted CORS, `express-rate-limit` (auth 10/15 min/IP), body-size limits | §5 |
+| Access token: JWT **HS256, 15 min**, `{ sub, sid, typ:"access" }`; refresh: opaque 256-bit, **30 days** (sliding — see D-C2), rotated on every use | §5 |
+| Passwords: **argon2id** (D9; bcrypt fallback only if binaries break CI) | D9 |
+| Mobile token storage: `expo-secure-store` (Expo Go-compatible) — never AsyncStorage | §5 |
 | Endpoint contract: `/api/v1/auth/{register,login,refresh,logout,sessions}` + `/users/me` | §4.1 |
 | Integration tests: Jest + Supertest + `mongodb-memory-server` | §8 |
-| Layered modules `routes → controller → service → model`; services never see `req/res` | §1.2 |
+| Layered modules `routes → controller → service → model` | §1.2 |
 | Shared Zod schemas in `packages/shared` are the single contract source | §1.2 |
 
-## 4. Open decisions requiring owner approval
+## 4. Resolved decisions (owner-approved this round)
 
-### D-A. Guest/local mode vs mandatory authentication — **RECOMMENDED: guest mode**
+### D-A. Optional authentication — guest mode — APPROVED
 
-The app today is fully functional offline with zero account. Forcing
-registration at startup would regress that and contradict the
-"standalone without PC" story validated in Phase 2E.3.
+Guest mode means **using RecipMe without an account**: no anonymous
+users, no temporary sessions, no ghost entities on the backend. A guest
+simply never calls `/auth/*`.
 
-| Option | Offline startup | Local recipes kept | Risk |
-| ------ | --------------- | ------------------ | ---- |
-| **A. Guest mode (recommended)** | Yes, always | Yes, unchanged | More states to test (guest → register/login) |
-| B. Mandatory auth | No — login wall on cold start | Migration forced at first login | Breaks airplane-mode usage; losing recipes on logout risk |
+Local-first invariants (normative):
 
-Recommended semantics under **A**:
-- App boots into guest mode exactly as today; all local CRUD, photos,
-  favorites, settings work without an account.
-- `POST /auth/*` is invoked only from a Sign-in/Create-account surface
-  (Settings → Account, and the import feature later — imports need
-  server-side `userId` anyway).
-- **Anonymous → authenticated**: on first login/register, local recipes
-  stay local (Phase 3 does not sync — Phase 4 migration path in
-  `docs/local-recipes-storage.md` already reserves this). Nothing is
-  uploaded without an explicit user action later.
-- **Account switching**: each user sees the same local store; server
-  data is never merged into it in Phase 3, so no cross-account leakage
-  can occur.
-- **Logout**: revokes the session, clears secure-store tokens, and
-  **never deletes or exposes local recipes** — they belong to the
-  device, not the account. Copy in the confirm dialog must state this.
+- No mandatory authentication screen on startup, ever.
+- Full local recipe management without registration or connectivity.
+- Login/registration reached via Settings → Account and online features
+  that genuinely need an account (social import, sync).
+- Local recipes, photographs, favorites and preferences survive every
+  auth transition — registration, login, logout, account switching —
+  **unchanged and untouched** (acceptance tests in §8).
+- Account switching exposes the same local store to both identities;
+  no server data is merged locally in Phase 3, so no cross-account
+  leakage is possible.
+- Logout revokes the session + clears secure-store and **never deletes,
+  claims or uploads** local data; the confirm dialog states this.
 
-### D-B. Lost-response recovery during rotation — choose one
+### D-B. Lost rotation response → forced re-login — APPROVED
 
-Registered follow-up: server rotated, response with new tokens never
-reached the client; stored token is now in `previousHashes`.
+When the server rotates but the response is lost, the client holds a
+stale token inside `previousHashes`. On its next refresh it receives
+`401` (outside the grace window) → **re-login required**. The API
+**never** returns an active refresh token to a stale-token presenter —
+no recovery endpoint, no token in the `409`/`401` body.
+**Temporary network failures (timeout, no connectivity, 5xx) must not
+trigger destructive logout** — see the mobile state machine (§6).
 
-| Option | Behavior | Trade-off |
-| ------ | -------- | --------- |
-| (a) `409` carries the current refresh token, bound to `sid` | Self-healing client | Attacker presenting a stale token inside the 30 s grace window also receives the live token — widens the theft window |
-| (b) `POST /auth/refresh/recover` endpoint | Explicit, auditable recovery | Same exposure as (a) unless additionally bound (e.g. device-attested proof, which we do not have) |
-| (c) Forced re-login (recommended) | No recovery path | A lost response logs the user out once — rare event (mobile refresh is single-flight, ~15 min cadence); zero added attack surface |
+### D-C. `requireAuth` validates live session/user — REVISED & APPROVED
 
-**Recommendation: (c)** for Phase 3, revisiting (a) only if field
-telemetry shows real churn. The grace-window `409` already prevents
-false positives for *concurrent* requests, which is the common case.
+Supersedes Phase 0 §5's stateless-only check. `requireAuth` now:
 
-### D-C. Account deletion vs the ≤15 min access-token window
+1. Verifies the JWT with **jose** — explicit `alg: HS256`, `iss`,
+   `aud`, `exp`, `typ:"access"` claim validation (no implicit defaults).
+2. Looks up `sessions._id = sid`: rejects when `revokedAt` set or
+   `expiresAt <= now` — **explicit check; the TTL index is a cleanup
+   mechanism, never authorization enforcement** (refinement 1).
+3. Looks up `users._id = sub`: rejects when `deletedAt` set.
 
-Phase 0 already documents the window. Options: (a) accept it (simplest;
-a deleted account's token can still read public-ish surface for ≤15 min
-but all mutating/owner-scoped ops re-check the session), (b) `tokenVersion`
-claim + user lookup on every request (breaks the stateless guarantee),
-(c) session check only on *sensitive* endpoints (already decided).
-**Recommendation: accept the window (a+c)**, consistent with §5 — the
-sensitive-operations session check covers deletion, password change and
-revocation, which are the ops where staleness matters.
+Cost: one indexed session read (+ cached user read where hot) per
+authenticated request — accepted by the owner in exchange for immediate
+revocation. The ≤15 min post-revocation window from Phase 0 **closes**.
 
-### D-D. JWT library: `jose` vs `jsonwebtoken`
+Documented limitations (normative):
+- **In-flight requests**: a request authenticated before a revocation
+  completes normally; revocation takes effect on the next request.
+  Long-running operations (multipart uploads) are not interrupted
+  mid-flight.
+- **DB failure behavior**: if the session lookup errors (DB down),
+  `requireAuth` returns `503 AUTH_UNAVAILABLE` — **fail closed**; a
+  degraded cache of "session known-good as of T-seconds" is explicitly
+  *not* introduced in Phase 3.
+- Stateless mode remains only for future read-only public endpoints,
+  which are none today.
 
-Both are fine for HS256. **Recommendation: `jose`** — actively
-maintained, strict `typ`/claim validation, ESM/TS-first, smaller API
-surface than jsonwebtoken's callback-legacy. No repo constraint either
-way.
+### D-D. JWT via `jose` — APPROVED
 
-### D-E. TanStack Query for server state
+`jose.jwtVerify`/`SignJWT` with explicit algorithm allowlist (`HS256`
+only), `issuer`, `audience`, `expiration`, and `typ` claim checks.
+RS256 remains the documented alternative if tokens must be verified by
+a second service later.
 
-Phase 0 proposes it for server state (~90 % of app state). Phase 3's
-mobile surface is small (auth + sessions list). **Recommendation:
-defer** — introduce it with Phase 4 recipes, where caching/pagination
-actually pay off; Phase 3 uses the existing context + `lib/api.ts`
-pattern. *Requires owner sign-off since it deviates from the Phase 0
-timeline, not from the decision itself.*
+### D-E. TanStack Query deferred to Phase 4 — APPROVED
 
-## 5. Proposed subdivision and PR sequence
+Phase 3 uses existing contexts + `lib/api.ts` patterns.
 
-Sequential PRs, each independently green (tests + lint + typecheck +
-format) and small enough to review. Naming: `feature/phase-3a-*` …
+### D-C2. Refresh-lifetime semantics — DEFINED (refinement 2)
 
-| PR | Scope | Depends on |
-| -- | ----- | ---------- |
-| **3A** `phase-3a-models` | Mongoose connection (`core/db.ts`, env `MONGODB_URI`), `users` + `sessions` models with indexes/TTL, shared Zod auth schemas (`register`, `login`, `refresh`, user DTO), `mongodb-memory-server` test harness | — |
-| **3B** `phase-3b-auth-basic` | `argon2id` hashing, `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `requireAuth` middleware, `GET/PATCH /users/me`, auth rate-limit + helmet + restricted CORS | 3A |
-| **3C** `phase-3c-token-lifecycle` | `POST /auth/refresh`: atomic rotation, `previousHashes` history, grace-window `409`, reuse detection → family revocation, explicit `expiresAt` check (follow-up), dedicated concurrency/reuse test matrix | 3B |
-| **3D** `phase-3d-mobile-auth` | `expo-secure-store` token vault, `AuthProvider` (guest + authenticated states), authenticated `apiFetch` with single-flight refresh, login/register screens (design-system components, i18n en/es), route guard wiring | 3C + D-A approved |
-| **3E** `phase-3e-account-settings` | `GET /auth/sessions`, `DELETE /auth/sessions/:sid` (both sides), account settings screen (sessions list, logout, revoke), full integration/security regression, docs | 3D |
+- **Sliding**: every successful rotation sets `expiresAt = now + 30d`
+  — an actively used session never ages out mid-use.
+- **Absolute cap**: 180 days from session creation
+  (`createdAt + 180d`); beyond it, refresh → `401` and re-login is
+  required. Bound checked explicitly against `createdAt` — no extra
+  field needed.
+- Idle expiry: a session unused for 30 days dies naturally
+  (`expiresAt` unchanged by non-refresh activity).
 
-Rationale for the order: models before endpoints; plain auth before the
-rotation engine (3C is the highest-risk piece and gets its own PR with
-the dedicated test matrix); mobile last so it integrates against a
-stable contract; 3E consolidates.
+## 5. Rotation engine — normative spec (refinements 3 & 4)
 
-## 6. Expected dependencies and affected files
+Atomic rotation — a single per-document operation:
 
-### New dependencies (not installed yet — listed for approval)
+```js
+Session.findOneAndUpdate(
+  { _id: sid, tokenHash: sha256(presented), revokedAt: null },
+  {
+    $set: {
+      tokenHash: sha256(newToken),
+      rotatedAt: now,
+      expiresAt: now + 30d,          // sliding
+    },
+    $push: {
+      previousHashes: {
+        $each: [{ hash: sha256(presented), rotatedAt: now }],
+        $slice: -10,
+      },
+    },
+  },
+  { new: true },
+);
+```
 
-**`apps/api`** (runtime): `mongoose`, `argon2`, `jose` *(or
-`jsonwebtoken`)*, `helmet`, `express-rate-limit`.
-**`apps/api`** (dev): `mongodb-memory-server`.
-**`apps/mobile`** (runtime): `expo-secure-store` (Expo Go-compatible —
-bundled, no native build needed).
-**`packages/shared`**: none (zod already present).
+Rotation conditions — **all must hold**, else the update matches
+nothing: `sid` exists · `tokenHash` equals `sha256(presented)` ·
+`revokedAt` unset · `expiresAt > now` (checked pre-update) ·
+`createdAt + 180d > now` (absolute cap).
 
-All pinned per the repo's ≥7-day-age rule; exact versions resolved at
-implementation time via `npm install` / `expo install` (which pins the
-SDK-58-compatible secure-store).
+Rejected-token classification (after the update returns `null`):
+
+| Case | Action |
+| ---- | ------ |
+| `hash` ∈ `previousHashes`, rotated **< 30 s** ago | Legitimate concurrent refresh → `409 TOKEN_ROTATED`; client retries with newest stored token (mobile also single-flights) |
+| `hash` ∈ `previousHashes`, rotated **≥ 30 s** ago | Replay/reuse → `revokedAt=now`, `revokedReason='reuse_detected'`, family dies → `401` |
+| `hash` unknown / `sid` unknown / session expired / user deleted | `401` — **no state mutation whatsoever** |
+
+**Refinement 4 (normative):** revocation side-effects are limited to
+the single session document whose `previousHashes` contained the
+presented hash. An unknown token can never trigger a revocation —
+no scanning other users' sessions, no revoke-by-hash guesses.
+
+Bounded-history limitation (documented): a token rotated out more than
+10 rotations ago is unrecognizable → classified as unknown → `401`
+without revocation. Accepted residual case: the useful theft window is
+recent; the absolute cap bounds total exposure.
+
+## 6. Mobile authentication state machine (refinement 5)
+
+```
+                 ┌─────────────────────────────────────────┐
+                 │              HYDRATING                  │  cold start:
+                 │   read secure-store (≤ 1 s timeout)     │  app usable in
+                 └───────┬─────────────────┬───────────────┘  guest mode
+               no tokens │                 │ tokens found     regardless
+                         ▼                 ▼
+                   ┌──────────┐     ┌───────────────┐
+                   │  GUEST   │     │ AUTHENTICATED │
+                   │ (default)│     │               │
+                   └────┬─────┘     └───┬───────┬───┘
+          login/register│             │401 (not│network error /
+                        │             │retryable)│timeout / 5xx
+                        ▼             ▼        ▼
+                   ┌───────────────┐  ┌──────────────┐
+                   │ AUTHENTICATED │  │  DEGRADED    │  session kept;
+                   └───────────────┘  │              │  UI marks
+                                      │ EXPIRED ─────┤  "offline",
+                                      │ _SESSION     │  local data
+                                      │ (re-login    │  fully usable;
+                                      │  required)   │  auto-retry on
+                                      └──────────────┘  connectivity
+```
+
+- `HYDRATING` never blocks the UI — guests and users with expired
+  secure-store reads land in their state within ~1 s; local content
+  renders from AsyncStorage in parallel regardless.
+- `DEGRADED` (network failure with valid stored tokens): **credentials
+  are never cleared**. Requests retry with backoff; user sees an
+  offline indicator but keeps full local functionality.
+- `EXPIRED_SESSION`: only on a definitive `401` from `/auth/refresh` —
+  tokens are cleared, state drops to GUEST, local data untouched.
+
+**Refinement 6 (normative):** every mutating auth transition (login,
+logout, switch) bumps a **generation counter**; in-flight refresh
+responses carry the generation they were issued under and are discarded
+if it has moved on — a stale response can never resurrect credentials
+after logout or a switch. Complementarily, `logout` aborts pending
+refresh controllers and clears the token vault **before** calling
+`POST /auth/logout` (best-effort call; local state never depends on the
+server response).
+
+## 7. Security specification (refinement 9)
+
+| Item | Spec |
+| ---- | ---- |
+| Password hashing | argon2id, OWASP params: `m=19456 KiB, t=2, p=1`; `argon2.verify` on login (timing-safe) |
+| Credential validation | shared Zod: `email` (trim, lowercase, max 254, RFC-5322-ish), `password` min 10 chars / max 128, `displayName` 1–80 visible-chars |
+| Generic auth errors | identical `401 INVALID_CREDENTIALS` shape for unknown user and wrong password — no enumeration; registration duplicate → `409 EMAIL_TAKEN` (acceptable disclosure: the email is the identifier) |
+| Rate limiting | `express-rate-limit` in-memory per instance: `/auth/register` + `/auth/login` 10 req / 15 min / IP; `/auth/refresh` 60 / 15 min / session-less-IP; `/imports` deferred to its phase |
+| Log redaction | extend existing pino redaction: `Set-Cookie`, `x-api-key`, `authorization` responses; never log token bodies, passwords, or request bodies |
+| Transport | **HTTPS mandatory in production** (Render terminates TLS); dev uses LAN HTTP; `EXPO_PUBLIC_API_BASE_URL` validated `http(s)` as today; upgrade-insecure not needed (no mixed content in API-only service) |
+| Token transport | `Authorization: Bearer` only — no cookies, no query params |
+| DB-failure posture | fail closed `503` on session-lookup errors (§ D-C) |
+
+## 8. PR sequence (3A–3E, unchanged) + acceptance criteria
+
+| PR | Scope | "Done" means |
+| -- | ----- | ------------ |
+| **3A** `phase-3a-models` | Mongoose connection (`core/db.ts`, `MONGODB_URI`), `users` + `sessions` models (indexes, TTL, `$slice` history), shared Zod auth/user schemas, `mongodb-memory-server` harness | Memory-DB lifecycle in tests; unique-email enforcement; models carry all §3 fields; schemas cover invalid payloads; no real DB required |
+| **3B** `phase-3b-auth-basic` | argon2id hashing (§7 params), `register`/`login`/`logout`, **`requireAuth` with live session+user checks (D-C)**, `users/me`, helmet, CORS, rate limits, jose issuer/audience claims | Supertest: happy path; uniform 401s; revoked/deleted/expired session → 401 on next request; 503 on DB outage (mocked); rate-limit trips; security headers asserted |
+| **3C** `phase-3c-token-lifecycle` | `POST /auth/refresh` with §5 spec: atomic rotation, sliding+absolute expiry, grace `409`, reuse→family revoke, unknown→`401` no mutation | Matrix: rotation success; parallel refresh → one winner + 409; stale<30s → 409; stale≥30s → family revoked; unknown token → 401 + no state change; expired/absolute-cap → 401; TTL never consulted for authz |
+| **3D** `phase-3d-mobile-auth` | `expo-secure-store` vault, `AuthProvider` (§6 states), `apiFetch` + single-flight refresh + generation counter, login/register screens (design-system, i18n en/es), Settings entry | RNTL: state transitions incl. DEGRADED/EXPIRED; stale-refresh-after-logout cannot restore tokens (regression test for refinement 6); local recipes/photos/prefs byte-identical across login+logout (refinement 7); **all 516 existing mobile tests still pass** |
+| **3E** `phase-3e-account-settings` | `GET /auth/sessions`, `DELETE /auth/sessions/:sid`, account screen (sessions, logout, revoke-others), integration + security regression | Sessions list shows current+others; revoking another session kills it; logout flow verified end-to-end; redaction + error-shape tests; follow-ups checked off or re-registered |
+
+Explicit **security regression cases** to ship with the suite:
+revoked-session token reuse · deleted-user token use · expired-session
+bypass attempt · replayed refresh within/beyond grace · concurrent
+rotation race · unknown-token revocation attempt (must be a no-op) ·
+refresh after absolute cap · post-logout stale-response resurrection ·
+enumeration probing (timing + body shape equality).
+
+## 9. Expected dependencies and affected files
+
+### New dependencies (approval list — install deferred to each PR)
+
+**`apps/api`** runtime: `mongoose`, `argon2` (prebuilt binaries OK on
+Node 22/24 — bcrypt fallback per D9 if CI binaries fail), `jose`,
+`helmet`, `express-rate-limit`.
+**`apps/api`** dev: `mongodb-memory-server`.
+**`apps/mobile`** runtime: `expo-secure-store` (bundled in Expo Go 58 —
+no native build).
+**`packages/shared`**: none.
+
+**Compatibility (refinement 10):** all picks support Node ≥18 (CI on
+22, engines `^22.13/^24.3/>=26`); `jose` is pure-JS ESM — runs under
+Hermes too if ever needed client-side (not planned; verification stays
+server-side); `expo-secure-store` via `expo install` pins the SDK-58
+line; `mongodb-memory-server` was already validated as feasible on
+Windows + Linux CI in Phase 0 §11. No SDK/runtime migration.
 
 ### Files touched (per subphase)
 
 - **3A**: `packages/shared/src/schemas/{auth,user}.ts`, `index.ts`;
   `apps/api/src/core/{db.ts,config.ts}` (+`MONGODB_URI` in
   `.env.example`); `apps/api/src/modules/{users,auth}/*.model.ts`;
-  `apps/api/tests/helpers/db.ts` (memory server lifecycle);
-  `apps/api/package.json`, `package-lock.json`.
-- **3B**: `apps/api/src/modules/auth/{routes,controller,service}.ts`,
-  `core/middleware/{requireAuth,validate,rateLimit}.ts`, `app.ts`
-  (mount `/auth`, `/users`), `modules/users/*`; tests under
-  `apps/api/tests/auth*`.
-- **3C**: `modules/auth/token-service.ts` (rotation/classification),
-  `sessions` repository functions; tests: rotation, reuse, grace window,
-  concurrent refresh (parallel `Promise.all` against memory server).
+  `apps/api/tests/helpers/db.ts`; `apps/api/package.json`,
+  `package-lock.json`.
+- **3B**: `modules/auth/{routes,controller,service}.ts`,
+  `core/middleware/{requireAuth,validate,rateLimit}.ts`, `app.ts`,
+  `modules/users/*`; `apps/api/tests/auth*`.
+- **3C**: `modules/auth/token-service.ts`; rotation/reuse/concurrency
+  test matrix.
 - **3D**: `apps/mobile/src/lib/{secure-store.ts,api-client.ts}`,
-  `src/features/auth/{AuthProvider,api,hooks}`, new routes
-  `app/(auth)/{login,register}.tsx`, settings entry point, i18n keys
-  (`en.json`/`es.json`), tests (RNTL + mocked store).
-- **3E**: `app/settings/account.tsx`, sessions UI, API sessions
-  endpoints, full-suite re-run, `docs/phase-3-plan.md` status updates +
-  follow-ups checkoff.
+  `src/features/auth/*`, `app/(auth)/{login,register}.tsx`, settings
+  entry, i18n keys, tests.
+- **3E**: `app/settings/account.tsx`, sessions endpoints + UI,
+  regression suite, docs.
 
-## 7. Security risks and mitigations
+## 10. Phase 4 boundary (normative — no sync in Phase 3)
 
-| Risk | Mitigation (planned) |
-| ---- | -------------------- |
-| Refresh-token theft → silent long-lived access | Rotation + bounded `previousHashes` reuse detection → family revocation; 30 s grace window for legitimate concurrency |
-| Token leak via storage | Server: SHA-256 only. Client: `expo-secure-store`, never AsyncStorage/logs |
-| Credential brute force | argon2id + auth rate limit (10/15 min/IP) + no user-enumeration signals (identical 401 shape) |
-| Partial revocation gap (≤15 min access TTL) | Accepted + documented; session check on sensitive ops (D-C) |
-| Concurrent refresh race | Single atomic `findOneAndUpdate` winner + mobile single-flight mutex + `409 TOKEN_ROTATED` client retry |
-| Lost rotated response | D-C decision (recommended: forced re-login) |
-| TTL-index laziness (~60 s) | Explicit `expiresAt` check in refresh path (registered follow-up) |
-| Error/log leakage | Existing pino redaction + planned hardening items (Set-Cookie, x-api-key, nested causes, 500 shape) — scheduled inside 3B/3E |
-| Logout data loss (guest recipes) | Guest-mode semantics: logout never touches the local store (D-A) |
-| `EXPO_PUBLIC_API_BASE_URL` misuse | Existing lazy validation pattern extended to the auth client |
+Phase 3 creates **zero** coupling between local recipes and accounts:
 
-## 8. Acceptance criteria and testing strategy per subphase
+- Local records keep the `local-` prefix and **no `ownerId`** — the
+  backend never sees them in Phase 3.
+- No automatic claim, upload, delete or migration of guest data — ever;
+  future migration is an **explicit, user-approved action**.
+- Auth architecture deliberately leaves hooks Phase 4 will need:
+  `sid`-bound client identity, stable `users._id`, and a documented
+  boundary (below) so sync can attach later without retrofit.
 
-| PR | "Done" means |
-| -- | ------------ |
-| 3A | Memory-DB harness up; model unit tests (unique email, TTL field, hash-only tokens); schemas validate good/bad payloads; nothing listening on a real DB in tests |
-| 3B | Supertest: register → login → `users/me` happy path; wrong password / duplicate email → uniform 401/409; `requireAuth` rejects missing/malformed/expired JWT; helmet headers present; rate limit trips |
-| 3C | Dedicated matrix: rotation rotates; stale token inside grace → 409; outside → family revoked + 401; unknown → 401; two parallel refreshes → exactly one winner; expired session → 401 even if TTL hasn't swept |
-| 3D | RNTL: login/register forms validate + i18n; AuthProvider persists session across remount (mocked secure-store); single-flight refresh; **existing 516 mobile tests keep passing** (guest mode untouched) |
-| 3E | Sessions list + revoke flow end-to-end; logout keeps local recipes (asserted); security regression (log redaction, error shape); all follow-ups addressed or explicitly re-registered |
+Phase 4 requirements registered in `docs/follow-ups.md` + roadmap:
+cross-device sync; cloud persistence of recipes, ingredients, steps,
+photos, favorites; **explicit opt-in migration** of local recipes (user
+chooses "sync now / decide later" after registration); offline-first
+edits with re-sync on connectivity; conflict resolution + duplicate
+prevention + safe account switching; recovery on a new device.
 
-## 9. Expected impact on the existing mobile app
+## 11. Expected impact on the existing mobile app
 
-Under recommended D-A (guest mode): **near-zero**. No existing screen,
-route, store or AsyncStorage key changes. Additions are additive:
-`AuthProvider` wraps the root layout alongside existing providers, one
-new Settings entry point, two new auth routes. The local-recipe store
-contract (`hydrate → status → save`) is untouched — Phase 4's documented
-migration swaps the store implementation, not the consumers. Demo
-recipes remain read-only. The standalone APK pipeline is unaffected
-(same `.env` mechanism; secure-store is bundled in Expo Go).
-
-## 10. Follow-ups disposition (existing Phase 3 section)
-
-Already registered and addressed by this plan: `expiresAt` explicit
-check → 3C; account deactivation window → D-C; `previousHashes`
-limitations → documented in 3C; lost-response recovery → D-B; request
-lifecycle bounding, cancellation semantics, log-redaction tests, error
-serialization, 500 regression, rate limiting/helmet, graceful shutdown →
-distributed into 3B/3E scopes. Newly registered this round (Phase 2
-section): signing-plugin template-drift hardening and real
-user-recipe-with-photos update verification — both gated on the next
-necessary native build, none triggered now.
+Near-zero by design: no existing screen, route, store or AsyncStorage
+key changes. Additions are additive — `AuthProvider` alongside existing
+providers, `(auth)` routes, one Settings row. Demo recipes stay
+read-only; local recipes untouched by any auth transition. Standalone
+APK pipeline unaffected (same `.env` mechanism; secure-store is bundled
+in Expo Go).

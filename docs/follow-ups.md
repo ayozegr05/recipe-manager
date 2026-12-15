@@ -184,6 +184,26 @@ and verified** — ticking a box requires code + tests, not intent.
 
 ## Phase 4/5 — Recipes, search & pagination
 
+- [ ] **Cross-device recipe synchronization (Phase 4)** — owner-approved
+      requirement registered during Phase 3 planning: cloud persistence
+      of recipes, ingredients, preparation steps, photographs and
+      favorites; sync across devices. Boundaries set in
+      `docs/phase-3-plan.md` §10 — no sync during Phase 3.
+- [ ] **Explicit, user-approved migration of local recipes (Phase 4)** —
+      after registration, users with existing local recipes must be
+      offered a clear choice to synchronize their collection or defer
+      migration. Never automatic; local recipes stay `local-`-prefixed
+      and unowned until the user opts in.
+- [ ] **Offline changes + re-sync on connectivity (Phase 4)** — edits
+      made while offline must queue and reconcile when connectivity
+      returns; conflict resolution and duplicate prevention defined
+      before enabling sync.
+- [ ] **Safe account switching (Phase 4)** — switching accounts must
+      never leak or merge one account's cloud data into another's view
+      or local store.
+- [ ] **Recovery of cloud-backed recipes on a new device (Phase 4)** —
+      signing in on a fresh install must restore the synced collection.
+
 - [ ] Pagination is **not immutable**: items whose `updatedAt` changes
       during a scroll may reappear on later pages or be skipped. This is
       inherent to cursor-by-updatedAt ordering; document it in the API
