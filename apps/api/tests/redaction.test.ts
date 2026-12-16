@@ -29,8 +29,9 @@ function makeCapture() {
 const CANARY = `canary-${randomBytes(12).toString('hex')}`;
 const CANARY_2 = `canary-${randomBytes(12).toString('hex')}`;
 // JWT-shaped at runtime only — a contiguous literal would scan as a token.
+const JWT_HEADER = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
 const CANARY_JWT = [
-  'eyJhbGciOiJIUzI1NiJ9',
+  JWT_HEADER,
   randomBytes(9).toString('base64url'),
   randomBytes(9).toString('base64url'),
 ].join('.');
