@@ -1,6 +1,6 @@
 import argon2 from 'argon2';
 import type { AuthResponse, LoginRequest, RegisterRequest } from '@recipe-manager/shared';
-import { AppError } from '../../core/errors';
+import { AppError, RequestExpiredError } from '../../core/errors';
 import {
   SESSION_ABSOLUTE_DAYS,
   SESSION_SLIDING_DAYS,
@@ -38,6 +38,22 @@ const dummyHash = () => (dummyHashPromise ??= argon2.hash('not-a-real-password',
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Request liveness predicate, injected by the route layer. Checked
+ * IMMEDIATELY BEFORE every database mutation dispatch — including
+ * after awaited reads and argon2 work — so a request that expired or
+ * disconnected while async work ran never starts a write. A write
+ * already dispatched when liveness flips is NOT rolled back (outcome
+ * documented as uncertain; see follow-ups.md).
+ */
+export type RequestLiveness = () => boolean;
+
+const ALWAYS_ALIVE: RequestLiveness = () => true;
+
+function assertAlive(alive: RequestLiveness): void {
+  if (!alive()) throw new RequestExpiredError();
+}
+
 export function sessionExpiryFrom(now: Date, createdAt: Date): Date {
   const sliding = now.getTime() + SESSION_SLIDING_DAYS * DAY_MS;
   const absolute = createdAt.getTime() + SESSION_ABSOLUTE_DAYS * DAY_MS;
@@ -47,9 +63,11 @@ export function sessionExpiryFrom(now: Date, createdAt: Date): Date {
 /** Creates a session family and returns the `{sid}.{secret}` refresh token. */
 async function createSessionFamily(
   userId: UserDocument['_id'],
+  alive: RequestLiveness,
 ): Promise<{ session: SessionDocument; refreshToken: string }> {
   const secret = generateRefreshSecret();
   const now = new Date();
+  assertAlive(alive); // Session.create is a mutation — gate on liveness
   const session = await Session.create({
     userId,
     tokenHash: hashRefreshSecret(secret),
@@ -59,8 +77,11 @@ async function createSessionFamily(
   return { session, refreshToken: `${session._id.toString()}.${secret}` };
 }
 
-async function issueAuthResponse(user: UserDocument): Promise<AuthResponse> {
-  const { session, refreshToken } = await createSessionFamily(user._id);
+async function issueAuthResponse(
+  user: UserDocument,
+  alive: RequestLiveness,
+): Promise<AuthResponse> {
+  const { session, refreshToken } = await createSessionFamily(user._id, alive);
   const accessToken = await signAccessToken(
     config.JWT_SECRET,
     user._id.toString(),
@@ -69,10 +90,14 @@ async function issueAuthResponse(user: UserDocument): Promise<AuthResponse> {
   return { user: toPublicUser(user), tokens: { accessToken, refreshToken } };
 }
 
-export async function register(input: RegisterRequest): Promise<AuthResponse> {
+export async function register(
+  input: RegisterRequest,
+  alive: RequestLiveness = ALWAYS_ALIVE,
+): Promise<AuthResponse> {
   const passwordHash = await argon2.hash(input.password, ARGON2_OPTS);
   let user;
   try {
+    assertAlive(alive); // gate User.create — hashing may outlive the request
     user = await User.create({
       email: input.email, // normalized by the shared schema + model
       passwordHash,
@@ -85,10 +110,13 @@ export async function register(input: RegisterRequest): Promise<AuthResponse> {
     }
     throw err;
   }
-  return issueAuthResponse(user);
+  return issueAuthResponse(user, alive);
 }
 
-export async function login(input: LoginRequest): Promise<AuthResponse> {
+export async function login(
+  input: LoginRequest,
+  alive: RequestLiveness = ALWAYS_ALIVE,
+): Promise<AuthResponse> {
   const email = input.email.trim().toLowerCase();
   const user = await User.findOne({ email }).select('+passwordHash');
   const hash = user?.passwordHash ?? (await dummyHash());
@@ -97,7 +125,7 @@ export async function login(input: LoginRequest): Promise<AuthResponse> {
   if (!ok || !user || user.deletedAt !== null) {
     throw invalidCredentials();
   }
-  return issueAuthResponse(user);
+  return issueAuthResponse(user, alive);
 }
 
 /**
@@ -106,7 +134,10 @@ export async function login(input: LoginRequest): Promise<AuthResponse> {
  * body and revokes exactly that family. Malformed, unknown, revoked or
  * mismatched → 401 with zero mutation.
  */
-export async function logout(refreshTokenRaw: string): Promise<void> {
+export async function logout(
+  refreshTokenRaw: string,
+  alive: RequestLiveness = ALWAYS_ALIVE,
+): Promise<void> {
   const parsed = parseRefreshToken(refreshTokenRaw);
   if (!parsed) throw invalidCredentials();
   const session = await Session.findById(parsed.sid);
@@ -119,5 +150,6 @@ export async function logout(refreshTokenRaw: string): Promise<void> {
   }
   session.revokedAt = new Date();
   session.revokedReason = 'logout';
+  assertAlive(alive); // gate session.save — revocation is a mutation
   await session.save();
 }

@@ -20,6 +20,19 @@ export class AppError extends Error {
   }
 }
 
+/**
+ * Raised by service code when a request expired (processing deadline)
+ * or disconnected BEFORE a mutation was dispatched — the mutation is
+ * skipped entirely. The error handler answers only when no response
+ * was started; it never attempts a second write into a used stream.
+ */
+export class RequestExpiredError extends Error {
+  constructor() {
+    super('Request expired before mutation dispatch');
+    this.name = 'RequestExpiredError';
+  }
+}
+
 /** Any request that matched no route — keeps 404s inside the error contract. */
 export const notFoundHandler: RequestHandler = (req, _res, next) => {
   next(new AppError(404, 'NOT_FOUND', `Route not found: ${req.method} ${req.path}`));
@@ -65,11 +78,27 @@ const CLIENT_ERRORS: Record<string, { status: number; code: string; message: str
 
 /** Factory so the app can inject the same logger pino-http uses (tests capture it). */
 export function createErrorHandler(log: Logger): ErrorRequestHandler {
-  return (err, _req, res, next) => {
-    // Headers already sent: delegate to the Express default handler, which
-    // closes the connection without writing a second response.
-    if (res.headersSent) {
-      next(err);
+  return (err, req, res, _next) => {
+    // Response already started or finished: NEVER delegate to the
+    // Express default handler — it would write the RAW error (message,
+    // stack, properties) to stderr. Record it in the allowlisted shape
+    // instead and terminate the connection; no second response is ever
+    // attempted into a partially used stream.
+    if (res.headersSent || res.writableEnded) {
+      log.error({ err: toLogSafeError(err) }, 'error after response started');
+      req.socket.destroy();
+      return;
+    }
+
+    // Request expired/disconnected before a mutation was dispatched —
+    // the 503 deadline already owns the wire in the timeout case; this
+    // branch also covers disconnect-before-dispatch where the response
+    // was never started.
+    if (err instanceof RequestExpiredError) {
+      res.status(503).json({
+        error: { code: 'REQUEST_EXPIRED', message: 'Request is no longer active', details: {} },
+      });
+      req.socket.end();
       return;
     }
 

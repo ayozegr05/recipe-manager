@@ -93,7 +93,7 @@ describe('toLogSafeError — allowlisted diagnostic shape', () => {
     expect(out.cause).toMatchObject({ name: 'Error', category: 'unexpected' });
   });
 
-  it('drops sensitive-named props; keeps allowlisted scalars + surviving key names', () => {
+  it('drops ALL unrecognized metadata: names, codes, props fall back or vanish', () => {
     const err = new Error('boom') as Error & Record<string, unknown>;
     err.uri = mongoUri('a', 'b', 'host/db');
     err.token = CANARY;
@@ -104,9 +104,48 @@ describe('toLogSafeError — allowlisted diagnostic shape', () => {
     expect(out.code).toBe('ECONNREFUSED');
     expect(out.uri).toBeUndefined();
     expect(out.token).toBeUndefined();
+    expect(out.retryAfter).toBeUndefined(); // not an allowlisted prop
+    expect(out).not.toHaveProperty('extraProps'); // no key-name leaks at all
     expect(json).not.toContain(CANARY);
-    // Property existence is useful; values are untrusted and dropped.
-    expect(out.extraProps).toEqual(['retryAfter']);
+  });
+
+  it('unrecognized metadata values collapse to generic identifiers', () => {
+    // Crafted values that would leak through any value-accepting path.
+    const err = new Error('x') as Error & Record<string, unknown>;
+    err.name = `password=${CANARY}`;
+    err.code = `secret_${CANARY}`;
+    err.codeName = CANARY;
+    err.type = CANARY;
+    err.syscall = CANARY;
+    err.signal = CANARY;
+    const out = toLogSafeError(err);
+    const json = JSON.stringify(out);
+    expect(json).not.toContain(CANARY);
+    expect(out.name).toBe('unknown');
+    for (const k of ['code', 'codeName', 'type', 'syscall', 'signal']) {
+      expect(out[k]).toBe('<other>');
+    }
+  });
+
+  it('numeric metadata (mongo codes, statusCode, errno) passes through safely', () => {
+    const err = new Error('x') as Error & Record<string, unknown>;
+    err.code = 11000; // DuplicateKey
+    err.statusCode = 503;
+    err.errno = -4078;
+    const out = toLogSafeError(err);
+    expect(out.code).toBe(11000);
+    expect(out.statusCode).toBe(503);
+    expect(out.errno).toBe(-4078);
+  });
+
+  it('function and symbol throws emit a type marker — never their text', () => {
+    expect(
+      toLogSafeError(function namedFn() {
+        return 1;
+      }).thrown,
+    ).toEqual({ type: 'function' });
+    expect(toLogSafeError(Symbol(CANARY)).thrown).toEqual({ type: 'symbol' });
+    expect(JSON.stringify(toLogSafeError(Symbol(CANARY)))).not.toContain(CANARY);
   });
 
   it('non-Error throws: strings become {type,length} — content is never logged', () => {
@@ -124,9 +163,10 @@ describe('toLogSafeError — allowlisted diagnostic shape', () => {
     expect(json).not.toContain(CANARY);
     expect(json).not.toContain(CANARY_JWT);
     expect(json).not.toContain('a@b.com');
-    expect(json).toContain('email'); // safe key names survive
+    expect(json).not.toContain('email'); // key names are arbitrary — dropped too
     expect(json).not.toContain('password');
-    expect(json).not.toContain('refreshToken'); // sensitive-named key dropped
+    expect(json).not.toContain('refreshToken');
+    expect(obj.thrown).toMatchObject({ type: 'object', propertyCount: 3 });
   });
 
   it('survives circular causes and deep nesting via the depth cap', () => {

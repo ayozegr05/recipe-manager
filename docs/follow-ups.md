@@ -170,10 +170,18 @@ and verified** — ticking a box requires code + tests, not intent.
       unconsumed). A partially transmitted response is terminated by
       destroying the socket - a second response is never injected.
       Idle keep-alive connections are reaped by Node's
-      `keepAliveTimeout`. Work already dispatched when a deadline
-      fires is not cancelled (outcome uncertain, documented) -
-      mutation routes skip not-yet-started work via
-      `res.locals.responseTimedOut`/`req.aborted`. Native
+      `keepAliveTimeout`. Mutations are gated on liveness: routes
+      build `alive = () => res.locals.responseTimedOut !== true &&
+      req.aborted !== true && req.socket.destroyed !== true` and pass
+      it into the service; `assertAlive()` throws
+      `RequestExpiredError` (503 `REQUEST_EXPIRED`) immediately BEFORE
+      each DB mutation - `User.create` (post-argon2 hash),
+      `Session.create` in `createSessionFamily`/`issueAuthResponse`,
+      `session.save()` in logout and `user.save()` in PATCH /me - and
+      before each late `res.*` write. Work ALREADY dispatched to
+      MongoDB when the deadline fires is NOT cancelled or rolled back;
+      its outcome is uncertain (the write may or may not land) - see
+      the 3C atomicity entry for the bounding design. Native
       `headersTimeout`/`requestTimeout` properties are still set for
       runtimes that enforce them. Client lifecycle bound pending in
       3D.*
@@ -192,23 +200,29 @@ and verified** — ticking a box requires code + tests, not intent.
       exposure through error messages, custom properties, request bodies
       and nested `cause` chains.
       *Implemented in 3B (pulled forward from 3E per audit item 5A,
-      hardened after re-audit finding 1): `core/logsafe.ts` produces an
-      explicitly allowlisted diagnostic shape — `name`, `category`
-      (app/mongo/client/unexpected), enumerated scalar props (`code`,
-      `errno`, `statusCode`, …), surviving property names only, and
-      bounded `cause` chains (depth cap, circular-safe). NO message,
-      stack or property VALUE is ever emitted — scrubbing regexes were
-      dropped entirely because credentials evade them inside quoted
-      JSON and unlabelled text. Non-Error throws serialize structure
-      only (`{type, length}` / key names). Structural Error-likes
-      (cross-realm) get the same shape. `redactCredentials` remains
-      solely for driver messages echoing `scheme://user:pass@` URIs
-      (sanitizeMongoError). pino-http uses an explicitly selected
-      request shape (`id`, `method`, `path` — query strings are NEVER
-      logged — `remoteAddress`, allowlisted transport headers) plus the
-      same err serializer, so framework-logged late errors can't leak
-      either. Asserted by `redaction.test.ts` using runtime-generated
-      canaries over real HTTP request/error paths.*
+      hardened after re-audit findings 1+A): `core/logsafe.ts` produces
+      an explicitly allowlisted diagnostic shape — `name`, `category`
+      (app/mongo/client/unexpected), `code`, `statusCode`, `errno` and
+      bounded `cause` chains (depth cap, circular-safe). Every emitted
+      VALUE passes an explicit allowlist: recognized error names, codes
+      and types only — unknown values fall back to safe generic
+      identifiers (`name: 'unknown'`). NO message, stack, property
+      value, arbitrary property NAME, function representation or symbol
+      description is ever emitted — scrubbing regexes were dropped
+      entirely because credentials evade them inside quoted JSON and
+      unlabelled text. Non-Error throws serialize structure only
+      (`{type, length}`). Structural Error-likes (cross-realm) get the
+      same shape. `redactCredentials` remains solely for driver
+      messages echoing `scheme://user:pass@` URIs (sanitizeMongoError).
+      pino-http uses an explicitly selected request shape (`id`,
+      `method`, `path` — query strings are NEVER logged —
+      `remoteAddress`, allowlisted transport headers) plus the same err
+      serializer, and the error handler terminates the connection for
+      post-headers errors instead of delegating to the Express default
+      logger — late errors cannot reach stderr with original
+      message/stack. Asserted by `redaction.test.ts` and
+      `expiration.test.ts` using runtime-generated canaries over real
+      HTTP request/error paths, including stderr assertions.*
 - [ ] **Regression tests for unexpected HTTP 500**: cover the
       non-`AppError` path end to end — no internal leak in the response,
       stable error contract, exactly-once logging. *Assigned 3E.*
@@ -250,8 +264,10 @@ and verified** — ticking a box requires code + tests, not intent.
       UNCERTAIN outcome (client sees 503 either way) — the atomic
       `findOneAndUpdate` design bounds this: either the guarded write
       landed (family advanced/revoked) or it did not; no partial state
-      is possible. Not-yet-started work is skipped via
-      `res.locals.responseTimedOut` before the mutation begins.*
+      is possible. Not-yet-started work is skipped: the `alive`
+      liveness callback is checked immediately before each dispatch
+      (`RequestExpiredError` when dead — covers `responseTimedOut`,
+      `req.aborted` and `socket.destroyed`).*
 
 ## Phase 4/5 — Recipes, search & pagination
 

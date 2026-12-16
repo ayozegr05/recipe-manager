@@ -1,6 +1,7 @@
 import { Router, type Request, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 import { loginRequestSchema, registerRequestSchema } from '@recipe-manager/shared';
+import { RequestExpiredError } from '../../core/errors';
 import { noStore } from '../../core/middleware/noStore';
 import { validateBody } from '../../core/middleware/validate';
 import { login, logout, register } from './auth.service';
@@ -16,24 +17,29 @@ export function createAuthRouter(authLimiter: RequestHandler): Router {
   const router = Router();
   router.use(noStore);
 
-  // A request whose processing deadline already fired (or whose socket
-  // is gone) must not start a mutation — see responseTimeout. Work
-  // already dispatched before that point completes normally.
-  // NOTE: `req.destroyed` is NOT a liveness check — Node destroys the
-  // IncomingMessage stream once the body is fully consumed, so it is
-  // true for every normal request. Use the socket + abort signal.
-  const expired = (req: Request, res: Response) =>
-    res.locals.responseTimedOut === true || req.aborted === true || req.socket.destroyed === true;
+  // Liveness predicate checked at route entry AND injected into the
+  // service, which re-checks it immediately before every DB mutation
+  // dispatch (post-hashing, post-reads). A request whose processing
+  // deadline already fired (or whose socket is gone) never starts a
+  // write. NOTE: `req.destroyed` is NOT a liveness signal — Node
+  // destroys the IncomingMessage stream once the body is consumed, so
+  // it is true for every normal request; use socket + aborted flag.
+  const livenessOf = (req: Request, res: Response) => () =>
+    res.locals.responseTimedOut !== true && req.aborted !== true && req.socket.destroyed !== true;
 
   router.post('/register', authLimiter, validateBody(registerRequestSchema), async (req, res) => {
-    if (expired(req, res)) return;
-    const body = await register(req.body);
+    const alive = livenessOf(req, res);
+    if (!alive()) throw new RequestExpiredError();
+    const body = await register(req.body, alive);
+    if (!alive()) return; // expired mid-service — the deadline owns the wire
     res.status(201).json(body);
   });
 
   router.post('/login', authLimiter, validateBody(loginRequestSchema), async (req, res) => {
-    if (expired(req, res)) return;
-    const body = await login(req.body);
+    const alive = livenessOf(req, res);
+    if (!alive()) throw new RequestExpiredError();
+    const body = await login(req.body, alive);
+    if (!alive()) return;
     res.status(200).json(body);
   });
 
@@ -42,7 +48,10 @@ export function createAuthRouter(authLimiter: RequestHandler): Router {
   const logoutBody = z.object({ refreshToken: z.string() });
 
   router.post('/logout', validateBody(logoutBody), async (req, res) => {
-    await logout(req.body.refreshToken);
+    const alive = livenessOf(req, res);
+    if (!alive()) throw new RequestExpiredError();
+    await logout(req.body.refreshToken, alive);
+    if (!alive()) return;
     res.status(200).json({ status: 'ok' });
   });
 
