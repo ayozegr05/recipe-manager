@@ -1,6 +1,7 @@
 import type { Server } from 'node:http';
 import { disconnectDatabase } from './db';
 import { logger } from './logger';
+import { toLogSafeError } from './logsafe';
 
 /**
  * Graceful shutdown: stop accepting connections, drain in-flight
@@ -44,7 +45,7 @@ export function createShutdown(server: Server, options: ShutdownOptions = {}) {
       exit(0);
     } catch (err) {
       clearTimeout(force);
-      logger.error({ err }, 'shutdown failed');
+      logger.error({ err: toLogSafeError(err) }, 'shutdown failed');
       exit(1);
     }
   };

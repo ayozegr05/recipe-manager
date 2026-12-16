@@ -6,11 +6,11 @@ const mockLogLines: string[] = [];
 
 jest.mock('../src/core/logger', () => {
   const { pino } = jest.requireActual<typeof import('pino')>('pino');
-  const { loggerOptions } =
-    jest.requireActual<typeof import('../src/core/logger')>('../src/core/logger');
+  const actual = jest.requireActual<typeof import('../src/core/logger')>('../src/core/logger');
   return {
-    loggerOptions,
-    logger: pino(loggerOptions, {
+    loggerOptions: actual.loggerOptions,
+    serializeRequest: actual.serializeRequest,
+    logger: pino(actual.loggerOptions, {
       write: (line: string) => {
         mockLogLines.push(line);
       },
@@ -25,12 +25,14 @@ import { app } from '../src/app';
 const allLogs = () => mockLogLines.join('');
 
 describe('logging security', () => {
-  it('redacts the Authorization header in request logs', async () => {
+  it('never emits the Authorization header in request logs', async () => {
     const res = await request(app).get('/health').set('Authorization', 'Bearer secret-jwt-123');
     expect(res.status).toBe(200);
 
-    expect(allLogs()).toContain('[Redacted]');
+    // The req serializer emits only allowlisted transport metadata —
+    // the header isn't merely redacted, it never reaches the log line.
     expect(allLogs()).not.toContain('secret-jwt-123');
+    expect(allLogs()).not.toContain('authorization');
   });
 
   it('redacts Cookie and Set-Cookie headers', async () => {

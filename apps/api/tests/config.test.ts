@@ -39,4 +39,36 @@ describe('env config', () => {
     expect(envSchema.parse({ JWT_SECRET: valid }).JWT_SECRET).toBe(valid);
     expect(envSchema.parse({}).JWT_SECRET).toBeUndefined();
   });
+
+  it('treats blank env values as unset — never invalid config', () => {
+    const cfg = envSchema.parse({
+      AUTH_RATE_LIMIT_MAX: '',
+      PORT: '',
+      LOG_LEVEL: '',
+      TRUST_PROXY: '',
+      CORS_ORIGINS: '',
+      JWT_SECRET: '',
+      SERVER_HEADERS_TIMEOUT_MS: '',
+      SERVER_REQUEST_TIMEOUT_MS: '',
+      SERVER_RESPONSE_TIMEOUT_MS: '',
+    });
+    expect(cfg.AUTH_RATE_LIMIT_MAX).toBe(10);
+    expect(cfg.PORT).toBe(3000);
+    expect(cfg.LOG_LEVEL).toBe('info');
+    expect(cfg.TRUST_PROXY).toBe(false);
+    expect(cfg.CORS_ORIGINS).toEqual([]);
+    expect(cfg.JWT_SECRET).toBeUndefined();
+    expect(cfg.SERVER_REQUEST_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it('parses explicit TRUST_PROXY values and rejects arbitrary strings', () => {
+    expect(envSchema.parse({ TRUST_PROXY: 'loopback' }).TRUST_PROXY).toBe('loopback');
+    expect(envSchema.parse({ TRUST_PROXY: '2' }).TRUST_PROXY).toBe(2);
+    expect(envSchema.parse({ TRUST_PROXY: 'none' }).TRUST_PROXY).toBe(false);
+    // 'true' / '*' would let any client spoof X-Forwarded-For — rejected.
+    expect(envSchema.safeParse({ TRUST_PROXY: 'true' }).success).toBe(false);
+    expect(envSchema.safeParse({ TRUST_PROXY: '*' }).success).toBe(false);
+    expect(envSchema.safeParse({ TRUST_PROXY: 'any' }).success).toBe(false);
+    expect(envSchema.safeParse({ TRUST_PROXY: '99' }).success).toBe(false);
+  });
 });

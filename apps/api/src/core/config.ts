@@ -1,35 +1,94 @@
 import 'dotenv/config';
 import { z } from 'zod';
+import { isCanonicalBase64Url } from './secrets';
 
 /**
  * Environment variables validated at startup. The process fails fast on
  * invalid config instead of misbehaving at runtime.
+ *
+ * Blank env values (`VAR=`) are treated as unset — they fall through to
+ * defaults instead of producing invalid configuration (e.g. an empty
+ * `AUTH_RATE_LIMIT_MAX=` coercing to 0).
  */
+const blankIsUnset = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess((v) => (v === '' ? undefined : v), schema);
+
+/**
+ * Trusted-proxy chain (plan §8 — Phase 3B audit finding 1).
+ * Default OFF: the API also accepts direct clients, and an unconditionally
+ * trusted hop would let any direct client spoof `X-Forwarded-For` and
+ * defeat per-IP rate limiting. Valid values:
+ *   '' / 'none'  → false (default; forwarded headers are ignored)
+ *   'loopback'   → Express 'loopback' (local reverse proxy only)
+ *   '1'..'5'     → exact hop count to the edge (e.g. one TLS terminator)
+ * Production topology: TLS-terminating reverse proxy in front of the API
+ * → set TRUST_PROXY to the exact hop count; the proxy must overwrite —
+ * never append to — the client's X-Forwarded-For.
+ */
+const trustProxySchema = z
+  .enum(['none', 'loopback', '1', '2', '3', '4', '5'])
+  .default('none')
+  .transform((v): boolean | string | number => {
+    if (v === 'none') return false;
+    if (v === 'loopback') return 'loopback';
+    return Number(v);
+  });
+
 export const envSchema = z.object({
-  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
-  APP_VERSION: z.string().min(1).default('0.0.0'),
-  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
+  NODE_ENV: blankIsUnset(z.enum(['development', 'test', 'production']).default('development')),
+  PORT: blankIsUnset(z.coerce.number().int().min(1).max(65535).default(3000)),
+  APP_VERSION: blankIsUnset(z.string().min(1).default('0.0.0')),
+  LOG_LEVEL: blankIsUnset(
+    z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
+  ),
   /**
    * Mongo connection string. Optional in the schema so tests and tooling
    * can build the app without a database; `connectDatabase()` refuses to
    * boot the server without it — there is no insecure default.
    */
-  MONGODB_URI: z.string().url().optional(),
+  MONGODB_URI: blankIsUnset(z.string().url().optional()),
   /**
-   * HS256 signing secret — base64url-encoded, decoding to ≥32 bytes of
-   * key material (see core/secrets.ts; string length is not entropy).
-   * Optional at schema level so tooling and the app factory can boot
-   * without credentials; `bootstrap()` refuses to start the real API
-   * server without it — no insecure default exists.
+   * HS256 signing secret — canonical unpadded base64url decoding to
+   * ≥32 bytes of key material (see core/secrets.ts; string length is
+   * not entropy). Optional at schema level so tooling and the app
+   * factory can boot without credentials; `bootstrap()` refuses to
+   * start the real API server without it — no insecure default exists.
    */
-  JWT_SECRET: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]+$/, 'JWT_SECRET must be base64url-encoded (A–Z a–z 0–9 - _)')
-    .refine((v) => Buffer.from(v, 'base64url').length >= 32, {
-      message: 'JWT_SECRET must decode to at least 32 bytes of key material',
-    })
-    .optional(),
+  JWT_SECRET: blankIsUnset(
+    z
+      .string()
+      .refine(isCanonicalBase64Url, 'JWT_SECRET must be canonical, unpadded base64url')
+      .refine((v) => Buffer.from(v, 'base64url').length >= 32, {
+        message: 'JWT_SECRET must decode to at least 32 bytes of key material',
+      })
+      .optional(),
+  ),
+  /**
+   * Comma-separated browser origins allowed by CORS. The API targets
+   * native clients (Bearer tokens, no cookies) — the default is an
+   * empty allowlist, i.e. no cross-origin browser access.
+   */
+  CORS_ORIGINS: blankIsUnset(
+    z
+      .string()
+      .default('')
+      .transform((v) =>
+        v
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean),
+      ),
+  ),
+  TRUST_PROXY: blankIsUnset(trustProxySchema),
+  /** Auth-endpoint limiter ceiling per 15 min per IP (plan §8: 10). */
+  AUTH_RATE_LIMIT_MAX: blankIsUnset(z.coerce.number().int().min(1).max(100_000).default(10)),
+  /** Socket inactivity bound while no request is in-flight — reaps stalled
+   * reception and idle sockets via a safe close (see applyServerTimeouts). */
+  SERVER_HEADERS_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(15_000)),
+  /** Native whole-request deadline on runtimes that enforce it. */
+  SERVER_REQUEST_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(30_000)),
+  /** Deadline for response production once a request is dispatched — 503. */
+  SERVER_RESPONSE_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(30_000)),
 });
 
 export type Config = z.infer<typeof envSchema>;

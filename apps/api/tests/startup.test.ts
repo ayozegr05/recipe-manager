@@ -1,6 +1,7 @@
 import type { Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { bootstrap } from '../src/core/bootstrap';
+import { config } from '../src/core/config';
 import { StartupConfigError, decodeJwtSecret } from '../src/core/secrets';
 import { redactCredentials, sanitizeMongoError } from '../src/core/db';
 
@@ -51,10 +52,22 @@ describe('bootstrap ordering', () => {
 });
 
 describe('JWT_SECRET startup enforcement', () => {
+  it('refuses to boot when the secret is entirely missing', async () => {
+    const { deps, calls } = makeDeps({ jwtSecret: undefined });
+    const restore = jest.replaceProperty(config, 'JWT_SECRET', undefined);
+    try {
+      await expect(bootstrap(deps)).rejects.toThrow(StartupConfigError);
+    } finally {
+      restore.restore();
+    }
+    expect(calls).toEqual([]); // fails before any DB or socket work
+  });
+
   it.each([
-    ['missing', undefined],
     ['empty', ''],
     ['malformed (not base64url)', 'not!base64*secret'],
+    ['padded (non-canonical)', 'AAAA'.repeat(11) + '='],
+    ['non-canonical trailing bits', 'B'.repeat(43)], // decodes ≠ re-encodes
     ['insufficient (<32 bytes decoded)', 'AAAA'], // decodes to 3 bytes
     ['insufficient (32 chars ≠ 32 bytes)', 's'.repeat(32)], // decodes to 24 bytes
   ])('refuses to boot with a %s secret', async (_label, secret) => {

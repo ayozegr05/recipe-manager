@@ -128,17 +128,22 @@ and verified** — ticking a box requires code + tests, not intent.
 
 > Design decisions resolved in `docs/phase-3-plan.md` (audit-approved);
 > checkboxes below track **implementation** in the assigned subphase.
+>
+> **3B status:** independent final audit @ `5130f61` — **APPROVED
+> WITH FOLLOW-UPS** (no remaining blocking findings; the non-blocking
+> items registered by that audit are tagged *3B final audit* below).
 
 - [ ] Check `expiresAt` explicitly during refresh — do not rely solely on
       the MongoDB TTL index (TTL deletion is lazy, ~60 s granularity).
       *Design resolved (plan §5.2–5.3): idle + absolute expiry enforced
-      inside the atomic update filter and in `requireAuth`. Assigned
-      3B/3C.*
-- [ ] ~~Reconcile immediate account deactivation with the remaining
+      inside the atomic update filter and in `requireAuth`. `requireAuth`
+      side implemented in 3B; atomic refresh-side filter pending in 3C.*
+- [x] ~~Reconcile immediate account deactivation with the remaining
       access-token lifetime~~ — *design superseded: audit-revised D-C
       requires live session + user checks on every authenticated
-      request, closing the ≤15 min window entirely. Implementation in
-      3B; deletion-during-refresh compensating revocation in 3C.*
+      request, closing the ≤15 min window entirely. Implemented in 3B
+      (`requireAuth` live Session + User checks); deletion-during-refresh
+      compensating revocation still pending in 3C.*
 - [ ] Document the limitations of the bounded `previousHashes` history
       (tokens older than the retained 10 rotations are unrecognizable).
       *Documented in plan §5.5; keep accurate when implementing 3C.*
@@ -157,30 +162,84 @@ and verified** — ticking a box requires code + tests, not intent.
       but a slow or stalled asynchronous response-body read
       (`res.json()`/`res.text()`) is not bounded. When the shared
       authenticated client lands, ensure the timeout covers the whole
-      request lifecycle including body consumption. *Assigned 3D
-      (client) / 3B (server timeouts).*
+      request lifecycle including body consumption. *Server side (3B,
+      corrected after re-audit finding 2 - never inject a second
+      response): socket inactivity bound (`server.setTimeout`, armed
+      only while NO request is in-flight - WeakSet tracking on the
+      server 'request' event) safely DESTROYS sockets stuck in header
+      reception; an incomplete-body request is in-flight, so the
+      `responseTimeout` middleware owns it and emits a single
+      `503 RESPONSE_TIMEOUT` (then ends the socket gracefully -
+      `res 'finish'` is deferred while the request stream is
+      unconsumed). A partially transmitted response is terminated by
+      destroying the socket - a second response is never injected.
+      Idle keep-alive connections are reaped by Node's
+      `keepAliveTimeout`. Mutations are gated on liveness: routes
+      build `alive = () => res.locals.responseTimedOut !== true &&
+      req.aborted !== true && req.socket.destroyed !== true` and pass
+      it into the service; `assertAlive()` throws
+      `RequestExpiredError` (503 `REQUEST_EXPIRED`) immediately BEFORE
+      each DB mutation - `User.create` (post-argon2 hash),
+      `Session.create` in `createSessionFamily`/`issueAuthResponse`,
+      `session.save()` in logout and `user.save()` in PATCH /me - and
+      before each late `res.*` write. Work ALREADY dispatched to
+      MongoDB when the deadline fires is NOT cancelled or rolled back;
+      its outcome is uncertain (the write may or may not land) - see
+      the 3C atomicity entry for the bounding design. Native
+      `headersTimeout`/`requestTimeout` properties are still set for
+      runtimes that enforce them. Client lifecycle bound pending in
+      3D.*
 - [ ] **Review cancellation and timeout semantics** when implementing the
       shared authenticated HTTP client: per-endpoint-class timeouts,
       AbortController composition, and interaction with the token
       refresh flow (a cancelled refresh must not strand callers).
       *Assigned 3D — cancelled refresh waiters covered by plan §6.2.*
-- [ ] **Extend log-redaction tests to real traffic**: the existing test
+- [x] **Extend log-redaction tests to real traffic**: the existing test
       only exercises incoming `Cookie`/`authorization`. Add cases for
       response `Set-Cookie` and request `x-api-key`.
-      *Acceptance:* a logged request/response pair proves `[Redacted]`
-      on every path configured in `logger.ts`. *Assigned 3B.*
-- [ ] **Sanitize unexpected-error serialization**: prevent sensitive data
+      *Implemented in 3B: `redaction.test.ts` asserts `[Redacted]` on
+      `authorization`, `cookie`, `x-api-key` and response `set-cookie`
+      against the actual serialized log output.*
+- [x] **Sanitize unexpected-error serialization**: prevent sensitive data
       exposure through error messages, custom properties, request bodies
       and nested `cause` chains.
-      *Acceptance:* tests assert a controlled log shape for non-Error
-      throws, Errors with extra properties, and nested causes.
-      *Assigned 3E.*
+      *Implemented in 3B (pulled forward from 3E per audit item 5A,
+      hardened after re-audit findings 1+A): `core/logsafe.ts` produces
+      an explicitly allowlisted diagnostic shape — `name`, `category`
+      (app/mongo/client/unexpected), `code`, `statusCode`, `errno` and
+      bounded `cause` chains (depth cap, circular-safe). Every emitted
+      VALUE passes an explicit allowlist: recognized error names, codes
+      and types only — unknown values fall back to safe generic
+      identifiers (`name: 'unknown'`). NO message, stack, property
+      value, arbitrary property NAME, function representation or symbol
+      description is ever emitted — scrubbing regexes were dropped
+      entirely because credentials evade them inside quoted JSON and
+      unlabelled text. Non-Error throws serialize structure only
+      (`{type, length}`). Structural Error-likes (cross-realm) get the
+      same shape. `redactCredentials` remains solely for driver
+      messages echoing `scheme://user:pass@` URIs (sanitizeMongoError).
+      pino-http uses an explicitly selected request shape (`id`,
+      `method`, `path` — query strings are NEVER logged —
+      `remoteAddress`, allowlisted transport headers) plus the same err
+      serializer, and the error handler terminates the connection for
+      post-headers errors instead of delegating to the Express default
+      logger — late errors cannot reach stderr with original
+      message/stack. Asserted by `redaction.test.ts` and
+      `expiration.test.ts` using runtime-generated canaries over real
+      HTTP request/error paths, including stderr assertions.*
 - [ ] **Regression tests for unexpected HTTP 500**: cover the
       non-`AppError` path end to end — no internal leak in the response,
       stable error contract, exactly-once logging. *Assigned 3E.*
-- [ ] **Rate limiting and HTTP security headers**: per-route limits on
+- [x] **Rate limiting and HTTP security headers**: per-route limits on
       auth endpoints at minimum; helmet-style headers (CSP is
-      API-appropriate subset). *Assigned 3B — limits in plan §8.*
+      API-appropriate subset). *Implemented in 3B: `helmet`,
+      `express-rate-limit` on register/login (env `AUTH_RATE_LIMIT_MAX`,
+      one shared budget per IP), CORS allowlist via `CORS_ORIGINS`,
+      `TRUST_PROXY` defaulting OFF (validated enum — direct clients
+      can't spoof rate-limit identity via X-Forwarded-For), dedicated
+      10kb auth body limit, 1mb general limit, bounded request
+      lifecycle, `Cache-Control: no-store` on auth + profile responses,
+      stable 503 contract for genuine DB unavailability.*
 - [ ] **Graceful shutdown** for Express and MongoDB: SIGTERM/SIGINT drain,
       in-flight request completion, connection close, bounded shutdown
       timeout. *Assigned 3A (server.ts hooks) + 3E (regression).*
@@ -194,6 +253,53 @@ and verified** — ticking a box requires code + tests, not intent.
       vm-sandbox constraint (e.g. `--experimental-vm-modules` migration) —
       whichever lands first; then re-run the api suite without the option.
       *Registered 3A audit follow-up.*
+- [ ] **Logout/refresh atomicity & concurrency (3C)** — design resolved
+      in plan §5.3–5.5, implementation pending: rotation must be a single
+      atomic `findOneAndUpdate` whose filter carries the presented
+      `tokenHash`, `revokedAt: null` and live `expiresAt`/`createdAt`
+      bounds — a concurrent rotation or logout loses atomically, never
+      producing two live children. Logout revokes via a guarded update
+      (`tokenHash` in the filter), so a logout racing a rotation can only
+      land on the still-current family member; a post-grace-window
+      stale token presentation is `reuse_detected` → family revocation.
+      No token material may cross between concurrent requests.
+      Interplay with the 3B response deadline: a rotation/logout write
+      that is already dispatched when `responseTimeout` fires has an
+      UNCERTAIN outcome (client sees 503 either way) — the atomic
+      `findOneAndUpdate` design bounds this: either the guarded write
+      landed (family advanced/revoked) or it did not; no partial state
+      is possible. Not-yet-started work is skipped: the `alive`
+      liveness callback is checked immediately before each dispatch
+      (`RequestExpiredError` when dead — covers `responseTimedOut`,
+      `req.aborted` and `socket.destroyed`).*
+- [ ] **Response liveness checks after awaited ops in GET/PATCH
+      `/users/me` (3E)** — 3B gates every *mutation* on liveness, but
+      `res.json` writes after awaited reads are not re-checked: GET /me
+      (requireAuth + `User.findById`) and PATCH /me (`user.save()`
+      followed by the response write). A read can't corrupt data, but
+      a late write to a dead socket is wasted work and a noisy error —
+      verify and add an `alive()` guard before the response write.
+      *3B final audit follow-up.*
+- [ ] **Late-error logging isolation under production Express config
+      (3E)** — `expiration.test.ts` asserts stderr isolation on a test
+      app; verify the same guarantee under the production bootstrap
+      (pino-http wired, real destination, `NODE_ENV=production`) so no
+      late-error path can reach the framework default logger.
+      *3B final audit follow-up.*
+- [ ] **In-flight tracking vs HTTP pipelining (3E)** — `bootstrap.ts`
+      tracks in-flight requests with a `WeakSet` on the server
+      `'request'` event; a pipelined keep-alive request queued on the
+      same socket may not be represented. Review whether a per-socket
+      counter is more accurate (current behavior is safe regardless:
+      the idle bound only destroys sockets with nothing dispatched).
+      *3B final audit follow-up.*
+- [ ] **Stale "delegate to default handler" references (3E)** — the
+      error handler no longer delegates to the Express default handler
+      (post-headers → allowlisted log + socket destroy), but
+      `responseTimeout.ts`'s doc comment and `errors.test.ts`'s
+      "delegates to the Express default handler" test title/comments
+      still describe the old behavior. Sweep for accuracy.
+      *3B final audit follow-up.*
 
 ## Phase 4/5 — Recipes, search & pagination
 
@@ -386,6 +492,19 @@ and verified** — ticking a box requires code + tests, not intent.
       *Unblock when:* scheduled as its own phase after current work
       stabilizes; check RN 0.89 breaking changes and the vendored
       React Navigation in `expo-router` before starting.
+- [ ] **Expo patch drift: `expo@58.1.4`, `expo-router@58.1.1`,
+      `jest-expo@58.0.17`** — published 2026-12-16, mid-verification:
+      `expo-doctor` and `expo install --check` flag them as the first
+      failure on this tree (was 20/20 the previous run). Patch-level
+      only — review changelogs and apply in a separate small PR;
+      deliberately NOT applied during 3B (unrelated dependency
+      change). *3B final audit follow-up.*
+- [ ] **Evaluate local pre-commit secret scanning (`ggshield`)** —
+      the 3B GitGuardian incidents were test-fixture false positives
+      caught only at push time; a local `ggshield` pre-commit hook or
+      staged diff scan would surface them before CI. Evaluate for dev
+      tooling — must NOT weaken or bypass GitGuardian, scanner config
+      or any existing security protection. *3B final audit follow-up.*
 - Standing constraint (not a checkbox): **the required `ci` status check
   in `protect-main` must remain enabled** — do not remove it when
   editing branch protections or CI job names (a rename would orphan the
