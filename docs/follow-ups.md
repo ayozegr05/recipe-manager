@@ -128,6 +128,10 @@ and verified** — ticking a box requires code + tests, not intent.
 
 > Design decisions resolved in `docs/phase-3-plan.md` (audit-approved);
 > checkboxes below track **implementation** in the assigned subphase.
+>
+> **3B status:** independent final audit @ `5130f61` — **APPROVED
+> WITH FOLLOW-UPS** (no remaining blocking findings; the non-blocking
+> items registered by that audit are tagged *3B final audit* below).
 
 - [ ] Check `expiresAt` explicitly during refresh — do not rely solely on
       the MongoDB TTL index (TTL deletion is lazy, ~60 s granularity).
@@ -268,6 +272,34 @@ and verified** — ticking a box requires code + tests, not intent.
       liveness callback is checked immediately before each dispatch
       (`RequestExpiredError` when dead — covers `responseTimedOut`,
       `req.aborted` and `socket.destroyed`).*
+- [ ] **Response liveness checks after awaited ops in GET/PATCH
+      `/users/me` (3E)** — 3B gates every *mutation* on liveness, but
+      `res.json` writes after awaited reads are not re-checked: GET /me
+      (requireAuth + `User.findById`) and PATCH /me (`user.save()`
+      followed by the response write). A read can't corrupt data, but
+      a late write to a dead socket is wasted work and a noisy error —
+      verify and add an `alive()` guard before the response write.
+      *3B final audit follow-up.*
+- [ ] **Late-error logging isolation under production Express config
+      (3E)** — `expiration.test.ts` asserts stderr isolation on a test
+      app; verify the same guarantee under the production bootstrap
+      (pino-http wired, real destination, `NODE_ENV=production`) so no
+      late-error path can reach the framework default logger.
+      *3B final audit follow-up.*
+- [ ] **In-flight tracking vs HTTP pipelining (3E)** — `bootstrap.ts`
+      tracks in-flight requests with a `WeakSet` on the server
+      `'request'` event; a pipelined keep-alive request queued on the
+      same socket may not be represented. Review whether a per-socket
+      counter is more accurate (current behavior is safe regardless:
+      the idle bound only destroys sockets with nothing dispatched).
+      *3B final audit follow-up.*
+- [ ] **Stale "delegate to default handler" references (3E)** — the
+      error handler no longer delegates to the Express default handler
+      (post-headers → allowlisted log + socket destroy), but
+      `responseTimeout.ts`'s doc comment and `errors.test.ts`'s
+      "delegates to the Express default handler" test title/comments
+      still describe the old behavior. Sweep for accuracy.
+      *3B final audit follow-up.*
 
 ## Phase 4/5 — Recipes, search & pagination
 
@@ -460,6 +492,19 @@ and verified** — ticking a box requires code + tests, not intent.
       *Unblock when:* scheduled as its own phase after current work
       stabilizes; check RN 0.89 breaking changes and the vendored
       React Navigation in `expo-router` before starting.
+- [ ] **Expo patch drift: `expo@58.1.4`, `expo-router@58.1.1`,
+      `jest-expo@58.0.17`** — published 2026-12-16, mid-verification:
+      `expo-doctor` and `expo install --check` flag them as the first
+      failure on this tree (was 20/20 the previous run). Patch-level
+      only — review changelogs and apply in a separate small PR;
+      deliberately NOT applied during 3B (unrelated dependency
+      change). *3B final audit follow-up.*
+- [ ] **Evaluate local pre-commit secret scanning (`ggshield`)** —
+      the 3B GitGuardian incidents were test-fixture false positives
+      caught only at push time; a local `ggshield` pre-commit hook or
+      staged diff scan would surface them before CI. Evaluate for dev
+      tooling — must NOT weaken or bypass GitGuardian, scanner config
+      or any existing security protection. *3B final audit follow-up.*
 - Standing constraint (not a checkbox): **the required `ci` status check
   in `protect-main` must remain enabled** — do not remove it when
   editing branch protections or CI job names (a rename would orphan the
