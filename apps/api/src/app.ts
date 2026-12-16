@@ -8,6 +8,7 @@ import { createRateLimiter } from './core/middleware/rateLimit';
 import { responseTimeout } from './core/middleware/responseTimeout';
 import { createErrorHandler, notFoundHandler } from './core/errors';
 import { logger, serializeRequest } from './core/logger';
+import { toLogSafeError } from './core/logsafe';
 import { createAuthRouter } from './modules/auth/auth.routes';
 import { healthRouter } from './modules/health/health.routes';
 import { usersRouter } from './modules/users/users.routes';
@@ -56,8 +57,14 @@ export function createApp(options: AppOptions = {}): Express {
   app.use(helmet());
   app.use(corsMiddleware(config.CORS_ORIGINS));
   // serializers passed explicitly — pino-http builds its own serializer
-  // map and would ignore the logger-level one.
-  app.use(pinoHttp({ logger: httpLogger, serializers: { req: serializeRequest } }));
+  // map and would ignore the logger-level one. `err` gets the same
+  // allowlisted shape so framework-logged late errors can't leak either.
+  app.use(
+    pinoHttp({
+      logger: httpLogger,
+      serializers: { req: serializeRequest, err: toLogSafeError },
+    }),
+  );
   app.use(responseTimeout(responseTimeoutMs));
 
   // Dedicated strict body limit for auth — mounted before the general

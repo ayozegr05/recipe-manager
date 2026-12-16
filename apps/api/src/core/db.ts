@@ -1,7 +1,7 @@
 import os from 'node:os';
 import mongoose from 'mongoose';
 import { logger } from './logger';
-import { scrubText } from './logsafe';
+import { redactCredentials } from './logsafe';
 
 /**
  * MongoDB lifecycle (Phase 3A). The server bootstrap awaits
@@ -16,15 +16,8 @@ export class DatabaseConfigError extends Error {
   override name = 'DatabaseConfigError';
 }
 
-/**
- * Strips credential material from log/error text — delegates to the
- * shared scrubber (credential URIs of any scheme, Bearer/JWT/refresh
- * tokens and `key=value` secrets), which matches greedily up to the
- * last `@` so userinfo containing `@` is handled.
- */
-export function redactCredentials(text: string): string {
-  return scrubText(text);
-}
+/** Re-exported for startup tests — implementation lives in logsafe. */
+export { redactCredentials };
 
 /**
  * True when `err` is a *genuine database-unavailability* failure —

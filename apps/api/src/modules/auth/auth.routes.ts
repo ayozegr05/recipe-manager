@@ -1,4 +1,4 @@
-import { Router, type RequestHandler } from 'express';
+import { Router, type Request, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 import { loginRequestSchema, registerRequestSchema } from '@recipe-manager/shared';
 import { noStore } from '../../core/middleware/noStore';
@@ -16,12 +16,23 @@ export function createAuthRouter(authLimiter: RequestHandler): Router {
   const router = Router();
   router.use(noStore);
 
+  // A request whose processing deadline already fired (or whose socket
+  // is gone) must not start a mutation — see responseTimeout. Work
+  // already dispatched before that point completes normally.
+  // NOTE: `req.destroyed` is NOT a liveness check — Node destroys the
+  // IncomingMessage stream once the body is fully consumed, so it is
+  // true for every normal request. Use the socket + abort signal.
+  const expired = (req: Request, res: Response) =>
+    res.locals.responseTimedOut === true || req.aborted === true || req.socket.destroyed === true;
+
   router.post('/register', authLimiter, validateBody(registerRequestSchema), async (req, res) => {
+    if (expired(req, res)) return;
     const body = await register(req.body);
     res.status(201).json(body);
   });
 
   router.post('/login', authLimiter, validateBody(loginRequestSchema), async (req, res) => {
+    if (expired(req, res)) return;
     const body = await login(req.body);
     res.status(200).json(body);
   });

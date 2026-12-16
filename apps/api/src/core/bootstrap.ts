@@ -27,21 +27,25 @@ export interface BootstrapDeps {
 }
 
 /**
- * Bounded request lifecycle (plan §9, Phase 3B audit finding 3):
+ * Bounded request lifecycle (plan §9, Phase 3B audit finding 3,
+ * corrected in re-audit finding 2):
  *
- * - RECEPTION — `server.setTimeout(headersTimeout)`: any socket idle
- *   gap (no bytes either direction) longer than the headers budget is
- *   answered 408 and destroyed. This bounds stalled headers AND stalled
- *   bodies, which `server.headersTimeout`/`server.requestTimeout` alone
- *   do not reliably do on current Node — those properties are still set
- *   for runtimes that enforce them natively (408 on whole-request or
- *   header deadline), but the socket idle timeout is the mechanism
- *   verified by the security suite.
- * - PROCESSING + RESPONSE — the `responseTimeout` middleware in app.ts
- *   bounds everything after dispatch (body parsing included): it emits
- *   a single `503 RESPONSE_TIMEOUT`; a late handler write can't produce
- *   a second response. Work is NOT cancelled — handlers must tolerate
- *   late completion.
+ * - RECEPTION — `server.setTimeout(headersTimeout)` is an *inactivity*
+ *   bound that fires only while a socket has NO in-flight request:
+ *   incomplete header/body reception is terminated by destroying the
+ *   socket (a safe close — no response bytes are ever injected into a
+ *   stream that may already carry a partial response). `headersTimeout`
+ *   /`requestTimeout` properties are still set for runtimes that
+ *   enforce them natively.
+ * - PROCESSING + RESPONSE — once Node has emitted the request, the
+ *   socket is marked in-flight and the idle bound no longer applies;
+ *   the `responseTimeout` middleware (app.ts) owns the post-dispatch
+ *   deadline: a single 503 before headers are sent, or a safe socket
+ *   destroy if a partial response is already streaming. Work is NOT
+ *   cancelled — handlers must tolerate late completion.
+ * - IDLE KEEP-ALIVE — a completed request removes the in-flight mark;
+ *   a socket that then goes silent is reaped by the same idle bound
+ *   (and by keepAliveTimeout before that in production).
  */
 export const SERVER_HEADERS_TIMEOUT_MS = config.SERVER_HEADERS_TIMEOUT_MS;
 export const SERVER_REQUEST_TIMEOUT_MS = config.SERVER_REQUEST_TIMEOUT_MS;
@@ -53,16 +57,26 @@ export interface ServerTimeouts {
   requestTimeout?: number;
 }
 
-const REQUEST_TIMEOUT_RESPONSE =
-  'HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n';
-
 /** Applies the bounded request lifecycle to a listening HTTP server. */
 export function applyServerTimeouts(server: Server, t: ServerTimeouts = {}): void {
   server.headersTimeout = t.headersTimeout ?? SERVER_HEADERS_TIMEOUT_MS;
   server.requestTimeout = t.requestTimeout ?? SERVER_REQUEST_TIMEOUT_MS;
+
+  // In-flight tracking via public API: while a request is dispatched
+  // (headers parsed → response finished/closed) the socket belongs to
+  // the responseTimeout middleware, not to the idle bound.
+  const inflight = new WeakSet<object>();
+  server.on('request', (req, res) => {
+    const socket = req.socket;
+    inflight.add(socket);
+    const release = () => inflight.delete(socket);
+    res.once('finish', release);
+    res.once('close', release);
+  });
+
   server.setTimeout(server.headersTimeout, (socket) => {
-    socket.end(REQUEST_TIMEOUT_RESPONSE);
-    socket.destroy();
+    if (inflight.has(socket)) return; // active request — middleware owns it
+    socket.destroy(); // stalled reception or idle socket: safe close
   });
 }
 

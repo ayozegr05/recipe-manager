@@ -1,4 +1,5 @@
 import express from 'express';
+import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
@@ -11,11 +12,11 @@ import { applyServerTimeouts } from '../src/core/bootstrap';
 import { config } from '../src/core/config';
 import { User } from '../src/modules/users/user.model';
 
-// Reuses the literal already classified as a test credential by the
-// owner (GitGuardian incident #43328429).
+// Runtime-generated per run — fictitious literal fixtures get flagged
+// by secret scanners; generated values provably are not credentials.
 const validRegister = {
   email: 'ratelimit@test.com',
-  password: 'sup3r-secret-pass',
+  password: `t-${randomBytes(12).toString('base64url')}`,
   displayName: 'RL',
 };
 
@@ -146,56 +147,137 @@ function collect(socket: net.Socket, deadlineMs: number): Promise<string> {
   });
 }
 
-describe('bounded request lifecycle — real sockets (audit finding 3)', () => {
-  const newServer = (timeouts: Parameters<typeof applyServerTimeouts>[1]) => {
-    const server = http.createServer(createApp());
+describe('bounded request lifecycle — real sockets (audit finding 3 / re-audit finding 2)', () => {
+  /** Server wiring = the actual applyServerTimeouts + responseTimeout
+   * middleware used in production, around a controllable slow route. */
+  const newServer = (
+    timeouts: Parameters<typeof applyServerTimeouts>[1],
+    responseMs: number,
+    handler: express.RequestHandler,
+  ) => {
+    const app = express()
+      .use(responseTimeout(responseMs))
+      .get('/slow', handler)
+      .use((_req, res) => res.status(404).end());
+    const server = http.createServer(app);
     applyServerTimeouts(server, timeouts);
     return server;
   };
 
-  it('408 + close when request headers stall past the reception bound', async () => {
-    const server = newServer({ headersTimeout: 150 });
+  const listen = async (server: http.Server) => {
     await new Promise<void>((r) => server.listen(0, r));
-    const port = (server.address() as AddressInfo).port;
+    return (server.address() as AddressInfo).port;
+  };
+  const close = (server: http.Server) => new Promise<void>((r) => server.close(() => r()));
+
+  it('stalled request HEADERS → socket destroyed, no response injected', async () => {
+    const server = http.createServer(createApp());
+    applyServerTimeouts(server, { headersTimeout: 150 });
+    const port = await listen(server);
 
     const socket = net.connect(port, '127.0.0.1');
     socket.write('POST /api/v1/auth/login HTTP/1.1\r\nHost: x\r\n');
+    const t0 = Date.now();
     const out = await collect(socket, 4_000);
 
-    expect(out).toContain('408');
-    await new Promise<void>((r) => server.close(() => r()));
+    expect(Date.now() - t0).toBeLessThan(2_000); // bounded, not hung
+    expect(out).toBe(''); // no response bytes were ever injected
+    await close(server);
   });
 
-  it('408 + close when the body stalls past the reception bound', async () => {
-    const server = newServer({ headersTimeout: 150 });
-    await new Promise<void>((r) => server.listen(0, r));
-    const port = (server.address() as AddressInfo).port;
+  it('stalled request BODY → bounded by the response deadline, one response', async () => {
+    // Headers complete → request dispatched → the socket is in-flight,
+    // so the idle bound must NOT reap it. The post-dispatch deadline
+    // (responseTimeout middleware) owns the bound and answers once.
+    const server = http.createServer(createApp({ responseTimeoutMs: 300 }));
+    applyServerTimeouts(server, { headersTimeout: 150 });
+    const port = await listen(server);
 
     const socket = net.connect(port, '127.0.0.1');
     socket.write(
       'POST /api/v1/auth/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{"email":',
     );
-    const out = await collect(socket, 4_000);
+    const out = await collect(socket, 5_000);
 
-    expect(out).toContain('408');
-    await new Promise<void>((r) => server.close(() => r()));
+    expect(out.match(/HTTP\/1\.1 /g)?.length).toBe(1);
+    expect(out).toContain('503');
+    expect(out).toContain('RESPONSE_TIMEOUT');
+    await close(server);
   });
 
-  it('responseTimeout emits a single 503 when the handler overruns', async () => {
-    const mini = express()
-      .use(responseTimeout(80))
-      .get('/slow', (_req, res) => {
-        setTimeout(() => {
-          try {
-            res.json({ ok: true }); // late write — must not duplicate
-          } catch {
-            /* expected: headers already sent */
-          }
-        }, 400);
-      });
-    const res = await request(mini).get('/slow');
-    expect(res.status).toBe(503);
-    expect(res.body.error.code).toBe('RESPONSE_TIMEOUT');
+  it('in-flight processing is NOT reaped by the idle bound — handler completes normally', async () => {
+    // Socket idle bound 100ms < handler completion 250ms < responseTimeout 800ms.
+    const server = newServer({ headersTimeout: 100 }, 800, (_req, res) => {
+      setTimeout(() => res.json({ ok: true }), 250);
+    });
+    const port = await listen(server);
+
+    const socket = net.connect(port, '127.0.0.1');
+    socket.write('GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+    const out = await collect(socket, 5_000);
+
+    expect(out).toContain('200');
+    expect(out).toContain('"ok":true');
+    await close(server);
+  });
+
+  it('processing overrun → exactly ONE 503; late completion writes nothing', async () => {
+    const server = newServer({ headersTimeout: 5_000 }, 120, (_req, res) => {
+      setTimeout(() => {
+        try {
+          res.json({ late: true }); // fires after the deadline — cannot duplicate
+        } catch {
+          /* headers already sent — exactly the expected outcome */
+        }
+      }, 400);
+    });
+    const port = await listen(server);
+
+    const socket = net.connect(port, '127.0.0.1');
+    socket.write('GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+    const out = await collect(socket, 5_000);
+
+    expect(out.match(/HTTP\/1\.1 /g)?.length).toBe(1);
+    expect(out).toContain('503');
+    expect(out).toContain('RESPONSE_TIMEOUT');
+    expect(out).not.toContain('"late":true');
+    await close(server);
+  });
+
+  it('partial response → socket destroyed, never a second response in-stream', async () => {
+    const server = newServer({ headersTimeout: 5_000 }, 120, (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.write('partial-');
+      res.flushHeaders();
+      // stalls here — never completes
+    });
+    const port = await listen(server);
+
+    const socket = net.connect(port, '127.0.0.1');
+    socket.write('GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+    const out = await collect(socket, 5_000);
+
+    expect(out.match(/HTTP\/1\.1 /g)?.length).toBe(1); // exactly one response head
+    expect(out).toContain('200');
+    expect(out).toContain('partial-');
+    expect(out).not.toContain('503'); // nothing appended to the open stream
+    await close(server);
+  });
+
+  it('idle keep-alive socket → completes normally, reaped by keepAliveTimeout', async () => {
+    const server = newServer({ headersTimeout: 120 }, 5_000, (_req, res) => res.json({ ok: true }));
+    server.keepAliveTimeout = 150; // Node's own idle-connection bound
+    const port = await listen(server);
+
+    const socket = net.connect(port, '127.0.0.1');
+    socket.write('GET /slow HTTP/1.1\r\nHost: x\r\n\r\n'); // keep-alive
+    const out = await collect(socket, 5_000);
+
+    // The completed response is delivered intact; the now-idle socket is
+    // closed by the keep-alive bound, not by an injected error reply.
+    expect(out).toContain('200');
+    expect(out).toContain('"ok":true');
+    await close(server);
   });
 
   it('applies configured timeouts to the server', () => {

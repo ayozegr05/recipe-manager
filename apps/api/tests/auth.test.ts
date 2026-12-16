@@ -12,7 +12,11 @@ const secret = () => Buffer.from(config.JWT_SECRET!, 'base64url');
 let seq = 0;
 const nextEmail = () => `user${Date.now()}-${seq++}@example.com`;
 
-const register = (email = nextEmail(), password = 'sup3r-secret-pass', displayName = 'Chef') =>
+// Runtime-generated per run — a hardcoded credential literal (even a
+// fictitious one) is flagged by secret scanners; this provably isn't one.
+const TEST_PASSWORD = `t-${randomBytes(12).toString('base64url')}`;
+
+const register = (email = nextEmail(), password = TEST_PASSWORD, displayName = 'Chef') =>
   request(app).post('/api/v1/auth/register').send({ email, password, displayName });
 
 const login = (email: string, password: string) =>
@@ -88,10 +92,10 @@ describe('POST /api/v1/auth/register', () => {
   ])('rejects invalid input %o with 400 VALIDATION_ERROR', async (bad) => {
     const res = await request(app)
       .post('/api/v1/auth/register')
-      .send({ email: nextEmail(), password: 'sup3r-secret-pass', displayName: 'Chef', ...bad });
+      .send({ email: nextEmail(), password: TEST_PASSWORD, displayName: 'Chef', ...bad });
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('VALIDATION_ERROR');
-    expect(JSON.stringify(res.body)).not.toContain('sup3r-secret-pass');
+    expect(JSON.stringify(res.body)).not.toContain(TEST_PASSWORD);
   });
 });
 
@@ -99,7 +103,7 @@ describe('POST /api/v1/auth/login', () => {
   it('logs in and returns fresh tokens', async () => {
     const email = nextEmail();
     await register(email);
-    const res = await login(email.toUpperCase(), 'sup3r-secret-pass');
+    const res = await login(email.toUpperCase(), TEST_PASSWORD);
     expect(res.status).toBe(200);
     expect(res.headers['cache-control']).toBe('no-store');
     expect(res.body.user.email).toBe(email);
@@ -110,7 +114,7 @@ describe('POST /api/v1/auth/login', () => {
   it('returns identical INVALID_CREDENTIALS for unknown user and wrong password', async () => {
     const email = nextEmail();
     await register(email);
-    const unknown = await login(nextEmail(), 'sup3r-secret-pass');
+    const unknown = await login(nextEmail(), TEST_PASSWORD);
     const wrong = await login(email, 'wrong-password-1');
     expect(unknown.status).toBe(401);
     expect(wrong.status).toBe(401);
@@ -121,7 +125,7 @@ describe('POST /api/v1/auth/login', () => {
     const email = nextEmail();
     await register(email);
     await User.updateOne({ email }, { $set: { deletedAt: new Date() } });
-    const res = await login(email, 'sup3r-secret-pass');
+    const res = await login(email, TEST_PASSWORD);
     expect(res.status).toBe(401);
     expect(res.body.error.code).toBe('INVALID_CREDENTIALS');
   });
@@ -350,7 +354,7 @@ describe('HTTP security', () => {
       .send(
         JSON.stringify({
           email: nextEmail(),
-          password: 'sup3r-secret-pass',
+          password: TEST_PASSWORD,
           displayName: `Chef ${'x'.repeat(1_100_000)}`,
         }),
       );

@@ -1,100 +1,115 @@
 /**
- * Controlled diagnostic shape for log output (Phase 3B audit items A/2).
+ * Allowlisted diagnostic representation for log output (Phase 3B audit
+ * items A/2, hardened in re-audit finding 1).
  *
- * Two guarantees:
- *  1. No credential ever reaches a log line — every free-form string is
- *     scrubbed by `scrubText` (credential URIs, Bearer/JWT tokens,
- *     refresh-token `sid.secret` pairs and `key=value` secrets), and the
- *     scrub ALWAYS runs before truncation so a cut can't split a secret
- *     in a way that leaves fragments behind.
- *  2. Only an explicitly allowlisted diagnostic shape is emitted — never
- *     an arbitrary serialization of an untrusted object. For non-Error
- *     throws the object is described (kind + own key names) but its
- *     values are never serialized, which also makes circular references
- *     impossible to hit.
+ * Principle: NO untrusted free-form text is ever logged. Scrubbing
+ * arbitrary messages/stacks with regexes is insufficient — credentials
+ * hide inside quoted JSON, percent-encoded names and unlabelled text.
+ * Instead, errors are described by an explicitly allowlisted shape:
+ *
+ *   Error  → { name, category, code?, statusCode?, errno?, syscall?,
+ *              codeName?, signal?, type?, extraProps?: [keyNames],
+ *              cause?: <same shape, depth-capped> }
+ *   other  → { thrown: primitiveValue | {type, length} | {type, keys[]} }
+ *
+ * Messages, stacks, arbitrary property values and arbitrary object
+ * serializations are never emitted. `name`/`category` are class
+ * identifiers (developer/trusted), the scalar props are enumerated
+ * operational metadata, and cause chains are bounded (circular-safe).
  */
 
 const MAX_DEPTH = 5;
-const MAX_VALUE_LENGTH = 500;
-const MAX_EXTRA_KEYS = 10;
+const MAX_KEYS = 10;
 
-/**
- * Property names that may carry credentials or request payload — never
- * logged even in allowlisted shapes.
- */
+/** Property names that may carry credentials or request payload — never
+ * logged even as key names. */
 const SENSITIVE_KEYS =
   /pass|secret|token|authorization|cookie|credential|uri|body|apikey|api[-_]?key/i;
 
-/** Error own-properties that are demonstrably safe diagnostics. */
-const SAFE_ERROR_PROPS = new Set(['code', 'statusCode', 'errno', 'syscall', 'type']);
+/** Own enumerable Error props that are enumerated metadata (not text). */
+const SAFE_ERROR_PROPS = new Set([
+  'code',
+  'codeName',
+  'statusCode',
+  'errno',
+  'syscall',
+  'signal',
+  'type',
+]);
 
-const SECRET_PATTERNS: RegExp[] = [
-  // scheme://user:pass@ inside any URI (mongodb, postgres, amqp, ...)
-  // — password segment is greedy up to the LAST '@' so userinfo that
-  //   itself contains '@' (mongodb://admin:p@ss@host/db) is fully eaten.
-  /([a-z][a-z0-9+.-]*:\/\/)[^\s'"/:@]+:[^\s'"]*@/gi,
-  // Bearer <token>
-  /Bearer\s+[^\s'",;)]+/gi,
-  // JWT compact serialization (header.payload.signature)
-  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
-  // Opaque refresh token — {24-hex session id}.{secret}
-  /\b[0-9a-f]{24}\.[A-Za-z0-9_-]{16,}/g,
-  // password=hunter2 / token: abc / api_key=xyz (incl. query strings)
-  /\b((?:password|passwd|pwd|secret|token|api[-_]?key|apikey|authorization|credential|cookie|session|refresh|signature|access[_-]?token|refresh[_-]?token)\s*[=:]\s*['"]?)[^\s'",;}&]+/gi,
-];
-
-/** Strips credential material from arbitrary free-form text. */
-export function scrubText(text: string): string {
-  let out = text;
-  for (const pattern of SECRET_PATTERNS) {
-    out = out.replace(pattern, (_match, p1?: string) => {
-      if (typeof p1 === 'string') {
-        if (p1.endsWith('://')) return `${p1}<redacted>@`; // keep scheme, drop userinfo
-        if (/[:=]\s*['"]?$/.test(p1)) return `${p1}<redacted>`; // keep key=
-      }
-      return '<redacted>';
-    });
+/** Coarse error family — a trusted classifier, not free text. */
+function errorCategory(err: Error): string {
+  const name = typeof err?.name === 'string' ? err.name : '';
+  if (name === 'AppError') return 'app';
+  if (
+    name.startsWith('Mongo') ||
+    name === 'MongooseError' ||
+    name === 'ValidationError' ||
+    name === 'CastError'
+  ) {
+    return 'mongo';
   }
-  return out;
+  if (typeof (err as { type?: unknown }).type === 'string') return 'client';
+  return 'unexpected';
 }
 
-/** Redact FIRST, then bound — a truncation must never split a secret. */
-const clip = (s: string, max = MAX_VALUE_LENGTH) => (s.length > max ? `${s.slice(0, max)}…` : s);
+const SAFE_SCALAR = (v: unknown) =>
+  typeof v === 'string' && v.length <= 64
+    ? v
+    : typeof v === 'number' || typeof v === 'boolean'
+      ? v
+      : undefined;
 
 /**
- * Converts any thrown value into an allowlisted diagnostic shape.
- * Error → {name, message, stack, safeScalarProps, extraProps[], cause}.
- * Non-Error → {thrown: scrubbedString} for primitives, or
- * {thrown:{type,keys[]}} for objects (values are never serialized).
+ * Structural Error check — covers real Errors AND cross-realm Error
+ * objects (Jest VM, workers) plus error-like thrown objects
+ * ({name,message,stack} or {type,message,stack}), which get the same
+ * allowlisted treatment instead of an opaque object dump.
+ */
+const isErrorLike = (v: unknown): v is Error & Record<string, unknown> =>
+  typeof v === 'object' &&
+  v !== null &&
+  (typeof (v as { name?: unknown }).name === 'string' ||
+    (typeof (v as { message?: unknown }).message === 'string' &&
+      typeof (v as { stack?: unknown }).stack === 'string'));
+
+/**
+ * Converts any thrown value into the allowlisted diagnostic shape.
+ * No message, stack or property VALUE is ever emitted — only error
+ * identity, category, enumerated codes and surviving key names.
  */
 export function toLogSafeError(err: unknown, depth = 0): Record<string, unknown> {
-  if (err instanceof Error) {
+  if (err instanceof Error || isErrorLike(err)) {
+    const rec = err as unknown as Record<string, unknown>;
     const shape: Record<string, unknown> = {
-      name: err.name,
-      message: clip(scrubText(err.message)),
+      name:
+        typeof rec.name === 'string' ? rec.name : typeof rec.type === 'string' ? rec.type : 'Error',
+      category: errorCategory(err as Error),
     };
-    if (err.stack) shape.stack = clip(scrubText(err.stack));
-
     const extraProps: string[] = [];
-    for (const [key, value] of Object.entries(err)) {
+    for (const [key, value] of Object.entries(rec)) {
       if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
       if (SENSITIVE_KEYS.test(key)) continue;
       if (SAFE_ERROR_PROPS.has(key)) {
-        shape[key] = clip(scrubText(String(value)), 100);
-      } else if (extraProps.length < MAX_EXTRA_KEYS) {
+        const scalar = SAFE_SCALAR(value);
+        if (scalar !== undefined) shape[key] = scalar;
+      } else if (extraProps.length < MAX_KEYS) {
         // Property existence is useful; property values are untrusted.
         extraProps.push(key);
       }
     }
     if (extraProps.length) shape.extraProps = extraProps;
 
-    if (err.cause !== undefined) {
-      shape.cause = depth < MAX_DEPTH ? toLogSafeError(err.cause, depth + 1) : '<depth-capped>';
+    if (rec.cause !== undefined) {
+      shape.cause = depth < MAX_DEPTH ? toLogSafeError(rec.cause, depth + 1) : '<depth-capped>';
     }
     return shape;
   }
 
-  if (typeof err === 'string') return { thrown: clip(scrubText(err)) };
+  if (typeof err === 'string') {
+    // A thrown string is pure untrusted text — log only its shape.
+    return { thrown: { type: 'string', length: err.length } };
+  }
   if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') {
     return { thrown: String(err) };
   }
@@ -103,7 +118,7 @@ export function toLogSafeError(err: unknown, depth = 0): Record<string, unknown>
 
   // Object/array throw — describe structure only; values are untrusted.
   const allKeys = Object.keys(err as object);
-  const keys = allKeys.filter((k) => !SENSITIVE_KEYS.test(k)).slice(0, MAX_EXTRA_KEYS);
+  const keys = allKeys.filter((k) => !SENSITIVE_KEYS.test(k)).slice(0, MAX_KEYS);
   const hidden = allKeys.length - keys.length;
   return {
     thrown: {
@@ -112,4 +127,19 @@ export function toLogSafeError(err: unknown, depth = 0): Record<string, unknown>
       ...(hidden > 0 ? { omitted: hidden } : {}),
     },
   };
+}
+
+// --- Connection-string scrubbing (kept for driver error sanitization) --------
+
+const URI_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^\s'"/:@]+:[^\s'"]*@/gi;
+
+/**
+ * Strips `scheme://user:pass@` credentials from a URI-bearing string —
+ * greedy to the LAST '@' so userinfo containing '@' is fully eaten.
+ * Used by `sanitizeMongoError` for driver messages that echo the
+ * connection string; NOT used for general error text (see the
+ * allowlisted shape above).
+ */
+export function redactCredentials(text: string): string {
+  return text.replace(URI_CREDENTIALS, '$1<redacted>@');
 }

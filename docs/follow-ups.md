@@ -159,12 +159,24 @@ and verified** — ticking a box requires code + tests, not intent.
       (`res.json()`/`res.text()`) is not bounded. When the shared
       authenticated client lands, ensure the timeout covers the whole
       request lifecycle including body consumption. *Server side (3B,
-      corrected after re-audit): socket inactivity bound
-      (`server.setTimeout`, 408 + close) covers stalled headers and
-      bodies — Node's `headersTimeout`/`requestTimeout` properties alone
-      do not enforce reception deadlines on current Node; the
-      `responseTimeout` middleware covers processing + response with a
-      single 503. Client lifecycle bound pending in 3D.*
+      corrected after re-audit finding 2 - never inject a second
+      response): socket inactivity bound (`server.setTimeout`, armed
+      only while NO request is in-flight - WeakSet tracking on the
+      server 'request' event) safely DESTROYS sockets stuck in header
+      reception; an incomplete-body request is in-flight, so the
+      `responseTimeout` middleware owns it and emits a single
+      `503 RESPONSE_TIMEOUT` (then ends the socket gracefully -
+      `res 'finish'` is deferred while the request stream is
+      unconsumed). A partially transmitted response is terminated by
+      destroying the socket - a second response is never injected.
+      Idle keep-alive connections are reaped by Node's
+      `keepAliveTimeout`. Work already dispatched when a deadline
+      fires is not cancelled (outcome uncertain, documented) -
+      mutation routes skip not-yet-started work via
+      `res.locals.responseTimedOut`/`req.aborted`. Native
+      `headersTimeout`/`requestTimeout` properties are still set for
+      runtimes that enforce them. Client lifecycle bound pending in
+      3D.*
 - [ ] **Review cancellation and timeout semantics** when implementing the
       shared authenticated HTTP client: per-endpoint-class timeouts,
       AbortController composition, and interaction with the token
@@ -180,16 +192,23 @@ and verified** — ticking a box requires code + tests, not intent.
       exposure through error messages, custom properties, request bodies
       and nested `cause` chains.
       *Implemented in 3B (pulled forward from 3E per audit item 5A,
-      hardened after re-audit finding 2): `core/logsafe.ts` produces an
-      explicitly allowlisted diagnostic shape — `name`, scrubbed
-      `message`/`stack`, allowlisted scalar props (`code`, `errno`, …),
-      surviving property names only (values never logged), bounded
-      `cause` chains with depth cap (circular-safe). `scrubText` strips
-      credential URIs, Bearer/JWT/refresh tokens and `key=value` secrets
-      BEFORE truncation. Non-Error objects are described by key names —
-      never value-serialized. Request URL/query scrubbed via the
-      pino-http request serializer. Asserted by `redaction.test.ts`
-      including synthetic canaries over real HTTP request/error paths.*
+      hardened after re-audit finding 1): `core/logsafe.ts` produces an
+      explicitly allowlisted diagnostic shape — `name`, `category`
+      (app/mongo/client/unexpected), enumerated scalar props (`code`,
+      `errno`, `statusCode`, …), surviving property names only, and
+      bounded `cause` chains (depth cap, circular-safe). NO message,
+      stack or property VALUE is ever emitted — scrubbing regexes were
+      dropped entirely because credentials evade them inside quoted
+      JSON and unlabelled text. Non-Error throws serialize structure
+      only (`{type, length}` / key names). Structural Error-likes
+      (cross-realm) get the same shape. `redactCredentials` remains
+      solely for driver messages echoing `scheme://user:pass@` URIs
+      (sanitizeMongoError). pino-http uses an explicitly selected
+      request shape (`id`, `method`, `path` — query strings are NEVER
+      logged — `remoteAddress`, allowlisted transport headers) plus the
+      same err serializer, so framework-logged late errors can't leak
+      either. Asserted by `redaction.test.ts` using runtime-generated
+      canaries over real HTTP request/error paths.*
 - [ ] **Regression tests for unexpected HTTP 500**: cover the
       non-`AppError` path end to end — no internal leak in the response,
       stable error contract, exactly-once logging. *Assigned 3E.*
@@ -225,7 +244,14 @@ and verified** — ticking a box requires code + tests, not intent.
       (`tokenHash` in the filter), so a logout racing a rotation can only
       land on the still-current family member; a post-grace-window
       stale token presentation is `reuse_detected` → family revocation.
-      No token material may cross between concurrent requests.*
+      No token material may cross between concurrent requests.
+      Interplay with the 3B response deadline: a rotation/logout write
+      that is already dispatched when `responseTimeout` fires has an
+      UNCERTAIN outcome (client sees 503 either way) — the atomic
+      `findOneAndUpdate` design bounds this: either the guarded write
+      landed (family advanced/revoked) or it did not; no partial state
+      is possible. Not-yet-started work is skipped via
+      `res.locals.responseTimedOut` before the mutation begins.*
 
 ## Phase 4/5 — Recipes, search & pagination
 

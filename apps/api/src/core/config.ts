@@ -82,11 +82,12 @@ export const envSchema = z.object({
   TRUST_PROXY: blankIsUnset(trustProxySchema),
   /** Auth-endpoint limiter ceiling per 15 min per IP (plan §8: 10). */
   AUTH_RATE_LIMIT_MAX: blankIsUnset(z.coerce.number().int().min(1).max(100_000).default(10)),
-  /** Deadline to receive complete request headers — Node responds 408. */
+  /** Socket inactivity bound while no request is in-flight — reaps stalled
+   * reception and idle sockets via a safe close (see applyServerTimeouts). */
   SERVER_HEADERS_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(15_000)),
-  /** Deadline to receive the complete request (headers + body) — 408. */
+  /** Native whole-request deadline on runtimes that enforce it. */
   SERVER_REQUEST_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(30_000)),
-  /** Deadline for response production once a request was received — 503. */
+  /** Deadline for response production once a request is dispatched — 503. */
   SERVER_RESPONSE_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(30_000)),
 });
 

@@ -1,33 +1,36 @@
-import { pino, stdSerializers, type LoggerOptions } from 'pino';
+import type { IncomingMessage } from 'node:http';
+import { pino, type LoggerOptions } from 'pino';
 import { config } from './config';
-import { scrubText } from './logsafe';
 
-const SENSITIVE_QUERY_KEY =
-  /pass|secret|token|authorization|cookie|credential|apikey|api[-_]?key|sig|session|refresh/i;
+const SAFE_REQUEST_HEADERS = new Set(['content-type', 'content-length', 'host']);
 
 /**
- * pino-http serializes req with stdSerializers.req — url/query can carry
- * credentials supplied in the query string (?token=…), so both are
- * scrubbed: query values under sensitive keys are masked outright and
- * everything else passes through the generic secret scrubber.
- * Exported so pino-http receives it as its request serializer (the
- * framework wraps it — the logger-level copy alone never runs).
+ * Explicitly selected request metadata — NOT the full serialized
+ * request (Phase 3B re-audit finding 1). Emitted per request by
+ * pino-http:
+ *   { id, method, path, httpVersion, remoteAddress, remotePort,
+ *     headers: {content-type?, content-length?, host?} }
+ *
+ * The URL is cut at '?' — query strings are NEVER logged (they can
+ * carry credentials). Headers are a fixed allowlist of transport
+ * metadata; nothing else (auth, cookies, UA, referer) is emitted.
+ * Assigned to pino-http as `serializers.req` — see app.ts.
  */
-export function serializeRequest(req: Parameters<typeof stdSerializers.req>[0]) {
-  const serialized = stdSerializers.req(req) as unknown as Record<string, unknown>;
-  if (typeof serialized.url === 'string') serialized.url = scrubText(serialized.url);
-  const q = serialized.query;
-  if (typeof q === 'string') {
-    serialized.query = scrubText(q);
-  } else if (q && typeof q === 'object') {
-    serialized.query = Object.fromEntries(
-      Object.entries(q as Record<string, unknown>).map(([k, v]) => [
-        k,
-        SENSITIVE_QUERY_KEY.test(k) ? '<redacted>' : scrubText(String(v)),
-      ]),
-    );
+export function serializeRequest(req: IncomingMessage & { id?: unknown }) {
+  const url = typeof req.url === 'string' ? req.url : '';
+  const headers: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(req.headers ?? {})) {
+    if (SAFE_REQUEST_HEADERS.has(k)) headers[k] = v;
   }
-  return serialized;
+  return {
+    id: req.id,
+    method: req.method,
+    path: url.split('?')[0],
+    httpVersion: req.httpVersion,
+    remoteAddress: req.socket?.remoteAddress,
+    remotePort: req.socket?.remotePort,
+    headers,
+  };
 }
 
 /**

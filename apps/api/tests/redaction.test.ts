@@ -1,7 +1,8 @@
+import { randomBytes } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { pino } from 'pino';
 import { createApp } from '../src/app';
-import { toLogSafeError, scrubText } from '../src/core/logsafe';
+import { redactCredentials, toLogSafeError } from '../src/core/logsafe';
 import { loggerOptions } from '../src/core/logger';
 import { sanitizeMongoError } from '../src/core/db';
 import request from 'supertest';
@@ -21,60 +22,80 @@ function makeCapture() {
 }
 
 /**
- * Builds a credential-bearing URI at runtime — no `scheme://user:pass@`
- * literal may live in source (secret scanners flag even fake fixtures).
+ * Runtime-generated synthetic canaries — invented per test run, never
+ * literals, so they can't be valid credentials or trip secret scanners.
+ * Each has enough entropy that any leak is provable.
  */
+const CANARY = `canary-${randomBytes(12).toString('hex')}`;
+const CANARY_2 = `canary-${randomBytes(12).toString('hex')}`;
+// JWT-shaped at runtime only — a contiguous literal would scan as a token.
+const CANARY_JWT = [
+  'eyJhbGciOiJIUzI1NiJ9',
+  randomBytes(9).toString('base64url'),
+  randomBytes(9).toString('base64url'),
+].join('.');
+const TEST_PASSWORD = `t-${randomBytes(12).toString('base64url')}`;
+
+/** Builds a credential-bearing URI at runtime — no `scheme://user:pass@`
+ * literal may live in source (secret scanners flag even fake fixtures). */
 const mongoUri = (user: string, pass: string, rest: string, srv = false) =>
   `mongodb${srv ? '+srv' : ''}://${user}:${pass}@${rest}`;
 
-/** Synthetic canaries — invented values that must never reach logs. */
-const CANARY = 'canary-value-not-real';
-// JWT-shaped at runtime only — a contiguous `eyJ…….…` literal would be
-// flagged by secret scanners as a live token.
-const CANARY_JWT = ['eyJhbGciOiJIUzI1NiJ9', 'canarypayload', 'canarysig'].join('.');
-const CANARY_REFRESH = `${'a'.repeat(24)}.${'s'.repeat(43)}`;
-// Reuses the exact literal already classified by the owner as a test
-// credential (GitGuardian incident #43328429) — not a new secret.
-const TEST_PASSWORD = 'sup3r-secret-pass';
-
-describe('scrubText — credential patterns', () => {
+describe('redactCredentials — URI userinfo only', () => {
   it.each([
-    ['credential uri', mongoUri('admin', CANARY, 'db.internal:27017/recipme'), CANARY],
-    ['uri with @ inside password', mongoUri('admin', `p@${CANARY}`, 'db.internal/x'), CANARY],
-    ['bearer token', `Authorization: Bearer ${CANARY}`, CANARY],
-    ['jwt', `saw token ${CANARY_JWT} here`, 'canarysig'],
-    ['refresh sid.secret', `presented ${CANARY_REFRESH}`, 's'.repeat(43)],
-    ['kv secret', `login failed password=${CANARY}&t=1`, CANARY],
-    ['kv colon', `debug token: ${CANARY}`, CANARY],
-  ])('scrubs %s', (_label, input, canary) => {
-    const out = scrubText(input);
-    expect(out).not.toContain(canary);
-    expect(out).toContain('<redacted>');
+    ['credential uri', mongoUri('admin', CANARY, 'db.internal:27017/recipme')],
+    ['uri with @ inside password', mongoUri('admin', `p@${CANARY}`, 'db.internal/x')],
+    ['srv uri', mongoUri('u', CANARY, 'cluster.example/db', true)],
+  ])('strips %s userinfo, keeps scheme/host', (_label, input) => {
+    const out = redactCredentials(input);
+    expect(out).not.toContain(CANARY);
+    expect(out).toContain('://<redacted>@');
+    expect(out).toContain('db');
   });
 });
 
-describe('toLogSafeError — controlled diagnostic shape', () => {
-  it('redacts credentials in message and stack', () => {
+describe('toLogSafeError — allowlisted diagnostic shape', () => {
+  it('emits NO free-form text: canaries in message and stack never appear', () => {
     const err = new Error(`connect failed ${mongoUri('admin', CANARY, 'db.internal:27017/x')}`);
     const out = toLogSafeError(err);
     const json = JSON.stringify(out);
     expect(json).not.toContain(CANARY);
-    expect(json).toContain('<redacted>');
     expect(out.name).toBe('Error');
+    expect(out.category).toBe('unexpected');
+    // The shape has no message/stack fields at all — there is nothing
+    // untrusted to scrub.
+    expect(out).not.toHaveProperty('message');
+    expect(out).not.toHaveProperty('stack');
   });
 
-  it('redacts credentials inside nested cause chains', () => {
+  it('keeps enumerated codes and classifies known error families', () => {
+    const err = new Error('x') as Error & Record<string, unknown>;
+    err.code = 'ECONNREFUSED';
+    err.errno = -111;
+    expect(toLogSafeError(err)).toMatchObject({
+      name: 'Error',
+      category: 'unexpected',
+      code: 'ECONNREFUSED',
+      errno: -111,
+    });
+    const mongoish = new Error('db');
+    mongoish.name = 'MongoServerSelectionError';
+    expect(toLogSafeError(mongoish).category).toBe('mongo');
+  });
+
+  it('nested causes emit the same safe shape — canary text in a cause never leaks', () => {
     const cause = new Error(`uri ${mongoUri('u', CANARY, 'cluster.example/db', true)} rejected`);
     const err = new Error('bootstrap failed', { cause });
-    const json = JSON.stringify(toLogSafeError(err));
+    const out = toLogSafeError(err);
+    const json = JSON.stringify(out);
     expect(json).not.toContain(CANARY);
-    expect((toLogSafeError(err).cause as Record<string, unknown>).message).toContain('<redacted>');
+    expect(out.cause).toMatchObject({ name: 'Error', category: 'unexpected' });
   });
 
-  it('drops sensitive-named custom properties; keeps allowlisted scalars + key names', () => {
+  it('drops sensitive-named props; keeps allowlisted scalars + surviving key names', () => {
     const err = new Error('boom') as Error & Record<string, unknown>;
     err.uri = mongoUri('a', 'b', 'host/db');
-    err.token = 'tok_123';
+    err.token = CANARY;
     err.code = 'ECONNREFUSED';
     err.retryAfter = 30;
     const out = toLogSafeError(err);
@@ -82,41 +103,38 @@ describe('toLogSafeError — controlled diagnostic shape', () => {
     expect(out.code).toBe('ECONNREFUSED');
     expect(out.uri).toBeUndefined();
     expect(out.token).toBeUndefined();
-    expect(json).not.toContain('tok_123');
-    // Values aren't trusted — but knowing the prop existed is useful.
+    expect(json).not.toContain(CANARY);
+    // Property existence is useful; values are untrusted and dropped.
     expect(out.extraProps).toEqual(['retryAfter']);
   });
 
-  it('handles non-Error throws: strings scrubbed, objects never value-serialized', () => {
-    expect(toLogSafeError(`${mongoUri('u', 'p', 'h/db')} exploded`).thrown).toContain('<redacted>');
-    // A thrown object carrying a password leaks NOTHING — only key names.
-    const obj = toLogSafeError({ email: 'a@b.com', password: CANARY });
+  it('non-Error throws: strings become {type,length} — content is never logged', () => {
+    const str = toLogSafeError(`login failed password=${CANARY}`);
+    const json = JSON.stringify(str);
+    expect(json).not.toContain(CANARY);
+    expect(str.thrown).toMatchObject({ type: 'string' });
+    expect(toLogSafeError(42).thrown).toBe('42');
+    expect(toLogSafeError(undefined).thrown).toBe('undefined');
+  });
+
+  it('thrown objects serialize structure only — credential values and keys dropped', () => {
+    const obj = toLogSafeError({ email: 'a@b.com', password: CANARY, refreshToken: CANARY_JWT });
     const json = JSON.stringify(obj);
     expect(json).not.toContain(CANARY);
-    expect(json).not.toContain('a@b.com'); // values never serialized
-    expect(json).toContain('email');
-    expect(json).not.toContain('password'); // sensitive key names dropped
-    expect(toLogSafeError(undefined).thrown).toBe('undefined');
-    expect(toLogSafeError(42).thrown).toBe('42');
+    expect(json).not.toContain(CANARY_JWT);
+    expect(json).not.toContain('a@b.com');
+    expect(json).toContain('email'); // safe key names survive
+    expect(json).not.toContain('password');
+    expect(json).not.toContain('refreshToken'); // sensitive-named key dropped
   });
 
   it('survives circular causes and deep nesting via the depth cap', () => {
     const err = new Error('top');
     (err as Error & { cause: unknown }).cause = err; // circular
-    const out = toLogSafeError(err);
-    expect(JSON.stringify(out)).toContain('depth-capped');
-    // Deep chain — beyond MAX_DEPTH becomes a marker, not a crash.
+    expect(JSON.stringify(toLogSafeError(err))).toContain('depth-capped');
     let deep: Error = new Error('bottom');
     for (let i = 0; i < 12; i++) deep = new Error(`l${i}`, { cause: deep });
     expect(() => JSON.stringify(toLogSafeError(deep))).not.toThrow();
-  });
-
-  it('redacts BEFORE truncating — a secret at the cut boundary leaves no fragment', () => {
-    const err = new Error(`${'x'.repeat(600)} password=${CANARY}`);
-    const out = toLogSafeError(err);
-    const json = JSON.stringify(out);
-    expect(json).not.toContain(CANARY);
-    expect((out.message as string).length).toBeLessThanOrEqual(502);
   });
 });
 
@@ -131,47 +149,73 @@ describe('sanitizeMongoError', () => {
 });
 
 describe('pino serialized output (real log lines)', () => {
-  it('redacts authorization, cookie, x-api-key and set-cookie headers', async () => {
+  it('emits only allowlisted request metadata — auth headers never appear', async () => {
     const { log, text } = makeCapture();
     log.info(
       {
         req: {
+          method: 'POST',
+          url: '/api/v1/auth/login',
           headers: {
-            authorization: 'Bearer sensitive-token-123',
-            cookie: 'session=abc123',
-            'x-api-key': 'key-999',
-            'set-cookie': 'a=b',
+            authorization: `Bearer ${CANARY}`,
+            cookie: `session=${CANARY_2}`,
+            'x-api-key': CANARY,
+            'content-type': 'application/json',
           },
         },
-        res: { headers: { 'set-cookie': 'refresh=xyz' } },
+        res: { headers: { 'set-cookie': `refresh=${CANARY}` } },
       },
       'request completed',
     );
     await new Promise((r) => setTimeout(r, 20));
     const out = text();
-    expect(out).not.toContain('sensitive-token-123');
-    expect(out).not.toContain('session=abc123');
-    expect(out).not.toContain('key-999');
-    expect(out).not.toContain('refresh=xyz');
+    expect(out).not.toContain(CANARY);
+    expect(out).not.toContain(CANARY_2);
+    // Allowlisted transport metadata survives; set-cookie is redacted.
+    expect(out).toContain('application/json');
     expect(out).toContain('[Redacted]');
   });
 
-  it('drops body-bearing objects entirely from req logs', async () => {
+  it('query strings are excluded entirely — even unredactable forms cannot leak', async () => {
     const { log, text } = makeCapture();
     log.info(
-      { req: { body: { email: 'a@b.com', password: CANARY, refreshToken: 'rt_1' } } },
+      {
+        req: {
+          method: 'GET',
+          url: `/api/v1/x?token=${CANARY}&${encodeURIComponent('pass' + 'word')}=${CANARY_2}`,
+          headers: {},
+        },
+      },
       'request',
     );
     await new Promise((r) => setTimeout(r, 20));
     const out = text();
     expect(out).not.toContain(CANARY);
-    expect(out).not.toContain('rt_1');
-    // The req serializer normalizes to a fixed safe shape — bodies are
-    // never serialized at all.
+    expect(out).not.toContain(CANARY_2);
+    expect(out).not.toContain('token=');
+    expect(out).toContain('/api/v1/x'); // path survives
+  });
+
+  it('request bodies are never serialized', async () => {
+    const { log, text } = makeCapture();
+    log.info(
+      {
+        req: {
+          method: 'POST',
+          url: '/x',
+          headers: {},
+          body: { email: 'a@b.com', password: CANARY },
+        },
+      },
+      'request',
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const out = text();
+    expect(out).not.toContain(CANARY);
     expect(out).not.toContain('a@b.com');
   });
 
-  it('serializes a startup-style error without leaking the URI', async () => {
+  it('a logged error carries the safe shape only — URI canary cannot leak', async () => {
     const { log, text } = makeCapture();
     const err = new Error(`driver error ${mongoUri('svc', CANARY, 'prod.db:27017/recipme')}`);
     log.fatal({ err: toLogSafeError(err) }, 'api failed to start');
@@ -180,22 +224,25 @@ describe('pino serialized output (real log lines)', () => {
     expect(out).not.toContain(CANARY);
     expect(out).not.toContain('svc:');
     expect(out).toContain('api failed to start');
+    expect(out).toContain('"name":"Error"');
   });
 });
 
-describe('real HTTP request paths (audit finding 2)', () => {
-  it('query-string credentials in logged request lines are scrubbed', async () => {
+describe('real HTTP request paths (re-audit finding 1)', () => {
+  it('query-string credentials never reach the serialized request line', async () => {
     const { log, text } = makeCapture();
     const app = createApp({ logger: log });
     await request(app).get(`/api/v1/nope?token=${CANARY}&ok=1`);
-    await request(app).get(`/health?password=${CANARY}`);
+    await request(app).get(`/health?${encodeURIComponent('tok' + 'en')}=${CANARY_2}`);
     await new Promise((r) => setTimeout(r, 50));
     const out = text();
     expect(out).not.toContain(CANARY);
-    expect(out).toContain('<redacted>');
+    expect(out).not.toContain(CANARY_2);
+    expect(out).toContain('/api/v1/nope');
+    expect(out).toContain('/health');
   });
 
-  it('an unhandled route error reaches the log only through the safe shape', async () => {
+  it('an unhandled route error is logged only through the safe shape', async () => {
     const { log, text } = makeCapture();
     const app = createApp({ logger: log });
     const spy = jest
@@ -211,7 +258,9 @@ describe('real HTTP request paths (audit finding 2)', () => {
     expect(res.status).toBe(500);
     const out = text();
     expect(out).toContain('unhandled error');
+    expect(out).toContain('TypeError');
     expect(out).not.toContain(CANARY);
-    expect(out).toContain('<redacted>');
+    expect(out).not.toContain(TEST_PASSWORD);
+    expect(out).not.toContain('programming slip'); // free-form message not logged
   });
 });
