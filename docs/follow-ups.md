@@ -132,26 +132,52 @@ and verified** — ticking a box requires code + tests, not intent.
 > **3B status:** independent final audit @ `5130f61` — **APPROVED
 > WITH FOLLOW-UPS** (no remaining blocking findings; the non-blocking
 > items registered by that audit are tagged *3B final audit* below).
+>
+> **3C status (design):** rev-4 design independently approved by both
+> auditors (ChatGPT + Codex APPROVE WITH FOLLOW-UPS) — atomic rotation
+> CAS, db-side expiry/grace, bounded classifier → 503 fallback,
+> `$currentDate` revocations, backend session endpoints.
+>
+> **3C status (implementation):** PR #26 @ `a1aa41b` — both independent
+> audits reconciled to **APPROVE WITH FOLLOW-UPS** (no P0/P1 or
+> merge-blocking findings; 747 tests + 23 experiment checks + 13
+> compiled-API smoke checks independently re-verified). Non-blocking
+> audit follow-ups landed in the test-closure commit: deterministic
+> regression tests for the audit's verified interleavings (ordered
+> refresh↔logout↔DELETE races, concurrent replay revocations, evidence
+> changes between bounded classifier attempts, liveness loss before
+> retry/compensation, post-commit response timeout, db-failure vs
+> programming-error mapping, request-path credential canaries) and
+> the stale lifecycle-documentation corrections.
 
-- [ ] Check `expiresAt` explicitly during refresh — do not rely solely on
-      the MongoDB TTL index (TTL deletion is lazy, ~60 s granularity).
-      *Design resolved (plan §5.2–5.3): idle + absolute expiry enforced
-      inside the atomic update filter and in `requireAuth`. `requireAuth`
-      side implemented in 3B; atomic refresh-side filter pending in 3C.*
+- [x] ~~Check `expiresAt` explicitly during refresh — do not rely solely on
+      the MongoDB TTL index (TTL deletion is lazy, ~60 s granularity).~~
+      *Implemented in 3C: idle AND absolute deadlines are evaluated
+      db-side (`$expr`/`$$NOW`) inside the atomic rotation filter;
+      `requireAuth` re-checks both on every request (3B). TTL index
+      remains cleanup-only.*
 - [x] ~~Reconcile immediate account deactivation with the remaining
       access-token lifetime~~ — *design superseded: audit-revised D-C
       requires live session + user checks on every authenticated
       request, closing the ≤15 min window entirely. Implemented in 3B
-      (`requireAuth` live Session + User checks); deletion-during-refresh
-      compensating revocation still pending in 3C.*
-- [ ] Document the limitations of the bounded `previousHashes` history
-      (tokens older than the retained 10 rotations are unrecognizable).
-      *Documented in plan §5.5; keep accurate when implementing 3C.*
+      (`requireAuth` live Session + User checks) + 3C (post-commit live-user
+      check with compensating family revocation, `user_deleted` marker —
+      gated on liveness like every other write; a skipped compensation
+      leaves the family unmarked but unusable, see the residual entry).*
+- [x] ~~Document the limitations of the bounded `previousHashes` history
+      (tokens older than the retained 10 rotations are unrecognizable).~~
+      *Implemented in 3C: the bound is mechanical — `$slice: -10` inside
+      the rotation pipeline (the schema validator does not run on
+      pipeline writes). Evicted tokens are unrecognized → 401 with zero
+      mutation; regression-covered across 12 chained rotations.*
 - [ ] Handle **lost responses during rotation** — *design resolved:
       option (c) forced re-login; the API never returns an active
       refresh token to a stale-token presenter (no recovery endpoint,
       no token in 409/401 bodies). Client retry bounded per plan §6.2.
-      Implementation in 3C/3D.*
+      Backend implemented in 3C (409 in-grace / 401+revocation ≥30 s —
+      never token material to a stale presenter). **Client side stays
+      open for 3D**: single-flight refresh, stored-credential rotation
+      and recovery UX.*
 - [x] ~~**Handle already-aborted external AbortSignals** in `fetchHealth`~~
       — implemented in Phase 2A (final review): the signal is checked
       before the request is issued, `fetch` is never invoked with an
@@ -181,7 +207,8 @@ and verified** — ticking a box requires code + tests, not intent.
       `RequestExpiredError` (503 `REQUEST_EXPIRED`) immediately BEFORE
       each DB mutation - `User.create` (post-argon2 hash),
       `Session.create` in `createSessionFamily`/`issueAuthResponse`,
-      `session.save()` in logout and `user.save()` in PATCH /me - and
+      the guarded `findOneAndUpdate` CAS in `logoutFamily` (3C) and
+      `user.save()` in PATCH /me - and
       before each late `res.*` write. Work ALREADY dispatched to
       MongoDB when the deadline fires is NOT cancelled or rolled back;
       its outcome is uncertain (the write may or may not land) - see
@@ -253,25 +280,15 @@ and verified** — ticking a box requires code + tests, not intent.
       vm-sandbox constraint (e.g. `--experimental-vm-modules` migration) —
       whichever lands first; then re-run the api suite without the option.
       *Registered 3A audit follow-up.*
-- [ ] **Logout/refresh atomicity & concurrency (3C)** — design resolved
-      in plan §5.3–5.5, implementation pending: rotation must be a single
-      atomic `findOneAndUpdate` whose filter carries the presented
-      `tokenHash`, `revokedAt: null` and live `expiresAt`/`createdAt`
-      bounds — a concurrent rotation or logout loses atomically, never
-      producing two live children. Logout revokes via a guarded update
-      (`tokenHash` in the filter), so a logout racing a rotation can only
-      land on the still-current family member; a post-grace-window
-      stale token presentation is `reuse_detected` → family revocation.
-      No token material may cross between concurrent requests.
-      Interplay with the 3B response deadline: a rotation/logout write
-      that is already dispatched when `responseTimeout` fires has an
-      UNCERTAIN outcome (client sees 503 either way) — the atomic
-      `findOneAndUpdate` design bounds this: either the guarded write
-      landed (family advanced/revoked) or it did not; no partial state
-      is possible. Not-yet-started work is skipped: the `alive`
-      liveness callback is checked immediately before each dispatch
-      (`RequestExpiredError` when dead — covers `responseTimedOut`,
-      `req.aborted` and `socket.destroyed`).*
+- [x] ~~**Logout/refresh atomicity & concurrency (3C)**~~ — *implemented:
+      rotation is one atomic pipeline `findOneAndUpdate` (presented
+      `tokenHash` + `revokedAt: null` + both deadlines db-side); logout
+      is a guarded `$currentDate` CAS routing stale tokens through the
+      shared §5.3 classifier; ≥30 s stale → `reuse_detected` family
+      revocation via an evidence-revalidating CAS. Uncertain outcome of
+      already-dispatched writes is bounded by the atomic update; liveness
+      gates precede every mutation dispatch (no exception, including
+      compensating revocation).*
 - [ ] **Response liveness checks after awaited ops in GET/PATCH
       `/users/me` (3E)** — 3B gates every *mutation* on liveness, but
       `res.json` writes after awaited reads are not re-checked: GET /me
@@ -300,6 +317,35 @@ and verified** — ticking a box requires code + tests, not intent.
       "delegates to the Express default handler" test title/comments
       still describe the old behavior. Sweep for accuracy.
       *3B final audit follow-up.*
+- [ ] **`deviceInfo` capture (3E)** — the Session field exists but is
+      never populated; sessions listing returns it absent until a later
+      phase sends client metadata.
+- [ ] **Account restoration must invalidate session families** — any
+      future account-restore/undelete feature must revoke all previously
+      issued session families, or a family rotated before deletion could
+      be re-enabled by un-deleting (3C compensating-revocation note).
+- [ ] **Bounded classification fallback residual** — if two consecutive
+      reuse-revocation CAS attempts miss while stale-token evidence is
+      still present (sustained concurrent churn), the answer is 503
+      `AUTH_UNAVAILABLE` with no revocation claim and no guaranteed
+      eventual completion; the marker may stay absent if no later
+      request arrives. Accepted design limitation (3C rev-4).
+- [ ] **Compensating revocation may never write `user_deleted`** — when
+      liveness gates skip the compensating CAS (expired/disconnected
+      request) no later request is guaranteed to re-run it. The
+      authorization invariant holds regardless via `requireAuth`'s live
+      `deletedAt` check; the marker is bookkeeping (3C rev-4).
+- [ ] **Request-path credential sanitization must grow with the auth
+      surface (3D/3E)** — today the guarantees are structural:
+      `serializeRequest` emits only an allowlist of transport metadata
+      (bodies and query strings never logged), pino `redact` pre-covers
+      `req.body.{password,refreshToken,token,secret}` and auth/cookie/
+      api-key headers, error shapes are allowlisted (`toLogSafeError`),
+      and `refresh.test.ts` asserts password/secret/hash/JWT canaries
+      never reach captured log output. When Phase 3D/3E add new
+      credential-carrying fields or endpoints (e.g. deviceInfo,
+      recovery flows), extend the redact paths AND the canary test —
+      do not rely on the current paths covering them.
 
 ## Phase 4/5 — Recipes, search & pagination
 
