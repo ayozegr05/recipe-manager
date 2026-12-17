@@ -90,7 +90,7 @@ describe('service-level mutation gates (deterministic liveness)', () => {
 
 describe('route-level integration — expired request over HTTP', () => {
   it('register on an already-expired request → REQUEST_EXPIRED, zero mutation', async () => {
-    const app = expiredApp(createAuthRouter(passThrough));
+    const app = expiredApp(createAuthRouter(passThrough, passThrough, passThrough));
     const spy = jest.spyOn(User, 'create');
     const res = await request(app).post('/api/v1/auth/register').send(reg());
     expect(res.status).toBe(503);
@@ -101,7 +101,7 @@ describe('route-level integration — expired request over HTTP', () => {
 
   it('PATCH /users/me on an expired request → REQUEST_EXPIRED, profile unchanged', async () => {
     const { user, tokens } = await register(reg());
-    const app = expiredApp(createAuthRouter(passThrough));
+    const app = expiredApp(createAuthRouter(passThrough, passThrough, passThrough));
     const res = await request(app)
       .patch('/api/v1/users/me')
       .set('Authorization', `Bearer ${tokens.accessToken}`)
@@ -114,7 +114,7 @@ describe('route-level integration — expired request over HTTP', () => {
   it('logout on an expired request → REQUEST_EXPIRED, session still live', async () => {
     const { tokens } = await register(reg());
     const session = await Session.findOne();
-    const app = expiredApp(createAuthRouter(passThrough));
+    const app = expiredApp(createAuthRouter(passThrough, passThrough, passThrough));
     const res = await request(app)
       .post('/api/v1/auth/logout')
       .send({ refreshToken: tokens.refreshToken });

@@ -12,7 +12,15 @@ import type { RequestHandler } from 'express';
 
 const tooMany = { code: 'RATE_LIMITED', message: 'Too many requests — try again later' };
 
-export function createRateLimiter(opts: Pick<Options, 'limit' | 'windowMs'>): RequestHandler {
+/**
+ * `keyGenerator` is forwarded when provided — e.g. the sessions limiter
+ * keys on `req.auth.userId` (mounted AFTER requireAuth, so the key always
+ * exists). Never fall back to `req.ip` inside a custom keyGenerator:
+ * express-rate-limit throws ERR_ERL_KEY_GEN_IPV6 on naive ip keys.
+ */
+export function createRateLimiter(
+  opts: Pick<Options, 'limit' | 'windowMs'> & { keyGenerator?: Options['keyGenerator'] },
+): RequestHandler {
   return rateLimit({
     standardHeaders: true,
     legacyHeaders: false,

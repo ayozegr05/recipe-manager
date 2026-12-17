@@ -4,6 +4,7 @@ import type { Logger } from 'pino';
 import pinoHttp from 'pino-http';
 import { config } from './core/config';
 import { corsMiddleware } from './core/middleware/cors';
+import { noStore } from './core/middleware/noStore';
 import { createRateLimiter } from './core/middleware/rateLimit';
 import { responseTimeout } from './core/middleware/responseTimeout';
 import { createErrorHandler, notFoundHandler } from './core/errors';
@@ -30,6 +31,10 @@ export interface AppOptions {
   trustProxy?: boolean | string | number;
   /** Per-IP /15min budget shared by register+login (config default 10). */
   authRateLimitMax?: number;
+  /** Per-IP /15min budget for POST /auth/refresh (config default 60). */
+  refreshRateLimitMax?: number;
+  /** Per-USER /15min budget for /auth/sessions* (config default 60). */
+  sessionsRateLimitMax?: number;
   /** Auth bodies are tiny (email+password) — 10kb dedicated limit. */
   authBodyLimit?: string;
   /** General JSON body limit for non-auth routes. */
@@ -44,6 +49,8 @@ export function createApp(options: AppOptions = {}): Express {
   const {
     trustProxy = config.TRUST_PROXY,
     authRateLimitMax = config.AUTH_RATE_LIMIT_MAX,
+    refreshRateLimitMax = config.REFRESH_RATE_LIMIT_MAX,
+    sessionsRateLimitMax = config.SESSIONS_RATE_LIMIT_MAX,
     authBodyLimit = '10kb',
     jsonLimit = '1mb',
     responseTimeoutMs = config.SERVER_RESPONSE_TIMEOUT_MS,
@@ -68,18 +75,32 @@ export function createApp(options: AppOptions = {}): Express {
   app.use(responseTimeout(responseTimeoutMs));
 
   // Dedicated strict body limit for auth — mounted before the general
-  // parser so /api/v1/auth/* can never consume a 1mb payload.
-  app.use('/api/v1/auth', express.json({ limit: authBodyLimit }));
+  // parser so /api/v1/auth/* can never consume a 1mb payload. `noStore`
+  // runs even earlier so errors produced BEFORE the auth router
+  // (INVALID_JSON, PAYLOAD_TOO_LARGE, VALIDATION_ERROR) still carry
+  // `Cache-Control: no-store` (Phase 3C).
+  app.use('/api/v1/auth', noStore, express.json({ limit: authBodyLimit }));
   app.use(express.json({ limit: jsonLimit }));
 
   const authLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     limit: authRateLimitMax,
   });
+  const refreshLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: refreshRateLimitMax,
+  });
+  // Keyed on the authenticated user, NOT req.ip — mounted after
+  // requireAuth so the key always exists (Phase 3C, plan §8).
+  const sessionsLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: sessionsRateLimitMax,
+    keyGenerator: (req) => req.auth?.userId ?? 'unauthenticated',
+  });
 
   // Versioned API surface: feature routers mount here.
   const apiV1 = Router();
-  apiV1.use('/auth', createAuthRouter(authLimiter));
+  apiV1.use('/auth', createAuthRouter(authLimiter, refreshLimiter, sessionsLimiter));
   apiV1.use('/users', usersRouter);
   apiV1.use('/health', healthRouter);
   app.use('/api/v1', apiV1);

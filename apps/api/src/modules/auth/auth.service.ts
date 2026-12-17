@@ -1,19 +1,21 @@
 import argon2 from 'argon2';
 import type { AuthResponse, LoginRequest, RegisterRequest } from '@recipe-manager/shared';
-import { AppError, RequestExpiredError } from '../../core/errors';
+import { AppError } from '../../core/errors';
+import { assertAlive, ALWAYS_ALIVE, type RequestLiveness } from '../../core/liveness';
 import {
   SESSION_ABSOLUTE_DAYS,
   SESSION_SLIDING_DAYS,
   generateRefreshSecret,
   hashRefreshSecret,
   invalidCredentials,
-  parseRefreshToken,
-  refreshSecretMatches,
   signAccessToken,
 } from '../../core/tokens';
 import { config } from '../../core/config';
 import { Session, type SessionDocument } from './session.model';
 import { User, toPublicUser, type UserDocument } from '../users/user.model';
+import { logoutFamily } from './token-service';
+
+export type { RequestLiveness } from '../../core/liveness';
 
 /**
  * Authentication service (Phase 3B, normative: docs/phase-3-plan.md §7–8).
@@ -38,21 +40,8 @@ const dummyHash = () => (dummyHashPromise ??= argon2.hash('not-a-real-password',
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/**
- * Request liveness predicate, injected by the route layer. Checked
- * IMMEDIATELY BEFORE every database mutation dispatch — including
- * after awaited reads and argon2 work — so a request that expired or
- * disconnected while async work ran never starts a write. A write
- * already dispatched when liveness flips is NOT rolled back (outcome
- * documented as uncertain; see follow-ups.md).
- */
-export type RequestLiveness = () => boolean;
-
-const ALWAYS_ALIVE: RequestLiveness = () => true;
-
-function assertAlive(alive: RequestLiveness): void {
-  if (!alive()) throw new RequestExpiredError();
-}
+// RequestLiveness/assertAlive/ALWAYS_ALIVE now live in core/liveness.ts —
+// shared with token-service without a circular import (Phase 3C).
 
 export function sessionExpiryFrom(now: Date, createdAt: Date): Date {
   const sliding = now.getTime() + SESSION_SLIDING_DAYS * DAY_MS;
@@ -129,27 +118,15 @@ export async function login(
 }
 
 /**
- * POST /auth/logout (plan §7 — placed in 3B: revocation needs no
- * rotation machinery). Authenticates with the refresh token in the
- * body and revokes exactly that family. Malformed, unknown, revoked or
- * mismatched → 401 with zero mutation.
+ * POST /auth/logout (plan §7). Phase 3C rewrote this as a guarded atomic
+ * CAS in token-service — stale presentations classify exactly like a
+ * rejected refresh (§5.3). Malformed/unknown/mismatched → 401; a second
+ * logout with the same token is also 401 (NOT idempotent — contrast
+ * DELETE /sessions/:sid).
  */
 export async function logout(
   refreshTokenRaw: string,
   alive: RequestLiveness = ALWAYS_ALIVE,
 ): Promise<void> {
-  const parsed = parseRefreshToken(refreshTokenRaw);
-  if (!parsed) throw invalidCredentials();
-  const session = await Session.findById(parsed.sid);
-  if (
-    !session ||
-    session.revokedAt !== null ||
-    !refreshSecretMatches(hashRefreshSecret(parsed.secret), session.tokenHash)
-  ) {
-    throw invalidCredentials();
-  }
-  session.revokedAt = new Date();
-  session.revokedReason = 'logout';
-  assertAlive(alive); // gate session.save — revocation is a mutation
-  await session.save();
+  return logoutFamily(refreshTokenRaw, alive);
 }

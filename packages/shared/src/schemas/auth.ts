@@ -51,3 +51,29 @@ export const authTokensSchema = z.object({
   refreshToken: refreshTokenSchema,
 });
 export type AuthTokens = z.infer<typeof authTokensSchema>;
+
+/** POST /auth/refresh response — the rotated token pair (Phase 3C). */
+export const refreshResponseSchema = z.object({
+  tokens: authTokensSchema,
+});
+export type RefreshResponse = z.infer<typeof refreshResponseSchema>;
+
+/**
+ * Public session-family metadata (Phase 3C). Contains no token material —
+ * hash fields never leave the API.
+ */
+export const sessionInfoSchema = z.object({
+  id: z.string().regex(/^[0-9a-f]{24}$/i),
+  deviceInfo: z.string().optional(),
+  createdAt: z.string(),
+  rotatedAt: z.string(),
+  expiresAt: z.string(),
+  /** True when this family issued the access token used for the request. */
+  current: z.boolean(),
+});
+export type SessionInfo = z.infer<typeof sessionInfoSchema>;
+
+export const sessionsResponseSchema = z.object({
+  sessions: z.array(sessionInfoSchema),
+});
+export type SessionsResponse = z.infer<typeof sessionsResponseSchema>;
