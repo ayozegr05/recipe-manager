@@ -78,12 +78,14 @@ describe('service-level mutation gates (deterministic liveness)', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('logout: dead liveness → session.save never dispatched, family stays live', async () => {
+  it('logout: dead liveness → revocation CAS never dispatched, family stays live', async () => {
     const { tokens } = await register(reg());
     const session = await Session.findOne();
+    const spy = jest.spyOn(Session, 'findOneAndUpdate');
     await expect(logout(tokens.refreshToken, () => false)).rejects.toBeInstanceOf(
       RequestExpiredError,
     );
+    expect(spy).not.toHaveBeenCalled();
     expect((await Session.findById(session!._id))!.revokedAt).toBeNull();
   });
 });

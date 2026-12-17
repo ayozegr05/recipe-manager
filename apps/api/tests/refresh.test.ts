@@ -121,22 +121,18 @@ describe('POST /api/v1/auth/refresh — rotation', () => {
 
 describe('POST /api/v1/auth/refresh — rejected presentations', () => {
   it.each([
-    ['missing field', undefined],
-    ['non-string', 42],
-    ['malformed', 'not.a.token'],
-  ])('rejects %s → 400/401, zero mutation', async (_label, value) => {
+    ['missing field', undefined, 400, 'VALIDATION_ERROR'],
+    ['non-string', 42, 400, 'VALIDATION_ERROR'],
+    ['malformed', 'not.a.token', 401, 'INVALID_CREDENTIALS'],
+  ])('rejects %s → %i %s, zero mutation', async (_label, value, status, code) => {
     const reg = await register();
     const { sid } = parts(reg.body.tokens.refreshToken);
     const before = await snapshot(sid);
     const res = await request(app)
       .post('/api/v1/auth/refresh')
       .send(value === undefined ? {} : { refreshToken: value });
-    expect([400, 401]).toContain(res.status);
-    if (value === undefined || typeof value !== 'string') {
-      expect(res.body.error.code).toBe('VALIDATION_ERROR');
-    } else {
-      expect(res.body.error.code).toBe('INVALID_CREDENTIALS');
-    }
+    expect(res.status).toBe(status);
+    expect(res.body.error.code).toBe(code);
     expect(await snapshot(sid)).toEqual(before);
   });
 
@@ -420,5 +416,301 @@ describe('refresh rate limiting & error envelope coverage', () => {
     const invalid = await request(app).post('/api/v1/auth/refresh').send({});
     expect(invalid.body.error.code).toBe('VALIDATION_ERROR');
     expect(invalid.headers['cache-control']).toBe('no-store');
+  });
+});
+
+const logoutPost = (token: string) =>
+  request(app).post('/api/v1/auth/logout').send({ refreshToken: token });
+const delSession = (t: string, sid: string) =>
+  request(app).delete(`/api/v1/auth/sessions/${sid}`).set('Authorization', `Bearer ${t}`);
+const loginPost = (email: string) =>
+  request(app).post('/api/v1/auth/login').send({ email, password: TEST_PASSWORD });
+/** Backdates the displaced entry for `secret` past the 30 s grace window. */
+const backdateStale = async (sid: string, secret: string) => {
+  await Session.collection.updateOne(
+    { _id: oid(sid), 'previousHashes.hash': hashRefreshSecret(secret) },
+    { $set: { 'previousHashes.$.rotatedAt': new Date(Date.now() - 60_000) } },
+  );
+};
+
+describe('refresh ↔ logout ↔ DELETE ordering (audit-promoted races)', () => {
+  it('logout commits first → refresh loses: 401, family terminally revoked', async () => {
+    const reg = await register();
+    const token = reg.body.tokens.refreshToken as string;
+    expect((await logoutPost(token)).status).toBe(200);
+    const res = await refresh(token);
+    expect(res.status).toBe(401);
+    const { sid } = parts(token);
+    expect((await Session.findById(sid))?.revokedReason).toBe('logout');
+    // terminal — a second refresh is still 401
+    expect((await refresh(token)).status).toBe(401);
+  });
+
+  it('rotation commits, DELETE lands 200 after → BOTH issued credentials die', async () => {
+    const email = nextEmail();
+    const reg = await register(email);
+    const oldToken = reg.body.tokens.refreshToken as string;
+    const rotated = await refresh(oldToken);
+    expect(rotated.status).toBe(200);
+    const { sid } = parts(oldToken);
+    // second live family for the same user — the DELETE credential
+    const l2 = await loginPost(email);
+    const del = await delSession(l2.body.tokens.accessToken, sid);
+    expect(del.status).toBe(200);
+    expect((await Session.findById(sid))?.revokedReason).toBe('user_revoked');
+    // every credential the rotation ever issued is dead
+    expect((await refresh(oldToken)).status).toBe(401);
+    expect((await refresh(rotated.body.tokens.refreshToken)).status).toBe(401);
+    expect((await me(rotated.body.tokens.accessToken)).status).toBe(401);
+  });
+
+  it('two concurrent ≥30s-stale presentations → both 401, exactly one terminal write', async () => {
+    const reg = await register();
+    const oldToken = reg.body.tokens.refreshToken as string;
+    await refresh(oldToken);
+    const { sid, secret } = parts(oldToken);
+    await backdateStale(sid, secret);
+    const [a, b] = await Promise.all([refresh(oldToken), refresh(oldToken)]);
+    expect([a.status, b.status].sort()).toEqual([401, 401]);
+    const doc = await Session.findById(sid);
+    // the revocation CAS is atomic: exactly one competitor can land it
+    expect(doc?.revokedReason).toBe('reuse_detected');
+    expect(doc?.revokedAt).not.toBeNull();
+  });
+
+  it('concurrent ≥30s-stale refresh AND logout → both 401, single reuse_detected revocation', async () => {
+    const reg = await register();
+    const oldToken = reg.body.tokens.refreshToken as string;
+    await refresh(oldToken);
+    const { sid, secret } = parts(oldToken);
+    await backdateStale(sid, secret);
+    const [ref, out] = await Promise.all([refresh(oldToken), logoutPost(oldToken)]);
+    expect([ref.status, out.status].sort()).toEqual([401, 401]);
+    const doc = await Session.findById(sid);
+    expect(doc?.revokedReason).toBe('reuse_detected');
+    expect(doc?.revokedAt).not.toBeNull();
+  });
+});
+
+describe('classifier — evidence changes between bounded attempts', () => {
+  // Both tests force reuse-CAS #1 to miss while mutating the document
+  // natively underneath it — the probe must see the NEW state, never
+  // act on stale evidence (design §5.3: revoke only on db-proven reuse).
+  it('family expires between CAS attempt #1 and the probe → 401, NO revocation', async () => {
+    const reg = await register();
+    const oldToken = reg.body.tokens.refreshToken as string;
+    await refresh(oldToken);
+    const { sid, secret } = parts(oldToken);
+    await backdateStale(sid, secret);
+    const orig = Session.findOneAndUpdate.bind(Session);
+    let calls = 0;
+    const casSpy = jest.spyOn(Session, 'findOneAndUpdate').mockImplementation((...args) => {
+      calls++;
+      if (calls === 2) {
+        // reuse CAS #1: expire the family underneath, then miss
+        return Session.collection
+          .updateOne({ _id: oid(sid) }, { $set: { expiresAt: new Date(Date.now() - 1000) } })
+          .then(() => null) as never;
+      }
+      return orig(...args) as never;
+    });
+    const probeSpy = jest.spyOn(Session, 'aggregate');
+    const res = await refresh(oldToken);
+    expect(res.status).toBe(401);
+    expect(calls).toBe(2); // rotation CAS + forced reuse CAS — expired evidence stops the loop
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+    expect((await Session.findById(sid))?.revokedAt).toBeNull();
+    void casSpy;
+  });
+
+  it('presented hash evicted between CAS attempt #1 and the probe → 401, NO revocation', async () => {
+    const reg = await register();
+    const oldToken = reg.body.tokens.refreshToken as string;
+    await refresh(oldToken);
+    const { sid, secret } = parts(oldToken);
+    await backdateStale(sid, secret);
+    const orig = Session.findOneAndUpdate.bind(Session);
+    let calls = 0;
+    jest.spyOn(Session, 'findOneAndUpdate').mockImplementation((...args) => {
+      calls++;
+      if (calls === 2) {
+        // reuse CAS #1: evict the evidence, then miss (single-entry
+        // history — clearing the array IS the eviction)
+        return Session.collection
+          .updateOne({ _id: oid(sid) }, { $set: { previousHashes: [] } })
+          .then(() => null) as never;
+      }
+      return orig(...args) as never;
+    });
+    const res = await refresh(oldToken);
+    expect(res.status).toBe(401);
+    expect(calls).toBe(2);
+    const doc = await Session.findById(sid);
+    expect(doc?.revokedAt).toBeNull();
+    expect(doc?.previousHashes).toHaveLength(0); // eviction persisted — not re-added
+  });
+});
+
+describe('liveness & failure mapping (deterministic interleavings)', () => {
+  it('liveness lost after probe #1 → retry suppressed: RequestExpiredError, no 2nd CAS', async () => {
+    const reg = await register();
+    const oldToken = reg.body.tokens.refreshToken as string;
+    await refresh(oldToken);
+    const { sid, secret } = parts(oldToken);
+    await backdateStale(sid, secret);
+    let dead = false;
+    const orig = Session.findOneAndUpdate.bind(Session);
+    const casSpy = jest
+      .spyOn(Session, 'findOneAndUpdate')
+      .mockImplementation((...args) => orig(...args) as never);
+    // rotation CAS returns null naturally (stale hash); force reuse CAS #1 to miss
+    casSpy.mockResolvedValueOnce(null as never).mockResolvedValueOnce(null as never);
+    const origAgg = Session.aggregate.bind(Session);
+    const probeSpy = jest.spyOn(Session, 'aggregate').mockImplementation((...args) => {
+      dead = true; // liveness flips DURING the first probe — before the retry
+      return origAgg(...args) as never;
+    });
+    await expect(rotateRefreshToken(oldToken, () => !dead)).rejects.toBeInstanceOf(
+      RequestExpiredError,
+    );
+    expect(casSpy).toHaveBeenCalledTimes(2); // rotation + reuse #1 — retry suppressed
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+    expect((await Session.findById(sid))?.revokedAt).toBeNull();
+  });
+
+  it('liveness lost before compensation → rotation stays committed, family unrevoked', async () => {
+    const reg = await register();
+    const oldToken = reg.body.tokens.refreshToken as string;
+    const { sid, secret } = parts(oldToken);
+    await User.updateOne({ _id: reg.body.user.id }, { $set: { deletedAt: new Date() } });
+    let dead = false;
+    const origFind = User.findById.bind(User);
+    jest.spyOn(User, 'findById').mockImplementation((...args) => {
+      dead = true; // request dies between rotation commit and compensate
+      return origFind(...args) as never;
+    });
+    const casSpy = jest.spyOn(Session, 'findOneAndUpdate');
+    await expect(rotateRefreshToken(oldToken, () => !dead)).rejects.toBeInstanceOf(
+      RequestExpiredError,
+    );
+    expect(casSpy).toHaveBeenCalledTimes(1); // only the committed rotation — compensate gated out
+    const doc = await Session.findById(sid);
+    expect(doc?.tokenHash).not.toBe(hashRefreshSecret(secret)); // rotation persisted
+    expect(doc?.revokedAt).toBeNull(); // accepted residual: marker may never land
+  });
+
+  it('compensating CAS network failure → 503 AUTH_UNAVAILABLE; rotation stays committed', async () => {
+    const reg = await register();
+    const oldToken = reg.body.tokens.refreshToken as string;
+    const { sid, secret } = parts(oldToken);
+    await User.updateOne({ _id: reg.body.user.id }, { $set: { deletedAt: new Date() } });
+    const orig = Session.findOneAndUpdate.bind(Session);
+    let calls = 0;
+    jest.spyOn(Session, 'findOneAndUpdate').mockImplementation((...args) => {
+      calls++;
+      if (calls === 2) {
+        return Promise.reject(
+          Object.assign(new Error('conn reset'), { name: 'MongoNetworkError' }),
+        ) as never;
+      }
+      return orig(...args) as never;
+    });
+    const res = await refresh(oldToken);
+    expect(res.status).toBe(503);
+    expect(res.body.error.code).toBe('AUTH_UNAVAILABLE');
+    const doc = await Session.findById(sid);
+    expect(doc?.tokenHash).not.toBe(hashRefreshSecret(secret)); // committed
+    expect(doc?.revokedAt).toBeNull(); // compensation failed — no false claim
+  });
+
+  it('probe network failure → 503 AUTH_UNAVAILABLE', async () => {
+    const reg = await register();
+    const oldToken = reg.body.tokens.refreshToken as string;
+    await refresh(oldToken);
+    const { sid, secret } = parts(oldToken);
+    await backdateStale(sid, secret);
+    jest
+      .spyOn(Session, 'findOneAndUpdate')
+      .mockResolvedValueOnce(null as never) // rotation CAS (null anyway)
+      .mockResolvedValueOnce(null as never); // reuse CAS #1 forced miss
+    jest
+      .spyOn(Session, 'aggregate')
+      .mockRejectedValueOnce(Object.assign(new Error('conn reset'), { name: 'MongoNetworkError' }));
+    const res = await refresh(oldToken);
+    expect(res.status).toBe(503);
+    expect(res.body.error.code).toBe('AUTH_UNAVAILABLE');
+    expect((await Session.findById(sid))?.revokedAt).toBeNull();
+  });
+
+  it('programming error (TypeError) → 500 INTERNAL_ERROR, never AUTH_UNAVAILABLE', async () => {
+    const reg = await register();
+    jest
+      .spyOn(Session, 'findOneAndUpdate')
+      .mockRejectedValueOnce(new TypeError('not a database outage'));
+    const res = await refresh(reg.body.tokens.refreshToken);
+    expect(res.status).toBe(500);
+    expect(res.body.error.code).toBe('INTERNAL_ERROR');
+  });
+});
+
+describe('timeout & log hygiene', () => {
+  it('response timeout AFTER a committed rotation → single 503 RESPONSE_TIMEOUT; write persisted', async () => {
+    const timed = createApp({ responseTimeoutMs: 100 });
+    const email = nextEmail();
+    const reg = await request(timed)
+      .post('/api/v1/auth/register')
+      .send({ email, password: TEST_PASSWORD, displayName: 'T' });
+    const { sid, secret } = parts(reg.body.tokens.refreshToken);
+    const orig = Session.findOneAndUpdate.bind(Session);
+    // rotation CAS completes (the write commits), then resolution stalls
+    // past the 100 ms deadline — the middleware owns the wire
+    jest
+      .spyOn(Session, 'findOneAndUpdate')
+      .mockImplementationOnce(
+        (...args) =>
+          new Promise((resolve) =>
+            (orig(...args) as unknown as Promise<unknown>).then((doc) =>
+              setTimeout(() => resolve(doc), 400),
+            ),
+          ) as never,
+      );
+    const res = await request(timed)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: reg.body.tokens.refreshToken });
+    expect(res.status).toBe(503);
+    expect(res.body.error.code).toBe('RESPONSE_TIMEOUT');
+    expect(res.headers['cache-control']).toBe('no-store');
+    const doc = await Session.findById(sid);
+    // dispatched writes are NOT rolled back — uncertain-outcome contract
+    expect(doc?.tokenHash).not.toBe(hashRefreshSecret(secret));
+    expect(doc?.revokedAt).toBeNull();
+  });
+
+  it('request-path canaries: password, refresh secret, hash and JWT never reach the logs', async () => {
+    const { Writable } = await import('node:stream');
+    const { pino } = await import('pino');
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(String(chunk));
+        cb();
+      },
+    });
+    const testApp = createApp({ logger: pino({ level: 'debug' }, stream) });
+    const password = `canary-${randomBytes(16).toString('base64url')}`;
+    const email = nextEmail();
+    const reg = await request(testApp)
+      .post('/api/v1/auth/register')
+      .send({ email, password, displayName: 'C' });
+    const rt = reg.body.tokens.refreshToken as string;
+    const { secret } = parts(rt);
+    const access = reg.body.tokens.accessToken as string;
+    await request(testApp).post('/api/v1/auth/refresh').send({ refreshToken: rt });
+    await request(testApp).post('/api/v1/auth/login').send({ email, password });
+    await request(testApp).get('/api/v1/auth/sessions').set('Authorization', `Bearer ${access}`);
+    const logText = chunks.join('');
+    for (const canary of [password, secret, hashRefreshSecret(secret), access]) {
+      expect(logText).not.toContain(canary);
+    }
   });
 });

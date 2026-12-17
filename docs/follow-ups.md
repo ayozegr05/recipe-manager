@@ -137,6 +137,18 @@ and verified** — ticking a box requires code + tests, not intent.
 > auditors (ChatGPT + Codex APPROVE WITH FOLLOW-UPS) — atomic rotation
 > CAS, db-side expiry/grace, bounded classifier → 503 fallback,
 > `$currentDate` revocations, backend session endpoints.
+>
+> **3C status (implementation):** PR #26 @ `a1aa41b` — both independent
+> audits reconciled to **APPROVE WITH FOLLOW-UPS** (no P0/P1 or
+> merge-blocking findings; 747 tests + 23 experiment checks + 13
+> compiled-API smoke checks independently re-verified). Non-blocking
+> audit follow-ups landed in the test-closure commit: deterministic
+> regression tests for the audit's verified interleavings (ordered
+> refresh↔logout↔DELETE races, concurrent replay revocations, evidence
+> changes between bounded classifier attempts, liveness loss before
+> retry/compensation, post-commit response timeout, db-failure vs
+> programming-error mapping, request-path credential canaries) and
+> the stale lifecycle-documentation corrections.
 
 - [x] ~~Check `expiresAt` explicitly during refresh — do not rely solely on
       the MongoDB TTL index (TTL deletion is lazy, ~60 s granularity).~~
@@ -148,8 +160,10 @@ and verified** — ticking a box requires code + tests, not intent.
       access-token lifetime~~ — *design superseded: audit-revised D-C
       requires live session + user checks on every authenticated
       request, closing the ≤15 min window entirely. Implemented in 3B
-      (`requireAuth` live Session + User checks); deletion-during-refresh
-      compensating revocation still pending in 3C.*
+      (`requireAuth` live Session + User checks) + 3C (post-commit live-user
+      check with compensating family revocation, `user_deleted` marker —
+      gated on liveness like every other write; a skipped compensation
+      leaves the family unmarked but unusable, see the residual entry).*
 - [x] ~~Document the limitations of the bounded `previousHashes` history
       (tokens older than the retained 10 rotations are unrecognizable).~~
       *Implemented in 3C: the bound is mechanical — `$slice: -10` inside
@@ -193,7 +207,8 @@ and verified** — ticking a box requires code + tests, not intent.
       `RequestExpiredError` (503 `REQUEST_EXPIRED`) immediately BEFORE
       each DB mutation - `User.create` (post-argon2 hash),
       `Session.create` in `createSessionFamily`/`issueAuthResponse`,
-      `session.save()` in logout and `user.save()` in PATCH /me - and
+      the guarded `findOneAndUpdate` CAS in `logoutFamily` (3C) and
+      `user.save()` in PATCH /me - and
       before each late `res.*` write. Work ALREADY dispatched to
       MongoDB when the deadline fires is NOT cancelled or rolled back;
       its outcome is uncertain (the write may or may not land) - see
@@ -320,6 +335,17 @@ and verified** — ticking a box requires code + tests, not intent.
       request) no later request is guaranteed to re-run it. The
       authorization invariant holds regardless via `requireAuth`'s live
       `deletedAt` check; the marker is bookkeeping (3C rev-4).
+- [ ] **Request-path credential sanitization must grow with the auth
+      surface (3D/3E)** — today the guarantees are structural:
+      `serializeRequest` emits only an allowlist of transport metadata
+      (bodies and query strings never logged), pino `redact` pre-covers
+      `req.body.{password,refreshToken,token,secret}` and auth/cookie/
+      api-key headers, error shapes are allowlisted (`toLogSafeError`),
+      and `refresh.test.ts` asserts password/secret/hash/JWT canaries
+      never reach captured log output. When Phase 3D/3E add new
+      credential-carrying fields or endpoints (e.g. deviceInfo,
+      recovery flows), extend the redact paths AND the canary test —
+      do not rely on the current paths covering them.
 
 ## Phase 4/5 — Recipes, search & pagination
 

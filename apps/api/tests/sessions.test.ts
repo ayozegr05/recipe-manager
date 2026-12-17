@@ -151,6 +151,19 @@ describe('DELETE /api/v1/auth/sessions/:sid', () => {
     expect(res.body.error.code).toBe('NOT_FOUND');
   });
 
+  it('foreign and nonexistent responses are byte-identical (no ownership oracle)', async () => {
+    const attacker = await register();
+    const victim = await register();
+    const foreign = await del(
+      attacker.body.tokens.accessToken,
+      parts(victim.body.tokens.refreshToken).sid,
+    );
+    const missing = await del(attacker.body.tokens.accessToken, 'b'.repeat(24));
+    expect(foreign.status).toBe(404);
+    expect(missing.status).toBe(404);
+    expect(missing.body).toEqual(foreign.body);
+  });
+
   it.each(['not-hex', '0'.repeat(23), 'z'.repeat(24)])(
     'malformed sid %s → 404, never a CastError/500',
     async (bad) => {
@@ -223,5 +236,28 @@ describe('sessions rate limiting — per-user key', () => {
       (await request(limited).get('/api/v1/auth/sessions').set(h(regB.body.tokens.accessToken)))
         .status,
     ).toBe(200);
+  });
+
+  it('GET and DELETE share the same per-user budget', async () => {
+    const limited = createApp({ sessionsRateLimitMax: 2 });
+    const email = nextEmail();
+    const reg = await request(limited)
+      .post('/api/v1/auth/register')
+      .send({ email, password: TEST_PASSWORD, displayName: 'M' });
+    const sid = parts(reg.body.tokens.refreshToken).sid;
+    // second live family — its access token stays valid after deleting the first
+    const live = await request(limited)
+      .post('/api/v1/auth/login')
+      .send({ email, password: TEST_PASSWORD });
+    const h = { Authorization: `Bearer ${live.body.tokens.accessToken}` };
+    expect(
+      (await request(limited).get('/api/v1/auth/sessions').set(h)).status, // 1/2
+    ).toBe(200);
+    expect(
+      (await request(limited).delete(`/api/v1/auth/sessions/${sid}`).set(h)).status, // 2/2
+    ).toBe(200);
+    const res = await request(limited).get('/api/v1/auth/sessions').set(h);
+    expect(res.status).toBe(429); // mixed verbs — same budget
+    expect(res.body.error.code).toBe('RATE_LIMITED');
   });
 });
