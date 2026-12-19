@@ -501,6 +501,17 @@ export class AuthController {
       prevRev: null,
     });
     if (result.kind !== 'ok' && g === this.generation) this.setStatus('guest');
+    /**
+     * Successful authentication retires an obsolete SESSION_EXPIRED notice —
+     * a live session supersedes the expiry warning. Superseded/failed
+     * attempts never reach this point, and obligation-bound warnings
+     * (SIGN_OUT_INCOMPLETE) are preserved: they settle only via verified
+     * cleanup (Protocol B).
+     */
+    if (result.kind === 'ok' && g === this.generation && this.notice?.kind === 'SESSION_EXPIRED') {
+      this.notice = null;
+      this.emit();
+    }
     return result;
   }
 

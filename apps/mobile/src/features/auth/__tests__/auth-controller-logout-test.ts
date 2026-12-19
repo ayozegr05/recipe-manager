@@ -553,3 +553,70 @@ describe('bounded vault reads — hung reads never block the transition queue (P
     expect((await m.restart()).kind).toBe('valid'); // the pair was preserved — restart-safe
   });
 });
+
+describe('expiry notice lifecycle on re-authentication (final P2)', () => {
+  const expireSeed = async (m: ReturnType<typeof mkStack>, rev = 'rX') => {
+    await seedPair(m, rev);
+    m.api.on('refresh', () => {
+      throw apiFail(401, 'INVALID_CREDENTIALS');
+    });
+    await m.controller.hydrate();
+    expect(snap(m).notice?.kind).toBe('SESSION_EXPIRED');
+    expect(snap(m).status).toBe('guest');
+  };
+
+  it('a successful login retires the obsolete SESSION_EXPIRED notice', async () => {
+    const m = mkStack();
+    await expireSeed(m);
+    standardAccounts(m.api);
+    const r = await m.controller.signIn('a@x.test', 'pw');
+    expect(r.kind).toBe('ok');
+    expect(snap(m).status).toBe('authenticated');
+    expect(snap(m).notice).toBeNull(); // the live session supersedes the expiry warning
+    expect((await m.restart()).kind).toBe('valid');
+  });
+
+  it('a FAILED login never clears the SESSION_EXPIRED notice', async () => {
+    const m = mkStack();
+    await expireSeed(m);
+    m.api.on('login', () => {
+      throw apiFail(401, 'INVALID_CREDENTIALS');
+    });
+    const r = await m.controller.signIn('a@x.test', 'pw');
+    expect(r.kind).toBe('rejected');
+    expect(snap(m).status).toBe('guest');
+    expect(snap(m).notice?.kind).toBe('SESSION_EXPIRED'); // preserved — still the truth
+  });
+
+  it('successful login with pending cleanup preserves the obligation AND its warning', async () => {
+    const m = mkStack();
+    await signInA(m);
+    bothFail(m); // logout denial fails → obligation + SIGN_OUT_INCOMPLETE notice
+    await m.controller.signOut();
+    expect(snap(m).notice?.kind).toBe('SIGN_OUT_INCOMPLETE');
+    expect(m.controller.cleanupObligations).toHaveLength(1);
+    const r = await m.controller.signIn('a@x.test', 'pw');
+    expect(r.kind).toBe('ok');
+    expect(snap(m).status).toBe('authenticated');
+    expect(snap(m).notice?.kind).toBe('SIGN_OUT_INCOMPLETE'); // obligation-bound warning preserved
+    expect(m.controller.cleanupObligations).toHaveLength(1);
+    expect(snap(m).recoveryPending).toBe(true);
+  });
+
+  it('a superseded login neither clears nor overwrites the live notice', async () => {
+    const m = mkStack();
+    const gate = deferred();
+    m.api.on('login', async () => {
+      await gate.promise;
+      return loginBody('uA', SID_A, 'secA', 'atA');
+    });
+    const pending = m.controller.signIn('a@x.test', 'pw'); // parked at the network boundary
+    await waitFor(() => m.api.count('login') === 1);
+    await m.controller.signOut(); // supersedes the login AND publishes its own outcome notice
+    const published = snap(m).notice;
+    expect(published?.kind).toBe('LOGGED_OUT_LOCAL');
+    gate.resolve();
+    expect(await pending).toMatchObject({ kind: 'superseded' });
+    expect(snap(m).notice).toEqual(published); // untouched by the superseded attempt
+  });
+});
