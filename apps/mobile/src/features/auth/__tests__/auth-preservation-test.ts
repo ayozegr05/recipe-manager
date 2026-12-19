@@ -3,7 +3,16 @@ import * as SecureStore from 'expo-secure-store';
 import type { MemStore } from '@/test-utils/mem-store';
 import { getDefaultVault, PERMIT_KEY } from '@/lib/secure-vault';
 import { LOCAL_RECIPES_STORAGE_KEY } from '@/features/recipes/lib/local-recipe-store';
-import { SID_A, apiFail, loginBody, mkApi, refreshBody, tok } from '@/test-utils/auth-harness';
+import {
+  CANARY_PW,
+  SID_A,
+  TEST_PW,
+  apiFail,
+  loginBody,
+  mkApi,
+  refreshBody,
+  tok,
+} from '@/test-utils/auth-harness';
 import { AuthController } from '../auth-controller';
 
 /**
@@ -46,7 +55,7 @@ it('the full auth lifecycle leaves every non-permit AsyncStorage value byte-iden
   api.on('logout', () => ({}));
   const c = new AuthController({ vault: getDefaultVault(), api });
 
-  expect((await c.signIn('a@x.test', 'PASSWORD-CANARY-9999')).kind).toBe('ok');
+  expect((await c.signIn('a@x.test', CANARY_PW)).kind).toBe('ok');
   expect(await digest()).toBe(before);
 
   // 401 → rotation → retry
@@ -60,7 +69,7 @@ it('the full auth lifecycle leaves every non-permit AsyncStorage value byte-iden
   expect(await digest()).toBe(before);
 
   // incomplete sign-out + retry
-  expect((await c.signIn('a@x.test', 'PASSWORD-CANARY-9999')).kind).toBe('ok');
+  expect((await c.signIn('a@x.test', CANARY_PW)).kind).toBe('ok');
   secureStore.failNext('del');
   const failedPermitDelete = jest
     .spyOn(AsyncStorage, 'removeItem')
@@ -74,7 +83,7 @@ it('the full auth lifecycle leaves every non-permit AsyncStorage value byte-iden
   api.on('refresh', () => {
     throw apiFail(401, 'INVALID_CREDENTIALS');
   });
-  await c.signIn('a@x.test', 'PASSWORD-CANARY-9999');
+  await c.signIn('a@x.test', CANARY_PW);
   await c
     .authedRequest(async () => {
       throw apiFail(401, 'TOKEN_EXPIRED');
@@ -99,9 +108,9 @@ it('auth-driven AsyncStorage writes touch ONLY the restoration permit key', asyn
   const multiSet = jest.spyOn(AsyncStorage, 'multiSet'); // the official mock routes setItem through it
   const multiRemove = jest.spyOn(AsyncStorage, 'multiRemove');
   const forbidden = [jest.spyOn(AsyncStorage, 'clear'), jest.spyOn(AsyncStorage, 'mergeItem')];
-  await c.signIn('a@x.test', 'pw-pw-pw-pw');
+  await c.signIn('a@x.test', TEST_PW);
   await c.signOut();
-  await c.signIn('a@x.test', 'pw-pw-pw-pw');
+  await c.signIn('a@x.test', TEST_PW);
   for (const call of [...set.mock.calls, ...remove.mock.calls]) expect(call[0]).toBe(PERMIT_KEY);
   expect(set.mock.calls.length + remove.mock.calls.length).toBeGreaterThan(0);
   for (const [pairs] of multiSet.mock.calls)
@@ -115,12 +124,12 @@ it('credential canaries appear only where expected: password in login, refresh t
   api.on('login', () => loginBody('uA', SID_A, 'secA', 'atA'));
   api.on('logout', () => ({}));
   const c = new AuthController({ vault: getDefaultVault(), api });
-  await c.signIn('a@x.test', 'PASSWORD-CANARY-9999');
+  await c.signIn('a@x.test', CANARY_PW);
   await c.signOut();
   for (const call of api.calls) {
     const body = JSON.stringify(call.arg);
-    if (call.fn === 'login') expect(body).toContain('PASSWORD-CANARY-9999');
-    else expect(body).not.toContain('PASSWORD-CANARY-9999');
+    if (call.fn === 'login') expect(body).toContain(CANARY_PW);
+    else expect(body).not.toContain(CANARY_PW);
   }
   expect(api.args('logout')).toEqual([tok(SID_A, 'secA')]);
   // the persisted state never contains the password or any access token
@@ -128,6 +137,6 @@ it('credential canaries appear only where expected: password in login, refresh t
     ...secureStore.map.entries(),
     ...(await AsyncStorage.multiGet(await AsyncStorage.getAllKeys())),
   ]);
-  expect(dump).not.toContain('PASSWORD-CANARY-9999');
+  expect(dump).not.toContain(CANARY_PW);
   expect(dump).not.toContain('atA');
 });

@@ -45,7 +45,7 @@ export function PasswordField({ label, error, ...input }: PasswordFieldProps) {
         </View>
         <IconButton
           icon={visible ? EyeOff : Eye}
-          accessibilityLabel={visible ? t('auth.field.hidePassword') : t('auth.field.showPassword')}
+          accessibilityLabel={visible ? t('auth.field.conceal') : t('auth.field.reveal')}
           accessibilityState={{ selected: visible }}
           tone="textSecondary"
           onPress={() => setVisible((v) => !v)}

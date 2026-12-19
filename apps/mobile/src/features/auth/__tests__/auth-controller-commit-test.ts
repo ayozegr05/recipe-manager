@@ -3,6 +3,7 @@ import {
   ENTRY_KEY,
   PERMIT_KEY,
   SID_A,
+  TEST_PW,
   SID_B,
   apiFail,
   entryOf,
@@ -184,10 +185,10 @@ describe('generation protection (A3)', () => {
   it('signUp commits through the same guarded protocol', async () => {
     const m = mkStack();
     m.api.on('register', () => loginBody('uA', SID_A, 'secA', 'atA'));
-    expect((await m.controller.signUp('Ana', 'a@x.test', 'pw-pw-pw-pw')).kind).toBe('ok');
+    expect((await m.controller.signUp('Ana', 'a@x.test', TEST_PW)).kind).toBe('ok');
     expect((await m.restart()).kind).toBe('valid');
     expect(m.api.args('register')).toEqual([
-      { displayName: 'Ana', email: 'a@x.test', password: 'pw-pw-pw-pw' },
+      { displayName: 'Ana', email: 'a@x.test', password: TEST_PW },
     ]);
   });
 });

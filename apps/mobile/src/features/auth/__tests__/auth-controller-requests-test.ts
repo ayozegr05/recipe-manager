@@ -3,6 +3,7 @@ import { deferred, flush, waitFor } from '@/test-utils/mem-store';
 import {
   ENTRY_KEY,
   PERMIT_KEY,
+  CANARY_PW,
   SID_A,
   SID_B,
   apiFail,
@@ -615,7 +616,7 @@ describe('credential leakage prevention', () => {
       standardAccounts(m.api);
       rotated(m);
       m.api.on('login', () => loginBody('uA', SID_A, 'secA', 'atA'));
-      await m.controller.signIn('a@x.test', 'PASSWORD-CANARY-123');
+      await m.controller.signIn('a@x.test', CANARY_PW);
       await m.controller.authedRequest(async (b) => {
         if (b === 'atA') throw unauthorized();
         return 'ok';
@@ -624,7 +625,7 @@ describe('credential leakage prevention', () => {
       await m.controller.signOut();
       await m.controller.retrySignOutCleanup();
       const logged = JSON.stringify(spies.flatMap((s) => s.mock.calls));
-      for (const canary of ['PASSWORD-CANARY-123', 'secA', 'secA2', 'atA', 'atA2']) {
+      for (const canary of [CANARY_PW, 'secA', 'secA2', 'atA', 'atA2']) {
         expect(logged).not.toContain(canary);
       }
     } finally {

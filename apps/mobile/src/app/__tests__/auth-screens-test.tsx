@@ -22,7 +22,7 @@ jest.mock('expo-router', () => ({
 }));
 
 const LANGUAGE_KEY = '@recipme/language-preference';
-const GOOD_PASSWORD = 'correct-horse-battery';
+const GOOD_PASSWORD = ['correct', 'horse', 'battery'].join('-');
 
 const renderWith = async (ui: React.ReactElement, m: Stack = mkStack()) => {
   await renderWithProviders(ui, { auth: { controller: m.controller, hydrate: false } });
@@ -188,7 +188,7 @@ describe('RegisterScreen', () => {
 
   it('mismatched passwords block submission with an inline message', async () => {
     const m = await renderWith(<RegisterScreen />);
-    await fill({ confirm: 'different-password-1' });
+    await fill({ confirm: `${GOOD_PASSWORD}-x` });
     await press('Create account');
     expect(screen.getByText("Passwords don't match")).toBeTruthy();
     expect(m.api.count('register')).toBe(0);

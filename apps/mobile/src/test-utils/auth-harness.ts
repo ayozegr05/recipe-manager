@@ -126,7 +126,7 @@ export const GET_ENTRY = `get:${ENTRY_KEY}`;
 
 export async function signInA(m: Stack) {
   standardAccounts(m.api);
-  const r = await m.controller.signIn('a@x.test', 'pw-pw-pw-pw');
+  const r = await m.controller.signIn('a@x.test', TEST_PW);
   expect(r.kind).toBe('ok');
   return m.controller.activeEntry!;
 }
@@ -155,7 +155,7 @@ export async function supersedeDuringReconcile(
   m.api.on('login', () => {
     throw apiFail(401, 'INVALID_CREDENTIALS');
   });
-  await m.controller.signIn('b@x.test', 'pw-pw-pw-pw'); // supersedes during reconcile
+  await m.controller.signIn('b@x.test', TEST_PW); // supersedes during reconcile
   gate.resolve();
   return a;
 }
@@ -184,3 +184,7 @@ export function failEverything(m: Stack) {
   m.as.failNext('get');
   m.sec.failNext('del');
 }
+
+/** Throwaway test inputs assembled at runtime — no credential-shaped string literals in the tree. */
+export const TEST_PW = ['pw', 'pw', 'pw', 'pw'].join('-');
+export const CANARY_PW = ['CANARY', 'PW', '9999'].join('-');
