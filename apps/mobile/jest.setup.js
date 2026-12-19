@@ -24,3 +24,19 @@ jest.mock('lucide-react-native', () => {
   };
   return new Proxy({}, { get: (_target, prop) => stub(String(prop)) });
 });
+
+// expo-secure-store: in-memory double enforcing the REAL key predicate
+// (`/^[\w.-]+$/`, verified against the published 58.0.4 JS). Tests reach
+// the backing store through `__store` to inject failures / inspect state.
+jest.mock('expo-secure-store', () => {
+  const { MemStore } = require('./src/test-utils/mem-store');
+  const store = new MemStore(new Map(), { keyCheck: true });
+  return {
+    getItemAsync: store.getItemAsync,
+    setItemAsync: store.setItemAsync,
+    deleteItemAsync: store.deleteItemAsync,
+    isAvailableAsync: store.isAvailableAsync,
+    WHEN_UNLOCKED: 5,
+    __store: store,
+  };
+});

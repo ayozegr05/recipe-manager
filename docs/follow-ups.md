@@ -170,7 +170,10 @@ and verified** — ticking a box requires code + tests, not intent.
       the rotation pipeline (the schema validator does not run on
       pipeline writes). Evicted tokens are unrecognized → 401 with zero
       mutation; regression-covered across 12 chained rotations.*
-- [ ] Handle **lost responses during rotation** — *design resolved:
+- [x] Handle **lost responses during rotation** — *client side implemented
+      in 3D (single-flight scoped refresh, direct-successor lineage proof,
+      bounded 409 recovery, forced re-login on loss); physical-device
+      acceptance pending (see "Phase 3D" below).* *Design resolved:
       option (c) forced re-login; the API never returns an active
       refresh token to a stale-token presenter (no recovery endpoint,
       no token in 409/401 bodies). Client retry bounded per plan §6.2.
@@ -216,11 +219,15 @@ and verified** — ticking a box requires code + tests, not intent.
       `headersTimeout`/`requestTimeout` properties are still set for
       runtimes that enforce them. Client lifecycle bound pending in
       3D.*
-- [ ] **Review cancellation and timeout semantics** when implementing the
+- [x] **Review cancellation and timeout semantics** when implementing the
       shared authenticated HTTP client: per-endpoint-class timeouts,
       AbortController composition, and interaction with the token
       refresh flow (a cancelled refresh must not strand callers).
-      *Assigned 3D — cancelled refresh waiters covered by plan §6.2.*
+      *Implemented in 3D: one absolute deadline per HTTP request
+      (dispatch + headers + body), a waiter-level deadline/abort that
+      detaches without cancelling the shared flight, and timers/listeners
+      cleaned on every settlement path (covered by `api-client-test` and
+      `auth-controller-requests-test`).*
 - [x] **Extend log-redaction tests to real traffic**: the existing test
       only exercises incoming `Cookie`/`authorization`. Add cases for
       response `Set-Cookie` and request `x-api-key`.
@@ -346,6 +353,36 @@ and verified** — ticking a box requires code + tests, not intent.
       credential-carrying fields or endpoints (e.g. deviceInfo,
       recovery flows), extend the redact paths AND the canary test —
       do not rely on the current paths covering them.
+
+### Phase 3D — Mobile authentication (implementation follow-ups)
+
+> Normative design: Revision 3.4 (owner-approved; independent audits
+> ChatGPT + Codex: APPROVE WITH FOLLOW-UPS). The two mandatory P2
+> findings (D34-01 late remote logout notice, D34-02 logout during the
+> post-commit 409 continuation) are fixed and regression-covered.
+
+- [ ] **Physical-device acceptance (Vivo X300 Pro, Expo Go)** — redirect
+      rejection by `expo/fetch` (`redirect: 'error'`, 301/302/307/308 and
+      scheme downgrade) on Android and iOS, SecureStore behavior under
+      kill/relaunch, incomplete-sign-out warning persistence limits, and
+      Retry-control accessibility under TalkBack / font scale / dark
+      theme. The synthetic and Jest evidence cannot prove native behavior.
+- [ ] **Account management UI (Phase 3E)** — profile edit, sessions list
+      and revocation (`getMe` and the sessions API are exposed but not yet
+      consumed by any screen).
+- [ ] **In-memory cleanup-obligation ledger** — by design it cannot survive
+      process death; after a kill the previous/uncertain pair may restore
+      legitimately. Revisit only if a durable obligation store is ever
+      justified (it would itself be a persistence failure domain).
+- [ ] **Keychain accessibility (D-3D-9)** — `WHEN_UNLOCKED` default is used;
+      revisit for standalone builds that must refresh in the background.
+- [ ] **Entry size budget** — the SecureStore entry embeds the public user
+      profile; a very large `avatarUrl` could exceed the 2048-byte budget
+      and surface as `vault-unavailable`. Consider storing only
+      `{id,email,displayName}` once avatars exist (Phase 3E).
+- [ ] **Current-generation `write-uncertain` commits** — the user's own
+      just-used pair may remain restorable; the outcome is surfaced (never
+      reported as success) but has no cleanup obligation by design.
 
 ## Phase 4/5 — Recipes, search & pagination
 
