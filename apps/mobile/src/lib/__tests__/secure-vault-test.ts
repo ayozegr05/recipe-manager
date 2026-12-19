@@ -10,12 +10,12 @@ import {
   parseEntry,
 } from '../secure-vault';
 
-const mk = () => {
+const mk = (opts?: Parameters<typeof createVault>[2]) => {
   const secM = new Map<string, string>();
   const asM = new Map<string, string>();
   const sec = new MemStore(secM, { keyCheck: true });
   const as = new MemStore(asM);
-  return { secM, asM, sec, as, vault: createVault(sec, as) };
+  return { secM, asM, sec, as, vault: createVault(sec, as, opts) };
 };
 const seed = (m: ReturnType<typeof mk>, entryRev: string, permitRev: string | null = entryRev) => {
   m.secM.set(ENTRY_KEY, JSON.stringify(entryOf(entryRev, null, SID_A, 'sec')));
@@ -175,5 +175,51 @@ describe('reconcileCommit (verify-on-reject)', () => {
     expect(await m.as.getItem(PERMIT_KEY)).not.toBeNull();
     gate.resolve();
     expect((await snapP).entry).not.toBe('unknown');
+  });
+});
+
+describe('bounded non-mutating reads (P1-03)', () => {
+  it('hung reads on BOTH stores resolve to unknown evidence — never absent, never blocking', async () => {
+    const m = mk({ readTimeoutMs: 20 });
+    seed(m, 'r1');
+    m.sec.holdAlways('get', ENTRY_KEY);
+    m.as.holdAlways('get', PERMIT_KEY);
+    const s = await m.vault.snapshot();
+    expect(s).toEqual({ entry: 'unknown', permit: 'unknown' });
+    m.sec.release();
+    m.as.release();
+    const s2 = await m.vault.snapshot();
+    expect(s2.entry !== 'unknown' && s2.entry?.rev).toBe('r1'); // real state once released
+  });
+
+  it('a hung guarded read rejects as unavailable — it can never report absent', async () => {
+    const m = mk({ readTimeoutMs: 20 });
+    seed(m, 'r1');
+    m.sec.holdAlways('get', ENTRY_KEY);
+    m.as.holdAlways('get', PERMIT_KEY);
+    await expect(m.vault.eraseEntryIfRev('r1')).rejects.toBeInstanceOf(VaultUnavailableError);
+    await expect(m.vault.invalidatePermitIfRev('r1')).rejects.toBeInstanceOf(VaultUnavailableError);
+    expect(m.sec.mutations + m.as.mutations).toBe(0); // no blind mutation on unknown evidence
+  });
+
+  it('eraseEntry still issues the delete when its read hangs — the mutation itself is the evidence', async () => {
+    const m = mk({ readTimeoutMs: 20 });
+    seed(m, 'r1');
+    m.sec.holdAlways('get', ENTRY_KEY);
+    expect(await m.vault.eraseEntry()).toBe('deleted');
+    expect(m.secM.has(ENTRY_KEY)).toBe(false);
+  });
+
+  it('denyAtPosition with hung reads + failing mutations → not denied, nothing falsely claimed', async () => {
+    const m = mk({ readTimeoutMs: 20 });
+    seed(m, 'r1');
+    m.sec.holdAlways('get', ENTRY_KEY);
+    m.as.holdAlways('get', PERMIT_KEY);
+    m.as.failNext('del');
+    m.sec.failNext('del');
+    expect((await m.vault.denyAtPosition()).denied).toBe(false);
+    m.sec.release();
+    m.as.release();
+    expect((await m.vault.read()).kind).toBe('valid'); // honestly still restorable
   });
 });

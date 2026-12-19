@@ -25,6 +25,7 @@ export class MemStore {
   readonly ops: string[] = [];
   private nextFails: InjectedFailure[] = [];
   private holds = new Map<string, Promise<unknown>>();
+  private readonly alwaysHolds = new Set<string>();
 
   constructor(
     readonly map: Map<string, string> = new Map(),
@@ -37,6 +38,14 @@ export class MemStore {
 
   hold(op: Op, key: string, gate: Promise<unknown>): void {
     this.holds.set(`${op}:${key}`, gate);
+  }
+
+  /** Suspends EVERY matching operation until `release()` — for permanently hung-store tests. */
+  holdAlways(op: Op, key: string): void {
+    this.alwaysHolds.add(`${op}:${key}`);
+  }
+  release(): void {
+    this.alwaysHolds.clear();
   }
 
   private check(key: string): void {
@@ -60,6 +69,7 @@ export class MemStore {
       this.holds.delete(`${op}:${key}`);
       await gate;
     }
+    if (this.alwaysHolds.has(`${op}:${key}`)) await new Promise<never>(() => {});
     const failure = this.take(op);
     if (failure && !failure.committed) throw failure.err;
     const result = fn();

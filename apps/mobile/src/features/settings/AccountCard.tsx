@@ -84,104 +84,113 @@ export function AccountCard() {
     );
   }
 
-  if (auth.user) {
-    const { displayName, email } = auth.user;
-    return (
-      <Card>
-        <View style={styles.profile}>
-          <View
-            accessible
-            accessibilityLabel={t('settings.account.avatarLabel', {
-              initials: initialsOf(displayName),
-            })}
-            style={[styles.avatar, { backgroundColor: colors.surfaceSecondary }]}
-          >
-            <AppText variant="label">{initialsOf(displayName)}</AppText>
-          </View>
-          <View style={styles.identity}>
-            <AppText variant="heading">{displayName}</AppText>
-            <AppText variant="body" color="textSecondary">
-              {email}
-            </AppText>
-          </View>
-          {auth.status === 'degraded' ? (
-            <Badge label={t('settings.account.offline')} variant="neutral" />
-          ) : null}
-        </View>
-        {auth.status === 'degraded' ? (
-          <AppText variant="caption" color="textSecondary" style={styles.hint}>
-            {t('settings.account.offlineHint')}
-          </AppText>
-        ) : null}
-        {auth.status === 'connecting' ? (
-          <AppText
-            variant="caption"
-            color="textSecondary"
-            style={styles.hint}
-            accessibilityLiveRegion="polite"
-          >
-            {t('auth.connecting')}
-          </AppText>
-        ) : null}
-        <Button
-          title={t('settings.account.signOut')}
-          variant="secondary"
-          style={styles.action}
-          onPress={confirmSignOut}
-        />
-      </Card>
-    );
-  }
-
   const noticeKind = auth.notice?.kind;
   const copy =
     (noticeKind && NOTICE_COPY[noticeKind]) || (auth.recoveryPending ? PENDING_COPY : null);
   const dismissable =
     auth.notice != null && noticeKind !== 'SIGN_OUT_INCOMPLETE' && copy !== PENDING_COPY;
+  /**
+   * Cleanup recovery is rendered whenever the ledger has an unresolved
+   * obligation — INCLUDING authenticated and degraded states, where an older
+   * obligation can outlive the session that produced it (P2-01).
+   */
+  const noticeCard = copy ? (
+    <Card>
+      <View style={styles.noticeRow}>
+        <View style={styles.noticeText} accessibilityLiveRegion="polite">
+          <AppText variant="heading">{t(copy.title)}</AppText>
+          <AppText variant="body" color="textSecondary">
+            {t(copy.body)}
+          </AppText>
+        </View>
+        {dismissable ? (
+          <IconButton
+            icon={X}
+            accessibilityLabel={t('common.close')}
+            tone="textSecondary"
+            onPress={() => auth.dismissNotice(auth.notice!.id)}
+          />
+        ) : null}
+      </View>
+      {auth.recoveryPending ? (
+        <>
+          {stillPending ? (
+            <AppText
+              variant="caption"
+              color="error"
+              style={styles.hint}
+              accessibilityLiveRegion="polite"
+            >
+              {t('settings.account.retryPending')}
+            </AppText>
+          ) : null}
+          <Button
+            title={t('settings.account.retryCleanup')}
+            variant="secondary"
+            loading={retrying}
+            style={styles.action}
+            onPress={retry}
+          />
+        </>
+      ) : null}
+    </Card>
+  ) : null;
+
+  if (auth.user) {
+    const { displayName, email } = auth.user;
+    return (
+      <View style={styles.guest}>
+        {noticeCard}
+        <Card>
+          <View style={styles.profile}>
+            <View
+              accessible
+              accessibilityLabel={t('settings.account.avatarLabel', {
+                initials: initialsOf(displayName),
+              })}
+              style={[styles.avatar, { backgroundColor: colors.surfaceSecondary }]}
+            >
+              <AppText variant="label">{initialsOf(displayName)}</AppText>
+            </View>
+            <View style={styles.identity}>
+              <AppText variant="heading">{displayName}</AppText>
+              <AppText variant="body" color="textSecondary">
+                {email}
+              </AppText>
+            </View>
+            {auth.status === 'degraded' ? (
+              <Badge label={t('settings.account.offline')} variant="neutral" />
+            ) : null}
+          </View>
+          {auth.status === 'degraded' ? (
+            <AppText variant="caption" color="textSecondary" style={styles.hint}>
+              {t('settings.account.offlineHint')}
+            </AppText>
+          ) : null}
+          {auth.status === 'connecting' ? (
+            <AppText
+              variant="caption"
+              color="textSecondary"
+              style={styles.hint}
+              accessibilityLiveRegion="polite"
+            >
+              {t('auth.connecting')}
+            </AppText>
+          ) : null}
+          <Button
+            title={t('settings.account.signOut')}
+            variant="secondary"
+            style={styles.action}
+            onPress={confirmSignOut}
+          />
+        </Card>
+      </View>
+    );
+  }
 
   return (
     <View style={styles.guest}>
-      {copy ? (
-        <Card>
-          <View style={styles.noticeRow}>
-            <View style={styles.noticeText} accessibilityLiveRegion="polite">
-              <AppText variant="heading">{t(copy.title)}</AppText>
-              <AppText variant="body" color="textSecondary">
-                {t(copy.body)}
-              </AppText>
-            </View>
-            {dismissable ? (
-              <IconButton
-                icon={X}
-                accessibilityLabel={t('common.close')}
-                tone="textSecondary"
-                onPress={() => auth.dismissNotice(auth.notice!.id)}
-              />
-            ) : null}
-          </View>
-          {auth.recoveryPending ? (
-            <>
-              {stillPending ? (
-                <AppText
-                  variant="caption"
-                  color="error"
-                  style={styles.hint}
-                  accessibilityLiveRegion="polite"
-                >
-                  {t('settings.account.retryPending')}
-                </AppText>
-              ) : null}
-              <Button
-                title={t('settings.account.retryCleanup')}
-                variant="secondary"
-                loading={retrying}
-                style={styles.action}
-                onPress={retry}
-              />
-            </>
-          ) : null}
-        </Card>
-      ) : null}
+      {noticeCard}
       <Card>
         <AppText variant="body" color="textSecondary">
           {t('settings.account.guestHint')}

@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 import { publicUserSchema, refreshTokenSchema, type PublicUser } from '@recipe-manager/shared';
 import { withTimeout } from './withTimeout';
@@ -75,9 +76,15 @@ export type VaultRead =
 export type GuardedOutcome = 'removed' | 'deleted' | 'absent' | 'foreign';
 export type ReconcileVerdict = 'committed' | 'prior-remains' | 'clean' | 'uncertain';
 
-export const nonce = (): string => {
-  const bytes = new Uint8Array(12);
-  globalThis.crypto.getRandomValues(bytes);
+/**
+ * Fresh nonce per commit — commit identity for ownership guards. Uses the
+ * NATIVE CSPRNG through expo-crypto (`globalThis.crypto` does not exist on
+ * Hermes). `getRandomBytesAsync` has NO insecure fallback (unlike the sync
+ * variant, which degrades to Math.random under remote debugging); a native
+ * failure rejects — the caller converts it into a typed outcome.
+ */
+export const nonce = async (): Promise<string> => {
+  const bytes = await Crypto.getRandomBytesAsync(12);
   return `rev_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
 };
 
@@ -115,24 +122,39 @@ export const isRestorable = (
   s.permit !== null &&
   s.permit.rev === s.entry.rev;
 
-export function createVault(sec: SecureAdapter, as: PermitAdapter) {
+export interface VaultOptions {
+  /** Bound for every NON-MUTATING store read — a hung read yields 'unknown' evidence. */
+  readTimeoutMs?: number;
+}
+
+export function createVault(sec: SecureAdapter, as: PermitAdapter, opts: VaultOptions = {}) {
+  const readBound = opts.readTimeoutMs ?? READ_TIMEOUT_MS;
   const readEntry = async () => parseEntry(await sec.getItemAsync(ENTRY_KEY));
   const readPermit = async () => parsePermit(await as.getItem(PERMIT_KEY));
+  /**
+   * Bounded non-mutating read: rejection OR a hang resolve to 'unknown'
+   * evidence — NEVER to null/'absent'. Mutations are deliberately unbounded:
+   * a timed-out mutation cannot be treated as safely cancelled.
+   */
+  const observed = <T>(p: Promise<T>): Promise<Observed<T>> =>
+    withTimeout(
+      p.then(
+        (v): Observed<T> => v,
+        (): Observed<T> => 'unknown',
+      ),
+      readBound,
+      'unknown',
+    );
+  const observedEntry = () => observed(readEntry());
+  const observedPermit = () => observed(readPermit());
 
-  /** Tolerant snapshot — each store read independently; one failure never blocks the other. */
+  /**
+   * Tolerant snapshot — each store read independently bounded; a failure or
+   * hang marks only that store 'unknown' and can never block the transition
+   * queue or pass as evidence of absence.
+   */
   async function snapshot(): Promise<VaultSnapshot> {
-    let entry: Observed<StoredEntry> = 'unknown';
-    let permit: Observed<RestorePermit> = 'unknown';
-    try {
-      entry = await readEntry();
-    } catch {
-      /* stays unknown */
-    }
-    try {
-      permit = await readPermit();
-    } catch {
-      /* stays unknown */
-    }
+    const [entry, permit] = await Promise.all([observedEntry(), observedPermit()]);
     return { entry, permit };
   }
 
@@ -140,7 +162,7 @@ export function createVault(sec: SecureAdapter, as: PermitAdapter) {
     snapshot,
 
     /** Fail-closed restore read — error ≠ absent; bounded so a hung native read cannot freeze startup. */
-    async read(timeoutMs: number = READ_TIMEOUT_MS): Promise<VaultRead> {
+    async read(timeoutMs: number = readBound): Promise<VaultRead> {
       const run = async (): Promise<VaultRead> => {
         let rawE: string | null;
         let rawP: string | null;
@@ -160,7 +182,8 @@ export function createVault(sec: SecureAdapter, as: PermitAdapter) {
     },
 
     async writeEntry(entry: StoredEntry): Promise<void> {
-      if (sec.isAvailableAsync && !(await sec.isAvailableAsync())) {
+      // the availability probe is a read — bounded so a hung probe can't stall the queue
+      if (sec.isAvailableAsync && !(await withTimeout(sec.isAvailableAsync(), readBound, false))) {
         throw new VaultUnavailableError('SecureStore is not available on this device');
       }
       const payload = JSON.stringify(entry);
@@ -177,7 +200,8 @@ export function createVault(sec: SecureAdapter, as: PermitAdapter) {
 
     /** Outcome-reporting guarded removal — a no-op is NEVER denial evidence by itself. */
     async invalidatePermitIfRev(rev: string): Promise<GuardedOutcome> {
-      const p = await readPermit();
+      const p = await observedPermit();
+      if (p === 'unknown') throw new VaultUnavailableError('permit read could not be bounded');
       if (!p) return 'absent';
       if (p.rev === rev) {
         await as.removeItem(PERMIT_KEY);
@@ -186,16 +210,22 @@ export function createVault(sec: SecureAdapter, as: PermitAdapter) {
       return 'foreign';
     },
 
-    /** Position-scoped entry erasure — reports what actually happened. */
+    /**
+     * Position-scoped entry erasure — reports what actually happened. An
+     * UNREADABLE ('unknown') entry read does not stop the deletion: the
+     * mutation itself is the evidence. Only an OBSERVED absence reports
+     * 'absent'.
+     */
     async eraseEntry(): Promise<'deleted' | 'absent'> {
-      const e = await readEntry();
-      if (!e) return 'absent';
+      const e = await observedEntry();
+      if (e === null) return 'absent';
       await sec.deleteItemAsync(ENTRY_KEY);
       return 'deleted';
     },
 
     async eraseEntryIfRev(rev: string): Promise<GuardedOutcome> {
-      const e = await readEntry();
+      const e = await observedEntry();
+      if (e === 'unknown') throw new VaultUnavailableError('entry read could not be bounded');
       if (!e) return 'absent';
       if (e.rev === rev) {
         await sec.deleteItemAsync(ENTRY_KEY);
@@ -216,12 +246,7 @@ export function createVault(sec: SecureAdapter, as: PermitAdapter) {
         await vault.invalidatePermit();
         denied = true;
       } catch {
-        let current: Observed<RestorePermit> = 'unknown';
-        try {
-          current = await readPermit();
-        } catch {
-          /* unknown */
-        }
+        const current = await observedPermit(); // bounded — a hung read is 'unknown', never 'absent'
         if (current === null) {
           denied = true; // removal landed despite the rejection
         } else {

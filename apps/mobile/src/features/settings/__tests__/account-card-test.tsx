@@ -7,11 +7,14 @@ import {
   ENTRY_KEY,
   PERMIT_KEY,
   SID_A,
+  TEST_PW,
   apiFail,
   entryOf,
   loginBody,
   mkStack,
+  offline,
   signInA,
+  snap,
   supersedeDuringReconcile,
   type Stack,
 } from '@/test-utils/auth-harness';
@@ -190,5 +193,68 @@ describe('AccountCard — honest notices', () => {
       await m.controller.signIn('a@x.test', 'pw');
     });
     expect(screen.getByRole('button', { name: 'Cerrar sesión' })).toBeTruthy();
+  });
+});
+
+describe('AccountCard — recovery controls while authenticated/degraded (P2-01)', () => {
+  it('an unresolved obligation renders Retry next to the profile; settling it preserves the new session', async () => {
+    const m = mkStack();
+    await signInA(m);
+    m.as.failNext('del');
+    m.sec.failNext('del'); // logout denial fails → obligation retained for the OLD pair
+    await act(async () => {
+      const r = await m.controller.signOut();
+      expect(r.outcome).toBe('SIGN_OUT_INCOMPLETE');
+    });
+    expect(m.controller.cleanupObligations).toHaveLength(1);
+    // a NEW session is established while the older obligation is still open
+    await act(async () => {
+      const r = await m.controller.signIn('a@x.test', TEST_PW);
+      expect(r.kind).toBe('ok');
+    });
+    await show(m);
+    expect(screen.getByText('uA@x.test')).toBeTruthy(); // the profile stays primary
+    expect(screen.getByText("Couldn't finish signing out.")).toBeTruthy(); // the warning is visible
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Retry sign-out cleanup' }));
+    });
+    await waitFor(() => expect(m.controller.cleanupObligations).toHaveLength(0));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Retry sign-out cleanup' })).toBeNull(),
+    );
+    expect(snap(m).status).toBe('authenticated'); // the active session survived the retry
+    const rd = await m.restart();
+    expect(rd.kind === 'valid' && rd.entry.user.id).toBe('uA'); // the NEW pair is untouched
+  });
+
+  it('degraded state with a pending obligation keeps the Offline badge AND the Retry control', async () => {
+    const m = mkStack();
+    await signInA(m);
+    m.as.failNext('del');
+    m.sec.failNext('del');
+    await act(async () => {
+      await m.controller.signOut();
+    });
+    await act(async () => {
+      await m.controller.signIn('a@x.test', TEST_PW);
+    });
+    m.api.on('refresh', () => {
+      throw offline();
+    }); // transient → degraded
+    await act(async () => {
+      await expect(
+        m.controller.authedRequest(() => Promise.reject(apiFail(401, 'TOKEN_EXPIRED'))),
+      ).rejects.toMatchObject({ outcome: 'transient' });
+    });
+    expect(snap(m).status).toBe('degraded');
+    await show(m);
+    expect(screen.getByText('Offline')).toBeTruthy(); // degraded signal coexists…
+    expect(screen.getByRole('button', { name: 'Retry sign-out cleanup' })).toBeTruthy(); // …with recovery
+    await act(async () => {
+      fireEvent.press(screen.getByRole('button', { name: 'Retry sign-out cleanup' }));
+    });
+    await waitFor(() => expect(m.controller.cleanupObligations).toHaveLength(0));
+    expect(snap(m).status).toBe('degraded'); // retrying cleanup never disturbs the live session
+    expect((await m.restart()).kind).toBe('valid');
   });
 });

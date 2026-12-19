@@ -57,6 +57,7 @@ export function messageForResult(result: AuthenticateResult): FormMessage | null
     }
     case 'write-failed':
     case 'vault-unavailable':
+    case 'entropy-unavailable':
       return { key: 'auth.error.storage', field: 'form' };
     case 'write-uncertain':
     case 'superseded-uncertain':

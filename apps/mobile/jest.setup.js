@@ -25,6 +25,26 @@ jest.mock('lucide-react-native', () => {
   return new Proxy({}, { get: (_target, prop) => stub(String(prop)) });
 });
 
+// expo-crypto: the jest-expo native-module auto-mock makes
+// getRandomValues a no-op, which would silently yield all-zero buffers
+// (colliding revision nonces). Back ONLY the byte generators with Node's
+// real CSPRNG so commit identities stay unique; every other export keeps
+// the preset's behavior.
+jest.mock('expo-crypto', () => {
+  const actual = jest.requireActual('expo-crypto');
+  const { randomFillSync } = require('crypto');
+  const fill = (n) => {
+    const b = new Uint8Array(n);
+    randomFillSync(b);
+    return b;
+  };
+  return {
+    ...actual,
+    getRandomBytes: (n) => fill(n),
+    getRandomBytesAsync: async (n) => fill(n),
+  };
+});
+
 // expo-secure-store: in-memory double enforcing the REAL key predicate
 // (`/^[\w.-]+$/`, verified against the published 58.0.4 JS). Tests reach
 // the backing store through `__store` to inject failures / inspect state.

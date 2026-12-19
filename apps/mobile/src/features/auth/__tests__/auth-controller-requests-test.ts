@@ -647,3 +647,134 @@ function bothFailOnce(m: Stack) {
   m.as.failNext('del');
   m.sec.failNext('del');
 }
+
+describe('cancellation propagation inside the request lifecycle (P1-02)', () => {
+  it('an already-expired deadline rejects before any dispatch or flight', async () => {
+    const m = mkStack();
+    await signInA(m);
+    const run = jest.fn();
+    const r = await settleReq(m.controller.authedRequest(run, { deadlineMs: 0 }));
+    expect(r.e).toBe('ApiTimeoutError');
+    expect(run).not.toHaveBeenCalled();
+    expect(m.api.count('refresh')).toBe(0);
+  });
+
+  it('abort during the initial request → AbortError, no refresh, no retry', async () => {
+    const m = mkStack();
+    await signInA(m);
+    rotated(m);
+    const ac = new AbortController();
+    const gate = deferred<string>();
+    let calls = 0;
+    const req = settleReq(
+      m.controller.authedRequest(
+        async () => {
+          calls++;
+          return gate.promise;
+        },
+        { signal: ac.signal },
+      ),
+    );
+    await waitFor(() => calls === 1);
+    ac.abort();
+    gate.resolve('late');
+    expect((await req).e).toBe('AbortError');
+    expect(calls).toBe(1); // the cancelled caller never dispatches a retry
+    expect(m.api.count('refresh')).toBe(0);
+  });
+
+  it('abort at the 401 boundary → the refresh flight is never started', async () => {
+    const m = mkStack();
+    await signInA(m);
+    rotated(m);
+    const ac = new AbortController();
+    let calls = 0;
+    const req = settleReq(
+      m.controller.authedRequest(
+        async () => {
+          calls++;
+          ac.abort(); // cancelled exactly at the failure boundary, before the retry decision
+          throw unauthorized();
+        },
+        { signal: ac.signal },
+      ),
+    );
+    expect((await req).e).toBe('AbortError');
+    expect(calls).toBe(1);
+    expect(m.api.count('refresh')).toBe(0);
+  });
+
+  it('a caller cancelled while awaiting the shared flight never dispatches — the other waiter still completes', async () => {
+    const m = mkStack();
+    await signInA(m);
+    const gate = deferred<ReturnType<typeof refreshBody>>();
+    m.api.on('refresh', () => gate.promise);
+    const ac = new AbortController();
+    const runA = jest.fn(async (): Promise<string> => Promise.reject(unauthorized()));
+    const runB = jest.fn(async (b: string): Promise<string> => {
+      if (b === 'atA') throw unauthorized();
+      return `ok:${b}`;
+    });
+    const reqA = settleReq(m.controller.authedRequest(runA, { signal: ac.signal }));
+    const reqB = settleReq(m.controller.authedRequest(runB));
+    await waitFor(() => m.api.count('refresh') === 1); // ONE shared flight for both callers
+    ac.abort();
+    expect((await reqA).e).toBe('AbortError');
+    gate.resolve(refreshBody(SID_A, 'secA2', 'atA2'));
+    expect(await reqB).toEqual({ v: 'ok:atA2' }); // the shared flight was NOT cancelled for B
+    await waitFor(() => m.controller.activeEntry?.accessToken === 'atA2');
+    expect(runA).toHaveBeenCalledTimes(1); // A: initial call only — no retry after abort
+    expect(runB).toHaveBeenCalledTimes(2);
+    expect(snap(m).status).toBe('authenticated');
+  });
+
+  it('cancelled while waiting for a bearer flight (hydrated, no access token) → never dispatches', async () => {
+    const m = mkStack();
+    m.secM.set(ENTRY_KEY, JSON.stringify(entryOf('r0', null, SID_A, 'secA')));
+    m.asM.set(PERMIT_KEY, JSON.stringify({ v: 1, rev: 'r0' }));
+    const gate = deferred<ReturnType<typeof refreshBody>>();
+    m.api.on('refresh', () => gate.promise);
+    const hyd = m.controller.hydrate(); // restore → connecting → joins the refresh flight
+    await waitFor(() => m.api.count('refresh') === 1);
+    const ac = new AbortController();
+    const run = jest.fn(async (): Promise<string> => 'should-not-run');
+    const req = settleReq(m.controller.authedRequest(run, { signal: ac.signal }));
+    ac.abort();
+    expect((await req).e).toBe('AbortError');
+    gate.resolve(refreshBody(SID_A, 'secA2', 'atA2'));
+    await hyd;
+    expect(run).not.toHaveBeenCalled(); // the dead caller never dispatched a protected call
+    expect(snap(m).status).toBe('authenticated'); // the flight itself completed normally
+  });
+
+  it('deadline expiry while a refresh is pending stops the caller — the flight still commits', async () => {
+    const m = mkStack();
+    await signInA(m);
+    const gate = deferred<ReturnType<typeof refreshBody>>();
+    m.api.on('refresh', () => gate.promise);
+    let calls = 0;
+    jest.useFakeTimers();
+    try {
+      const req = settleReq(
+        m.controller.authedRequest(
+          async (b) => {
+            calls++;
+            if (b === 'atA') throw unauthorized();
+            return `ok:${b}`;
+          },
+          { deadlineMs: 200 },
+        ),
+      );
+      await jest.advanceTimersByTimeAsync(20); // the 401 lands; the refresh flight starts
+      expect(m.api.count('refresh')).toBe(1);
+      await jest.advanceTimersByTimeAsync(250); // the deadline passes mid-flight
+      expect((await req).e).toBe('ApiTimeoutError');
+      gate.resolve(refreshBody(SID_A, 'secA2', 'atA2'));
+      await jest.advanceTimersByTimeAsync(20);
+      expect(calls).toBe(1); // no protected retry after the deadline
+      expect(m.controller.activeEntry?.accessToken).toBe('atA2'); // the flight itself is unaffected
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});

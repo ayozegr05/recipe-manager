@@ -85,12 +85,12 @@ export function mkApi(): FakeApi {
 }
 
 /** Controller + persistent backing maps (a "restart" re-reads them through fresh stores). */
-export function mkStack() {
+export function mkStack(opts?: { readTimeoutMs?: number }) {
   const secM = new Map<string, string>();
   const asM = new Map<string, string>();
   const sec = new MemStore(secM, { keyCheck: true });
   const as = new MemStore(asM);
-  const vault = createVault(sec, as);
+  const vault = createVault(sec, as, opts);
   const api = mkApi();
   const controller = new AuthController({ vault, api });
   return {

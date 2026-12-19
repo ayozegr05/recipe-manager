@@ -1,3 +1,4 @@
+import * as Crypto from 'expo-crypto';
 import { deferred, waitFor } from '@/test-utils/mem-store';
 import {
   ENTRY_KEY,
@@ -9,6 +10,7 @@ import {
   entryOf,
   loginBody,
   mkStack,
+  refreshBody,
   signInA,
   snap,
   standardAccounts,
@@ -324,5 +326,65 @@ describe('account switching', () => {
     const rd = await m.restart();
     expect(rd.kind === 'valid' && rd.entry.user.id).toBe('uB');
     expect(rd.kind === 'valid' && rd.entry.prevRev).toBeNull();
+  });
+});
+
+describe('native nonce generation (P1-01)', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('a native RNG failure is a controlled outcome — guest, zero mutations, never stuck connecting', async () => {
+    const m = mkStack();
+    m.api.on('login', () => loginBody('uA', SID_A, 'secA', 'atA'));
+    jest.spyOn(Crypto, 'getRandomBytesAsync').mockRejectedValueOnce(new Error('rng down'));
+    const r = await m.controller.signIn('a@x.test', TEST_PW);
+    expect(r.kind).toBe('entropy-unavailable');
+    expect(snap(m).status).toBe('guest'); // NOT 'connecting'
+    expect(m.sec.mutations + m.as.mutations).toBe(0); // nothing durable was attempted
+    const retry = await m.controller.signIn('a@x.test', TEST_PW); // entropy restored → recovers
+    expect(retry.kind).toBe('ok');
+    expect(snap(m).status).toBe('authenticated');
+  });
+
+  it('RNG failure on a refresh commit → expired (the rotated secret is unrecoverable), memory untouched', async () => {
+    const m = mkStack();
+    const a = await signInA(m);
+    m.api.on('refresh', () => refreshBody(SID_A, 'secA2', 'atA2'));
+    jest.spyOn(Crypto, 'getRandomBytesAsync').mockRejectedValueOnce(new Error('rng down'));
+    const n0 = m.sec.mutations + m.as.mutations;
+    const out = await m.controller.doRefresh({
+      gen: m.controller.currentGeneration,
+      rev: a.rev,
+      sid: SID_A,
+      userId: 'uA',
+      secret: a.refreshToken.split('.')[1]!,
+      token: a.refreshToken,
+      user: a.user,
+    });
+    expect(out.kind).toBe('expired');
+    expect(m.controller.activeEntry!.rev).toBe(a.rev); // no publication happened
+    expect(m.sec.mutations + m.as.mutations).toBe(n0); // the failed commit touched nothing durable
+    expect((await m.restart()).kind).toBe('valid'); // the prior pair still restores
+  });
+
+  it('nonce generation works with globalThis.crypto unavailable — the native path is the only path', async () => {
+    const g = globalThis as { crypto?: unknown };
+    const saved = g.crypto;
+    g.crypto = undefined;
+    try {
+      const m = mkStack();
+      await signInA(m);
+      expect(m.controller.activeEntry!.rev).toMatch(/^rev_[0-9a-f]{24}$/);
+    } finally {
+      g.crypto = saved;
+    }
+  });
+
+  it('every commit gets a fresh, unique revision nonce', async () => {
+    const m = mkStack();
+    const a = await signInA(m);
+    await m.controller.signOut();
+    const b = await signInA(m);
+    expect(b.rev).not.toBe(a.rev);
+    expect(b.rev).toMatch(/^rev_[0-9a-f]{24}$/);
   });
 });

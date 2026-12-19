@@ -486,3 +486,70 @@ describe('D34-01 — late remote logout must not publish an obsolete incomplete 
     expect(snap(m).status).toBe('authenticated');
   });
 });
+
+describe('bounded vault reads — hung reads never block the transition queue (P1-03)', () => {
+  it('hung reads on BOTH stores: confirmed mutations still deny → LOGGED_OUT in bounded time', async () => {
+    const m = mkStack({ readTimeoutMs: 30 });
+    await signInA(m);
+    m.sec.holdAlways('get', ENTRY_KEY);
+    m.as.holdAlways('get', PERMIT_KEY);
+    const r = await m.controller.signOut();
+    expect(r.outcome).toBe('LOGGED_OUT'); // the confirmed permit-removal mutation IS the evidence
+    expect(m.controller.cleanupObligations).toHaveLength(0);
+    expect((await m.restart()).kind).toBe('absent');
+  });
+
+  it('hung entry read alone: the independent permit mechanism still proves denial', async () => {
+    const m = mkStack({ readTimeoutMs: 30 });
+    await signInA(m);
+    m.sec.holdAlways('get', ENTRY_KEY);
+    const r = await m.controller.signOut();
+    expect(r.outcome).toBe('LOGGED_OUT');
+    expect(m.controller.cleanupObligations).toHaveLength(0);
+    expect((await m.restart()).kind).toBe('absent');
+  });
+
+  it('hung permit read alone: denial proceeds and the erasure still lands', async () => {
+    const m = mkStack({ readTimeoutMs: 30 });
+    await signInA(m);
+    m.as.holdAlways('get', PERMIT_KEY);
+    const r = await m.controller.signOut();
+    expect(r.outcome).toBe('LOGGED_OUT');
+    expect(m.controller.cleanupObligations).toHaveLength(0);
+    expect((await m.restart()).kind).toBe('absent');
+  });
+
+  it('hung reads + failing mutations → honest INCOMPLETE + retained obligation; queue stays free for retry', async () => {
+    const m = mkStack({ readTimeoutMs: 30 });
+    await signInA(m);
+    m.sec.holdAlways('get', ENTRY_KEY);
+    m.as.holdAlways('get', PERMIT_KEY);
+    m.as.failNext('del'); // the permit-removal mutation rejects without mutating
+    m.sec.failNext('del'); // the fallback entry delete rejects too
+    const r = await m.controller.signOut();
+    expect(r.outcome).toBe('SIGN_OUT_INCOMPLETE'); // unknown evidence never claims durable logout
+    expect(m.controller.cleanupObligations).toHaveLength(1);
+
+    const retry = await m.controller.retrySignOutCleanup(); // the hung reads did NOT hold the queue
+    expect(retry).toMatchObject({ kind: 'failed', verdict: 'uncertain' });
+    expect(m.controller.cleanupObligations).toHaveLength(1); // retained — nothing settled on unknowns
+
+    m.sec.release();
+    m.as.release();
+    const retry2 = await m.controller.retrySignOutCleanup();
+    expect(retry2.kind).toBe('ok');
+    expect(m.controller.cleanupObligations).toHaveLength(0);
+    expect((await m.restart()).kind).toBe('absent');
+  });
+
+  it('simulated restart: a hung restore read degrades to guest without clearing a VALID pair', async () => {
+    const m = mkStack({ readTimeoutMs: 30 });
+    await seedPair(m, 'rX');
+    m.sec.holdAlways('get', ENTRY_KEY);
+    await m.controller.hydrate();
+    expect(snap(m).status).toBe('guest'); // 'error' read → guest, NOT a crash and NOT a denial
+    expect(m.sec.mutations + m.as.mutations).toBe(0); // nothing mutated on unknown evidence
+    m.sec.release();
+    expect((await m.restart()).kind).toBe('valid'); // the pair was preserved — restart-safe
+  });
+});

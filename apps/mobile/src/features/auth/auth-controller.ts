@@ -110,6 +110,7 @@ export type CommitResult =
   | { kind: 'superseded-uncertain' }
   | { kind: 'write-uncertain' }
   | { kind: 'vault-unavailable' }
+  | { kind: 'entropy-unavailable' }
   | { kind: 'write-failed'; priorRemains: boolean };
 export type AuthenticateResult =
   CommitResult | { kind: 'rejected'; failure: RemoteFailure } | { kind: 'already-authenticated' };
@@ -400,9 +401,16 @@ export class AuthController {
     { gen, prevRev }: { gen: number; prevRev: string | null },
   ): Promise<CommitResult> {
     if (gen !== this.generation) return { kind: 'superseded' };
+    let rev: string;
+    try {
+      rev = await nonce(); // native CSPRNG — a failure is a controlled outcome, never a stuck 'connecting'
+    } catch {
+      return { kind: 'entropy-unavailable' };
+    }
+    if (gen !== this.generation) return { kind: 'superseded' }; // re-validate across the async boundary
     const entry: StoredEntry = {
       v: 1,
-      rev: nonce(),
+      rev,
       prevRev,
       refreshToken: tokens.refreshToken,
       user,
@@ -823,7 +831,23 @@ export class AuthController {
   authedRequest<T>(run: (bearer: string) => Promise<T>, options?: RequestOptions): Promise<T> {
     // an already-aborted caller never starts work (no protected call, no flight join)
     if (options?.signal?.aborted) return bounded(Promise.resolve() as Promise<T>, options);
-    return bounded(this.authedCore(run), options);
+    /**
+     * Inner cancellation probe — mirrors the waiter's abort/deadline bound.
+     * `bounded` only detaches the WAITER; without this probe the detached
+     * coroutine could still start a refresh flight or dispatch a protected
+     * retry. Checked after every await and immediately before every dispatch.
+     * It never touches the SHARED flight itself: another caller's waiter may
+     * still need it — a dead caller simply stops waiting and stops starting.
+     */
+    const deadlineMs = options?.deadlineMs ?? DEFAULT_REQUEST_DEADLINE_MS;
+    const deadlineAt = Date.now() + deadlineMs;
+    const dead = (): Error | null =>
+      options?.signal?.aborted
+        ? Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
+        : Date.now() >= deadlineAt
+          ? new ApiTimeoutError(deadlineMs)
+          : null;
+    return bounded(this.authedCore(run, dead), options);
   }
 
   private currentBearer(cap: Capture): string {
@@ -846,7 +870,14 @@ export class AuthController {
     throw new AuthSessionError('transient');
   }
 
-  private async authedCore<T>(run: (bearer: string) => Promise<T>): Promise<T> {
+  private async authedCore<T>(
+    run: (bearer: string) => Promise<T>,
+    dead: () => Error | null,
+  ): Promise<T> {
+    const throwIfDead = () => {
+      const e = dead();
+      if (e) throw e;
+    };
     const cap = this.capture();
     const a = this.active;
     if (!cap || !a || this.status === 'guest' || this.status === 'loading')
@@ -855,24 +886,32 @@ export class AuthController {
       try {
         const r = await run(bearer);
         if (cap.gen !== this.generation) throw new StaleGenerationError();
+        throwIfDead(); // cancelled/expired during the flight → never deliver, never retry
         return r;
       } catch (e) {
         if (cap.gen !== this.generation) throw new StaleGenerationError(); // obsolete rejection → stale
+        throwIfDead(); // cancelled/expired during the flight → no 401 refresh path
         throw e;
       }
     };
 
     let bearer = a.accessToken;
     if (!bearer) {
+      throwIfDead(); // dead caller must not start/join a refresh flight
+      const out = await this.refreshScoped(cap);
+      throwIfDead(); // died while the flight was pending → no finishFlight, no dispatch
       // authenticated/degraded without a bearer → JOIN the scoped flight; never a bearerless probe
-      bearer = await this.finishFlight(cap, await this.refreshScoped(cap));
+      bearer = await this.finishFlight(cap, out);
     }
+    throwIfDead(); // immediately before dispatch
     try {
       return await call(bearer);
     } catch (e) {
+      throwIfDead(); // cancelled/expired during the initial request → no retry path at all
       if (!(e instanceof ApiError && e.status === 401)) throw e;
     }
     // a REAL commit under this gen+session advanced the revision → reuse its bearer once (no rotation)
+    throwIfDead();
     const cur = this.active;
     if (
       cur &&
@@ -883,7 +922,10 @@ export class AuthController {
     ) {
       return call(cur.accessToken);
     }
-    const next = await this.finishFlight(cap, await this.refreshScoped(cap));
+    const out = await this.refreshScoped(cap);
+    throwIfDead(); // died while the retry flight was pending → no dispatch
+    const next = await this.finishFlight(cap, out);
+    throwIfDead(); // immediately before the retry dispatch
     return call(next);
   }
 }
