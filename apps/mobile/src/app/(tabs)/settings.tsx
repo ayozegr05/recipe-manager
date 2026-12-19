@@ -8,6 +8,7 @@ import { useTheme } from '@/design-system/theme/ThemeProvider';
 import type { AppearancePreference } from '@/design-system/tokens';
 import { spacing } from '@/design-system/tokens';
 import { AppText, Card, Chip, Screen } from '@/design-system/components';
+import { AccountCard } from '@/features/settings/AccountCard';
 import { DevHealthCard } from '@/features/settings/DevHealthCard';
 
 const APPEARANCE_OPTIONS: { id: AppearancePreference; label: MessageKey }[] = [
@@ -38,6 +39,11 @@ export default function SettingsScreen() {
       <AppText variant="display" style={styles.title} accessibilityRole="header">
         {t('settings.title')}
       </AppText>
+
+      <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
+        {t('settings.account.title')}
+      </AppText>
+      <AccountCard />
 
       <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
         {t('common.appearance.title')}

@@ -21,6 +21,7 @@ import { I18nProvider, useI18n } from '@/i18n';
 import { FavoritesProvider, useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { RecipesProvider, useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { RecipeDraftProvider } from '@/features/recipes/lib/RecipeDraftProvider';
+import { AuthProvider } from '@/features/auth/AuthProvider';
 
 function RootShell() {
   const { colors, mode, isReady: themeReady } = useTheme();
@@ -79,6 +80,7 @@ function RootShell() {
             name="recipe/preview"
             options={{ title: t('recipeEditor.previewTitle'), presentation: 'modal' }}
           />
+          <Stack.Screen name="(auth)" options={{ headerShown: false, presentation: 'modal' }} />
           <Stack.Screen name="credits" options={{ title: t('credits.title') }} />
           <Stack.Screen
             name="dev/design-system"
@@ -98,7 +100,9 @@ export default function RootLayout() {
           <FavoritesProvider>
             <RecipesProvider>
               <RecipeDraftProvider>
-                <RootShell />
+                <AuthProvider>
+                  <RootShell />
+                </AuthProvider>
               </RecipeDraftProvider>
             </RecipesProvider>
           </FavoritesProvider>
