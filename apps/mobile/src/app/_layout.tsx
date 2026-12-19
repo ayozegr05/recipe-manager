@@ -21,6 +21,14 @@ import { I18nProvider, useI18n } from '@/i18n';
 import { FavoritesProvider, useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { RecipesProvider, useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { RecipeDraftProvider } from '@/features/recipes/lib/RecipeDraftProvider';
+import { AuthProvider } from '@/features/auth/AuthProvider';
+
+/**
+ * The root stack is anchored on the guest-first tab navigator: `(tabs)` is
+ * always rendered underneath modal/deep-linked flows, so cold starts land on
+ * the recipe collection and the auth modal always has somewhere to dismiss to.
+ */
+export const unstable_settings = { anchor: '(tabs)' };
 
 function RootShell() {
   const { colors, mode, isReady: themeReady } = useTheme();
@@ -79,6 +87,7 @@ function RootShell() {
             name="recipe/preview"
             options={{ title: t('recipeEditor.previewTitle'), presentation: 'modal' }}
           />
+          <Stack.Screen name="(auth)" options={{ headerShown: false, presentation: 'modal' }} />
           <Stack.Screen name="credits" options={{ title: t('credits.title') }} />
           <Stack.Screen
             name="dev/design-system"
@@ -98,7 +107,9 @@ export default function RootLayout() {
           <FavoritesProvider>
             <RecipesProvider>
               <RecipeDraftProvider>
-                <RootShell />
+                <AuthProvider>
+                  <RootShell />
+                </AuthProvider>
               </RecipeDraftProvider>
             </RecipesProvider>
           </FavoritesProvider>

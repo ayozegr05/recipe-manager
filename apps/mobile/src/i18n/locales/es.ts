@@ -290,6 +290,67 @@ export const es: Messages = {
   'settings.developer.title': 'Desarrollo',
   'settings.developer.showcase': 'Vitrina del sistema de diseño',
 
+  'auth.or': 'o',
+  'auth.localDataNote':
+    'Tus recetas se quedan en este dispositivo: iniciar sesión nunca las borra ni las sube.',
+  'auth.connecting': 'Conectando: protegiendo tu sesión…',
+  'auth.signIn.title': 'Iniciar sesión',
+  'auth.signIn.submit': 'Iniciar sesión',
+  'auth.signIn.submitting': 'Iniciando sesión…',
+  'auth.register.title': 'Crear cuenta',
+  'auth.register.submit': 'Crear cuenta',
+  'auth.register.submitting': 'Creando cuenta…',
+  'auth.register.haveAccount': 'Ya tengo una cuenta',
+  'auth.field.displayName': 'Nombre visible',
+  'auth.field.displayNamePlaceholder': 'Chef Ana',
+  'auth.field.email': 'Correo electrónico',
+  'auth.field.emailPlaceholder': 'tu@ejemplo.com',
+  'auth.field.password': 'Contraseña',
+  'auth.field.confirmPassword': 'Confirmar contraseña',
+  'auth.field.reveal': 'Mostrar contraseña',
+  'auth.field.conceal': 'Ocultar contraseña',
+  'auth.error.invalidCredentials': 'Correo o contraseña incorrectos',
+  'auth.error.emailTaken': 'Ya existe una cuenta con este correo',
+  'auth.error.emailInvalid': 'Introduce un correo electrónico válido',
+  'auth.error.passwordLength': 'La contraseña debe tener entre 10 y 128 caracteres',
+  'auth.error.passwordMismatch': 'Las contraseñas no coinciden',
+  'auth.error.displayNameInvalid': 'Introduce un nombre visible (máximo 80 caracteres)',
+  'auth.error.rateLimited': 'Demasiados intentos. Inténtalo de nuevo en un momento.',
+  'auth.error.rateLimitedIn': 'Demasiados intentos. Inténtalo de nuevo en %{seconds} s.',
+  'auth.error.offline':
+    'No se puede conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.',
+  'auth.error.server': 'Algo salió mal por nuestra parte. Inténtalo más tarde.',
+  'auth.error.storage':
+    'No se pudo guardar tu sesión de forma segura en este dispositivo. Inténtalo de nuevo.',
+  'auth.error.storageUncertain':
+    'No pudimos confirmar que tu sesión se guardara de forma segura en este dispositivo.',
+
+  'settings.account.title': 'Cuenta',
+  'settings.account.guestHint':
+    'Inicia sesión en tu cuenta de RecipMe. Las recetas y fotos se quedan en este dispositivo.',
+  'settings.account.signInCta': 'Iniciar sesión / Crear cuenta',
+  'settings.account.signOut': 'Cerrar sesión',
+  'settings.account.offline': 'Sin conexión',
+  'settings.account.offlineHint':
+    'Sin conexión: tu sesión se conserva. Todo funciona sin conexión.',
+  'settings.account.avatarLabel': 'Iniciales de la cuenta %{initials}',
+  'settings.account.signOutDialog.title': '¿Cerrar sesión?',
+  'settings.account.signOutDialog.body':
+    'Tus recetas, fotos y favoritos se quedan en este dispositivo: cerrar sesión nunca los borra. Si no tienes conexión, la sesión del servidor puede seguir activa.',
+  'settings.account.notice.expired': 'La sesión ha caducado.',
+  'settings.account.notice.expiredBody':
+    'Vuelve a iniciar sesión cuando quieras. Tus recetas están a salvo en este dispositivo.',
+  'settings.account.notice.localOnly': 'Sesión cerrada en este dispositivo.',
+  'settings.account.notice.localOnlyBody':
+    'La sesión del servidor puede seguir activa. Tus recetas no se ven afectadas.',
+  'settings.account.notice.incomplete': 'No se pudo terminar de cerrar la sesión.',
+  'settings.account.notice.incompleteBody': 'Tus recetas locales no se ven afectadas.',
+  'settings.account.notice.pending':
+    'Aún quedan datos de inicio de sesión sin borrar en este dispositivo.',
+  'settings.account.notice.pendingBody': 'Tus recetas locales no se ven afectadas.',
+  'settings.account.retryCleanup': 'Reintentar la limpieza del cierre de sesión',
+  'settings.account.retryPending': 'La limpieza aún no está completa. Puedes volver a intentarlo.',
+
   'states.loading.title': 'Cargando',
   'states.empty.title': 'Aún no hay nada aquí',
   'states.error.title': 'Algo salió mal',
