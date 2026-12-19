@@ -10,6 +10,8 @@ export function dismissAuthFlow(): void {
   if (router.canDismiss()) {
     router.dismissAll();
   } else {
-    router.navigate('/(tabs)' as Href);
+    // replace, not navigate: pushing (tabs) on top of the modal would let
+    // Back return to the auth flow.
+    router.replace('/(tabs)' as Href);
   }
 }

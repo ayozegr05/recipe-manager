@@ -1,6 +1,7 @@
 import { act } from '@testing-library/react-native';
 import { router } from 'expo-router';
 import { fireEvent, renderRouter, screen, testRouter, waitFor } from 'expo-router/testing-library';
+import { dismissAuthFlow } from '@/features/auth/auth-modal';
 import * as RootLayoutModule from '../_layout';
 import * as TabsLayoutModule from '../(tabs)/_layout';
 import * as TabsIndexModule from '../(tabs)/index';
@@ -119,6 +120,23 @@ describe('auth navigation (D-P1)', () => {
     expect(router.canDismiss()).toBe(true);
     await testRouter.dismissAll();
     await waitFor(() => expect(guestHome()).toBeTruthy());
+    expect(r.getSegments()).toEqual(['(tabs)']);
+  });
+
+  it('the nothing-dismissible fallback replaces the stack — Back cannot return to auth', async () => {
+    const r = await renderRouter(appTree, { initialUrl: '/login' });
+    // Force the modal-only condition D-P1 produced before the anchor: with no
+    // dismissible route, dismissAll would dispatch POP_TO_TOP, and a plain
+    // navigate would leave the modal reachable via Back.
+    const spy = jest.spyOn(router, 'canDismiss').mockReturnValue(false);
+    try {
+      await act(async () => dismissAuthFlow());
+    } finally {
+      spy.mockRestore();
+    }
+    await waitFor(() => expect(guestHome()).toBeTruthy());
+    expect(r.getSegments()).toEqual(['(tabs)']);
+    await testRouter.back();
     expect(r.getSegments()).toEqual(['(tabs)']);
   });
 });
