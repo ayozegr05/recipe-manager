@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { router, type Href } from 'expo-router';
+import { dismissAuthFlow } from '@/features/auth/auth-modal';
 import { useI18n } from '@/i18n';
 import { spacing } from '@/design-system/tokens';
 import {
@@ -62,7 +63,7 @@ export default function RegisterScreen() {
     try {
       const result = await auth.signUp(displayName.trim(), email.trim().toLowerCase(), password);
       if (result.kind === 'ok' || result.kind === 'already-authenticated') {
-        router.dismissAll();
+        dismissAuthFlow();
         return;
       }
       const message = messageForResult(result);

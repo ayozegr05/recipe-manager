@@ -1,9 +1,10 @@
-import { Stack, router } from 'expo-router';
+import { Stack } from 'expo-router';
 import { X } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { useFontsLoaded } from '@/design-system/fonts';
 import { IconButton } from '@/design-system/components';
+import { dismissAuthFlow } from '@/features/auth/auth-modal';
 
 /** Modal auth flow (guest-first: reachable only from Settings → Account). */
 export default function AuthLayout() {
@@ -22,7 +23,7 @@ export default function AuthLayout() {
             icon={X}
             tone="text"
             accessibilityLabel={t('common.close')}
-            onPress={() => router.dismissAll()}
+            onPress={dismissAuthFlow}
           />
         ),
       }}

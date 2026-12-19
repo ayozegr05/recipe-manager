@@ -51,7 +51,7 @@ describe('AccountCard — guest', () => {
     await hydrated(m);
     expect(screen.getByText(/Recipes and photos stay on this device/)).toBeTruthy();
     await fireEvent.press(screen.getByRole('button', { name: 'Sign in / Create account' }));
-    expect(router.push).toHaveBeenCalledWith('/login');
+    expect(router.push).toHaveBeenCalledWith('/login', { withAnchor: true });
   });
 
   it('shows a neutral loading state until hydration settles (never blocks the app)', async () => {

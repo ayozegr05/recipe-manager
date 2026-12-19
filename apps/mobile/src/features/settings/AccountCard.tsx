@@ -198,7 +198,7 @@ export function AccountCard() {
         <Button
           title={t('settings.account.signInCta')}
           style={styles.action}
-          onPress={() => router.push('/login' as Href)}
+          onPress={() => router.push('/login' as Href, { withAnchor: true })}
         />
       </Card>
     </View>

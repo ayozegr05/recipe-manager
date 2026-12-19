@@ -16,7 +16,13 @@ import LoginScreen from '../(auth)/login';
 import RegisterScreen from '../(auth)/register';
 
 jest.mock('expo-router', () => ({
-  router: { push: jest.fn(), replace: jest.fn(), dismissAll: jest.fn(), navigate: jest.fn() },
+  router: {
+    push: jest.fn(),
+    replace: jest.fn(),
+    dismissAll: jest.fn(),
+    navigate: jest.fn(),
+    canDismiss: jest.fn(() => true),
+  },
   Stack: { Screen: () => null },
   useLocalSearchParams: () => ({}),
 }));
