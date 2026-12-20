@@ -63,14 +63,92 @@ export interface LocalRecipe {
   steps: RecipeStep[];
   /** Local recipes carry no demo tags; kept for Recipe shape parity. */
   tags: readonly string[];
+  /**
+   * Store-managed local revision — bumped by the local store on EVERY
+   * persisted save (Phase 4D migration compare-and-delete fence). The
+   * form never sets it; absent on pre-4C records reads as 0.
+   */
+  localRev?: number;
   createdAt: string;
   updatedAt: string;
 }
 
-export type Recipe = DemoRecipe | LocalRecipe;
+/**
+ * Photo subdoc of a synced recipe — resolved remote asset. `url` is the
+ * verified provider URL (CDN); `publicId`/`provider` are server-derived
+ * and informational on-device.
+ */
+export interface RemoteRecipePhoto {
+  id: string;
+  url: string;
+  publicId?: string;
+  provider?: 'cloudinary' | 'local';
+  width?: number;
+  height?: number;
+  bytes?: number;
+}
+
+/**
+ * Server-owned recipe record as cached on-device (Phase 4C). `id` is the
+ * server ObjectId — `clientId` is the immutable idempotency key the
+ * first create used. `rev` is the ONLY concurrency token (fenced
+ * writes); `updatedAt` is display/sort data, never a fence.
+ */
+export interface SyncedRecipe {
+  /** Server ObjectId (24-hex) — never `local-` prefixed. */
+  id: string;
+  /** `local-<uuid>` | `mr-<uuid>` — immutable create-intent key. */
+  clientId: string;
+  /** Server-managed fencing token. */
+  rev: number;
+  title: string;
+  description?: string;
+  categoryId: CategoryId;
+  prepMinutes: number;
+  cookMinutes?: number;
+  minutes: number;
+  difficulty: RecipeDifficulty;
+  servings: number;
+  photos: RemoteRecipePhoto[];
+  coverPhotoId?: string;
+  ingredients: RecipeIngredient[];
+  steps: RecipeStep[];
+  favorite: boolean;
+  tags: readonly string[];
+  source?: { type: string; url?: string };
+  /** A write's outcome is unresolved — the record is write-blocked (§6.1/§10). */
+  pendingSync?: boolean;
+  /** Server state diverged from a local intent — surfaced, never auto-merged. */
+  conflicted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** User-authored records regardless of which store owns them. */
+export type OwnedRecipe = LocalRecipe | SyncedRecipe;
+
+export type Recipe = DemoRecipe | OwnedRecipe;
 
 export function isLocalRecipe(recipe: Recipe): recipe is LocalRecipe {
   return recipe.id.startsWith(LOCAL_RECIPE_ID_PREFIX);
+}
+
+/** Synced records carry `rev` + `clientId` — field presence, not id shape. */
+export function isSyncedRecipe(recipe: Recipe): recipe is SyncedRecipe {
+  return (
+    typeof (recipe as SyncedRecipe).rev === 'number' &&
+    typeof (recipe as SyncedRecipe).clientId === 'string'
+  );
+}
+
+/** Editable records = every user-owned recipe (local or synced); demo is read-only. */
+export function isOwnedRecipe(recipe: Recipe): recipe is OwnedRecipe {
+  return isLocalRecipe(recipe) || isSyncedRecipe(recipe);
+}
+
+/** Photo file names owned by a record — synced photos are remote URLs, not files. */
+export function localPhotoFileNames(recipe: OwnedRecipe): string[] {
+  return isLocalRecipe(recipe) ? recipe.photos.map((p) => p.fileName) : [];
 }
 
 /** Absolute file URI for a stored photo file name. */
@@ -78,8 +156,12 @@ export function photoFileUri(fileName: string): string {
   return new File(Paths.document, RECIPE_PHOTOS_DIR, fileName).uri;
 }
 
-/** Cover image for lists/cards: bundled asset or the stored cover photo. */
+/** Cover image for lists/cards: bundled asset, remote URL or stored cover photo. */
 export function recipeCoverSource(recipe: Recipe): ImageSourcePropType | undefined {
+  if (isSyncedRecipe(recipe)) {
+    const cover = recipe.photos.find((p) => p.id === recipe.coverPhotoId) ?? recipe.photos[0];
+    return cover ? { uri: cover.url } : undefined;
+  }
   if (isLocalRecipe(recipe)) {
     const cover = recipe.photos.find((p) => p.id === recipe.coverPhotoId) ?? recipe.photos[0];
     return cover ? { uri: photoFileUri(cover.fileName) } : undefined;
@@ -87,8 +169,11 @@ export function recipeCoverSource(recipe: Recipe): ImageSourcePropType | undefin
   return recipe.image;
 }
 
-/** All photos for the detail hero: bundled asset or the ordered gallery. */
+/** All photos for the detail hero: bundled asset, remote gallery or the local gallery. */
 export function recipePhotoSources(recipe: Recipe): ImageSourcePropType[] {
+  if (isSyncedRecipe(recipe)) {
+    return recipe.photos.map((p) => ({ uri: p.url }));
+  }
   if (isLocalRecipe(recipe)) {
     return recipe.photos.map((p) => ({ uri: photoFileUri(p.fileName) }));
   }
@@ -252,6 +337,10 @@ export function validateStoredRecipe(value: unknown): LocalRecipe | null {
     value.steps.length === 0 ||
     !value.steps.every(isValidStep) ||
     !hasUniqueIds(value.steps as RecipeStep[]) ||
+    (value.localRev != null &&
+      (typeof value.localRev !== 'number' ||
+        !Number.isInteger(value.localRev) ||
+        value.localRev < 1)) ||
     !isValidIsoDate(value.createdAt) ||
     !isValidIsoDate(value.updatedAt)
   ) {
@@ -266,4 +355,89 @@ export function validateStoredRecipe(value: unknown): LocalRecipe | null {
     return null;
   }
   return value as unknown as LocalRecipe;
+}
+
+// ─── Synced-record validation (remote cache) ─────────────────────────────
+// Same fail-closed discipline as local records: a corrupt or foreign cache
+// entry must never reach the collection.
+
+const SERVER_ID = /^[0-9a-f]{24}$/i;
+const CLIENT_ID = /^(local|mr)-[A-Za-z0-9_-]{1,64}$/;
+const PHOTO_PROVIDERS = new Set(['cloudinary', 'local']);
+
+function isValidRemotePhoto(value: unknown): value is RemoteRecipePhoto {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    value.id !== '' &&
+    typeof value.url === 'string' &&
+    /^https?:\/\//.test(value.url) &&
+    (value.publicId == null || typeof value.publicId === 'string') &&
+    (value.provider == null || PHOTO_PROVIDERS.has(value.provider as string)) &&
+    (value.width == null || isPositiveInt(value.width, 100_000)) &&
+    (value.height == null || isPositiveInt(value.height, 100_000)) &&
+    (value.bytes == null || isPositiveInt(value.bytes, 1e9))
+  );
+}
+
+/** Returns the record when valid, null when it should be discarded. */
+export function validateSyncedRecipe(value: unknown): SyncedRecipe | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.id !== 'string' ||
+    !SERVER_ID.test(value.id) ||
+    typeof value.clientId !== 'string' ||
+    !CLIENT_ID.test(value.clientId) ||
+    typeof value.rev !== 'number' ||
+    !Number.isInteger(value.rev) ||
+    value.rev < 1 ||
+    typeof value.title !== 'string' ||
+    value.title.trim() === '' ||
+    (value.description != null && typeof value.description !== 'string') ||
+    typeof value.categoryId !== 'string' ||
+    !CATEGORIES.has(value.categoryId) ||
+    !isPositiveInt(value.prepMinutes, RECIPE_MAX_MINUTES) ||
+    (value.cookMinutes != null && !isPositiveInt(value.cookMinutes, RECIPE_MAX_MINUTES)) ||
+    typeof value.minutes !== 'number' ||
+    !Number.isFinite(value.minutes) ||
+    value.minutes !== value.prepMinutes + ((value.cookMinutes as number | undefined) ?? 0) ||
+    typeof value.difficulty !== 'string' ||
+    !DIFFICULTIES.has(value.difficulty) ||
+    !isPositiveInt(value.servings, MAX_STORED_SERVINGS) ||
+    (value.servings as number) < MIN_STORED_SERVINGS ||
+    typeof value.favorite !== 'boolean' ||
+    !Array.isArray(value.photos) ||
+    value.photos.length > MAX_RECIPE_PHOTOS ||
+    !value.photos.every(isValidRemotePhoto) ||
+    !hasUniqueIds(value.photos as RemoteRecipePhoto[]) ||
+    !Array.isArray(value.tags) ||
+    !value.tags.every((tag) => typeof tag === 'string') ||
+    !Array.isArray(value.ingredients) ||
+    value.ingredients.length === 0 ||
+    !value.ingredients.every(isValidIngredient) ||
+    !hasUniqueIds(value.ingredients as RecipeIngredient[]) ||
+    !Array.isArray(value.steps) ||
+    value.steps.length === 0 ||
+    !value.steps.every(isValidStep) ||
+    !hasUniqueIds(value.steps as RecipeStep[]) ||
+    (value.source != null &&
+      (!isRecord(value.source) ||
+        typeof value.source.type !== 'string' ||
+        (value.source.url != null && typeof value.source.url !== 'string'))) ||
+    (value.pendingSync != null && value.pendingSync !== true) ||
+    (value.conflicted != null && value.conflicted !== true) ||
+    !isValidIsoDate(value.createdAt) ||
+    !isValidIsoDate(value.updatedAt)
+  ) {
+    return null;
+  }
+  const coverPhotoId = value.coverPhotoId;
+  if (
+    coverPhotoId != null &&
+    (typeof coverPhotoId !== 'string' ||
+      !(value.photos as RemoteRecipePhoto[]).some((p) => p.id === coverPhotoId))
+  ) {
+    return null;
+  }
+  return value as unknown as SyncedRecipe;
 }

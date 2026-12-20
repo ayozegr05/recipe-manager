@@ -108,15 +108,15 @@ export default function RootLayout() {
     <GestureHandlerRootView style={{ flex: 1 }}>
       <ThemeProvider>
         <I18nProvider>
-          <FavoritesProvider>
+          <AuthProvider>
             <RecipesProvider>
-              <RecipeDraftProvider>
-                <AuthProvider>
+              <FavoritesProvider>
+                <RecipeDraftProvider>
                   <RootShell />
-                </AuthProvider>
-              </RecipeDraftProvider>
+                </RecipeDraftProvider>
+              </FavoritesProvider>
             </RecipesProvider>
-          </FavoritesProvider>
+          </AuthProvider>
         </I18nProvider>
       </ThemeProvider>
     </GestureHandlerRootView>

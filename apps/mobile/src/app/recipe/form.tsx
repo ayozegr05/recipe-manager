@@ -36,6 +36,7 @@ import {
   type RecipeDraft,
 } from '@/features/recipes/lib/recipe-draft';
 import { LocalRecipeStoreError } from '@/features/recipes/lib/local-recipe-store';
+import { RemoteRecipeStoreError } from '@/features/recipes/lib/remote-recipe-store';
 import {
   capturePhotoFromCamera,
   createId,
@@ -432,7 +433,7 @@ export default function RecipeFormScreen() {
         createdAt: sourceRecipe?.createdAt ?? now,
         updatedAt: now,
       };
-      await saveLocalRecipe(recipe);
+      const saved = await saveLocalRecipe(recipe);
       // Save committed — the provider already reaped files dropped
       // from the stored record against every confirmed recipe; staged
       // files this session ended up not using can leave too.
@@ -445,18 +446,24 @@ export default function RecipeFormScreen() {
       pendingIdRef.current = null;
       const backToDetail = sourceRecipe != null;
       clearDraft();
-      setSavedTarget({ id: recipe.id, backToDetail });
+      // Navigate via the SAVED record — a remote save returns the
+      // server id, which replaces the local draft id in the collection.
+      setSavedTarget({ id: saved.id, backToDetail });
     } catch (error) {
       setSaveFailed(true); // draft untouched — the user can retry
       setSaveErrorDetail(error instanceof Error ? error.message : String(error));
-      if (error instanceof LocalRecipeStoreError && error.reason === 'write-uncertain') {
+      const reason =
+        error instanceof LocalRecipeStoreError || error instanceof RemoteRecipeStoreError
+          ? error.reason
+          : null;
+      if (reason === 'write-uncertain') {
         // The write's landing could not be proven: photo files of this
         // session might already be referenced by stored data. Once
         // armed, the protection survives every later failure — only a
         // confirmed save clears it.
         uncertainWriteRef.current = true;
       }
-      if (error instanceof LocalRecipeStoreError && error.reason === 'writes-blocked') {
+      if (reason === 'writes-blocked') {
         // The store refuses further writes until a reliable
         // re-hydration — tell the user to restart the app.
         setSaveBlocked(true);
