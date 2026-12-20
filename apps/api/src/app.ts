@@ -13,6 +13,8 @@ import { toLogSafeError } from './core/logsafe';
 import { createAuthRouter } from './modules/auth/auth.routes';
 import { healthRouter } from './modules/health/health.routes';
 import { createRecipesRouter } from './modules/recipes/recipes.routes';
+import { createLocalPhotoProvider } from './modules/photos/local-provider';
+import { localUploadReceiver } from './modules/photos/photos.routes';
 import { usersRouter } from './modules/users/users.routes';
 
 /**
@@ -84,6 +86,20 @@ export function createApp(options: AppOptions = {}): Express {
   // (INVALID_JSON, PAYLOAD_TOO_LARGE, VALIDATION_ERROR) still carry
   // `Cache-Control: no-store` (Phase 3C).
   app.use('/api/v1/auth', noStore, express.json({ limit: authBodyLimit }));
+  // Dev-only binary receiver for LocalPhotoProvider (Phase 4B): mounted
+  // ONLY under PHOTO_PROVIDER=local + UPLOADS_DIR + base URL, BEFORE the
+  // JSON parser (raw body), write-confined by the provider itself.
+  if (config.PHOTO_PROVIDER === 'local' && config.UPLOADS_DIR && config.PHOTO_LOCAL_BASE_URL) {
+    const localProvider = createLocalPhotoProvider({
+      dir: config.UPLOADS_DIR,
+      baseUrl: config.PHOTO_LOCAL_BASE_URL,
+    });
+    app.use(
+      '/api/v1/dev-photo-uploads',
+      express.raw({ type: () => true, limit: '15mb' }),
+      localUploadReceiver(localProvider),
+    );
+  }
   app.use(express.json({ limit: jsonLimit }));
 
   const authLimiter = createRateLimiter({

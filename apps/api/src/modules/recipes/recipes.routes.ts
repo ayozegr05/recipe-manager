@@ -26,14 +26,19 @@ import {
   updateRecipe,
 } from './recipes.service';
 import { toPublicRecipe } from './recipe.model';
+import { getPhotoProvider, type PhotoProvider } from '../photos/photo-provider';
+import { registerPhotoRoutes } from '../photos/photos.routes';
 
 /**
- * /api/v1/recipes — Phase 4A. Every route is owner-scoped
- * (`ownerId = req.auth.userId`) — a foreign id returns 404, never a
- * leak. Recipe payloads are account data → noStore. Mutating verbs sit
- * behind the per-user write limiter.
+ * /api/v1/recipes — Phase 4A (+4B photo subroutes). Every route is
+ * owner-scoped (`ownerId = req.auth.userId`) — a foreign id returns
+ * 404, never a leak. Recipe payloads are account data → noStore.
+ * Mutating verbs sit behind the per-user write limiter.
  */
-export function createRecipesRouter(writeLimiter: RequestHandler): Router {
+export function createRecipesRouter(
+  writeLimiter: RequestHandler,
+  photoProvider?: PhotoProvider,
+): Router {
   const router = Router();
   router.use(noStore, requireAuth);
 
@@ -192,6 +197,9 @@ export function createRecipesRouter(writeLimiter: RequestHandler): Router {
       res.json({ recipe: toPublicRecipe(recipe) });
     },
   );
+
+  // Phase 4B — /:id/photos/sign | /:id/photos | /:id/photos/:photoId
+  registerPhotoRoutes(router, writeLimiter, photoProvider ?? getPhotoProvider());
 
   return router;
 }

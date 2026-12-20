@@ -90,6 +90,21 @@ export const envSchema = z.object({
   RECIPES_WRITE_RATE_LIMIT_MAX: blankIsUnset(
     z.coerce.number().int().min(1).max(100_000).default(120),
   ),
+  /**
+   * Photo provider selection (Phase 4B). Unset → 'cloudinary' (prod
+   * semantics: missing creds make every photo call fail 503, never
+   * silently fall back). 'local' is a dev/test seam — it must NEVER be
+   * enabled implicitly.
+   */
+  PHOTO_PROVIDER: blankIsUnset(z.enum(['cloudinary', 'local']).optional()),
+  CLOUDINARY_CLOUD_NAME: blankIsUnset(z.string().min(1).optional()),
+  CLOUDINARY_API_KEY: blankIsUnset(z.string().min(1).optional()),
+  /** Server-side secret — used only for signature computation, never serialized or logged. */
+  CLOUDINARY_API_SECRET: blankIsUnset(z.string().min(1).optional()),
+  /** Dev/test only: directory the LocalPhotoProvider confines writes to. */
+  UPLOADS_DIR: blankIsUnset(z.string().min(1).optional()),
+  /** Dev/test only: absolute base URL the local provider hands to clients for upload/verify. */
+  PHOTO_LOCAL_BASE_URL: blankIsUnset(z.string().url().optional()),
   /** Socket inactivity bound while no request is in-flight — reaps stalled
    * reception and idle sockets via a safe close (see applyServerTimeouts). */
   SERVER_HEADERS_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(15_000)),
