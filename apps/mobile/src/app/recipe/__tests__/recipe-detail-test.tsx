@@ -4,6 +4,9 @@ import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { LOCAL_RECIPES_STORAGE_KEY } from '@/features/recipes/lib/local-recipe-store';
 import type { LocalRecipe } from '@/features/recipes/data/local-recipe';
 import { draftToRecipe, emptyDraft } from '@/features/recipes/lib/recipe-draft';
+import type { SyncedRecipe } from '@/features/recipes/data/local-recipe';
+import { createRemoteRecipeStore } from '@/features/recipes/lib/remote-recipe-store';
+import { FakeRecipesBackend, memoryStorage } from '@/test-utils/fake-recipes-backend';
 import RecipeDetailScreen from '../[id]';
 
 // expo-router — navigation is asserted through mocks.
@@ -227,5 +230,83 @@ describe('RecipeDetailScreen — delete flow', () => {
     await fireEvent.press(screen.getByTestId('detail-delete-confirm-delete'));
     await waitFor(() => expect(mockReplace).toHaveBeenCalledWith('/'));
     expect(mockBack).not.toHaveBeenCalled();
+  });
+});
+
+const REMOTE_OWNER = { gen: 1, sid: 'sidA', userId: 'aaaaaaaaaaaaaaaaaaaaaaaa' };
+
+/** Real RemoteRecipeStore over the in-memory backend — DELETE/PATCH counted. */
+function remoteFixture(favorite: boolean) {
+  const backend = new FakeRecipesBackend();
+  const storage = memoryStorage();
+  const doc = backend.serverCreate({
+    clientId: 'local-aaaaaaaa-0000-4000-8000-000000000000',
+    contentHash: 'h1',
+    title: 'Synced fav',
+    categoryId: 'mains',
+    prepMinutes: 10,
+    minutes: 10,
+    difficulty: 'easy',
+    servings: 4,
+    ingredients: [{ id: 'i', customName: 'X', quantity: 1, unit: 'unit' }] as never,
+    steps: [{ id: 's', text: 'Do it.' }],
+    favorite,
+    tags: [],
+  });
+  const store = createRemoteRecipeStore({
+    api: backend.asApi(),
+    authedRequest: (run) => run('test-bearer'),
+    isOwner: () => true,
+    owner: REMOTE_OWNER,
+    storage,
+  });
+  return { backend, storage, store, doc };
+}
+
+describe('RecipeDetailScreen — synced delete (P1/P2 audit round 3)', () => {
+  it('deleting a synced favorite sends exactly one DELETE and zero PATCHes', async () => {
+    const { backend, store, doc } = remoteFixture(true);
+    mockRouteParams = { id: doc.id };
+    await renderWithProviders(<RecipeDetailScreen />, { store });
+    await waitFor(() => screen.getByTestId('detail-menu-button'));
+
+    const before = { update: backend.calls.update, remove: backend.calls.remove };
+    await fireEvent.press(screen.getByTestId('detail-menu-button'));
+    await fireEvent.press(screen.getByTestId('detail-menu-delete'));
+    await waitFor(() => screen.getByTestId('detail-delete-confirm'));
+    await fireEvent.press(screen.getByTestId('detail-delete-confirm-delete'));
+
+    await waitFor(() => expect(mockBack).toHaveBeenCalled());
+    // Exactly one DELETE — and NO PATCH: the old cleanup toggled the
+    // server-side favorite through the recipes lane on a tombstoned id.
+    expect(backend.calls.remove).toBe(before.remove + 1);
+    expect(backend.calls.update).toBe(before.update);
+    await expect(backend.get('', doc.id)).rejects.toMatchObject({ status: 410 });
+  });
+
+  it('a record moved while the confirm dialog is open conflicts — rev 2 preserved', async () => {
+    const { backend, store, doc } = remoteFixture(false);
+    mockRouteParams = { id: doc.id };
+    await renderWithProviders(<RecipeDetailScreen />, { store });
+    await waitFor(() => screen.getByTestId('detail-menu-button'));
+
+    // Dialog opens at rev 1 — confirmRev is captured NOW.
+    await fireEvent.press(screen.getByTestId('detail-menu-button'));
+    await fireEvent.press(screen.getByTestId('detail-menu-delete'));
+    await waitFor(() => screen.getByTestId('detail-delete-confirm'));
+
+    // The record moves to rev 2 (another device / lane write) BEFORE
+    // the user taps confirm.
+    const rec = (await store.hydrate()).recipes.find((r) => r.id === doc.id) as SyncedRecipe;
+    await store.save({ ...rec, title: 'moved elsewhere' });
+    expect(backend.docs.get(doc.id)!.rev).toBe(2);
+
+    await fireEvent.press(screen.getByTestId('detail-delete-confirm-delete'));
+    // The DELETE fences on the captured rev 1 → honest conflict; the
+    // dialog shows the reason and rev 2 survives untouched.
+    await waitFor(() => screen.getByTestId('detail-delete-confirm-error'));
+    expect(mockBack).not.toHaveBeenCalled();
+    expect(backend.docs.get(doc.id)!.title).toBe('moved elsewhere');
+    expect(backend.docs.get(doc.id)!.rev).toBe(2);
   });
 });

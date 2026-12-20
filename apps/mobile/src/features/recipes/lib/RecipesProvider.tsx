@@ -85,12 +85,16 @@ interface RecipesContextValue {
   /** Persist an owned recipe (create or update). Rejects on failure. */
   saveLocalRecipe(recipe: OwnedRecipe): Promise<StoredRecipe>;
   /**
-   * Delete an owned recipe. The collection updates only after the store
-   * confirms the write — a failed or ambiguous removal leaves state and
-   * any local photo files untouched. On success, photo files not
-   * referenced by any remaining recipe are deleted.
+   * Delete an owned recipe. `baseRev` is the revision the caller
+   * confirmed deleting (captured when the confirmation UI opened) —
+   * fenced end-to-end so a record that moved mid-confirmation conflicts
+   * instead of deleting a newer rev. When omitted, the rev is resolved
+   * from the bound collection at call time. The collection updates only
+   * after the store confirms the write — a failed or ambiguous removal
+   * leaves state and any local photo files untouched. On success, photo
+   * files not referenced by any remaining recipe are deleted.
    */
-  removeLocalRecipe(id: string): Promise<void>;
+  removeLocalRecipe(id: string, baseRev?: number): Promise<void>;
 }
 
 const RecipesContext = createContext<RecipesContextValue | null>(null);
@@ -282,16 +286,18 @@ export function RecipesProvider({
   );
 
   const removeLocalRecipe = useCallback(
-    async (id: string) => {
+    async (id: string, confirmedRev?: number) => {
       // Same binding rule as save: capture the store, re-validate before
       // ANY state or file mutation after the await.
       const store = storeRef.current;
-      // The rev the user CONFIRMED deleting — captured at call time from
-      // the bound collection and fenced end-to-end through the store
-      // queue and the API (P1: a queued write landing first conflicts,
-      // never silently rebases the delete onto a newer rev).
+      // The rev the user CONFIRMED deleting — passed explicitly by the
+      // confirmation UI (captured at dialog open); when absent, resolved
+      // from the bound collection at call time. Either way it is fenced
+      // end-to-end through the store queue and the API (P1: a queued
+      // write landing first conflicts, never silently rebases).
       const target = boundRef.current.recipes.find((r) => r.id === id);
-      const baseRev = target != null && isSyncedRecipe(target) ? target.rev : undefined;
+      const baseRev =
+        confirmedRev ?? (target != null && isSyncedRecipe(target) ? target.rev : undefined);
       try {
         await store.remove(id, baseRev);
       } catch (e) {

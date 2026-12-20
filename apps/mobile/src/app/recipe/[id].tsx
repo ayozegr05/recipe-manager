@@ -8,7 +8,7 @@ import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { EmptyState, IconButton, Screen, type Anchor } from '@/design-system/components';
 import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
-import { isOwnedRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
+import { isOwnedRecipe, isSyncedRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
 import { RecipeDetailView } from '@/features/recipes/components/RecipeDetailView';
 import {
   ConfirmDeleteRecipeDialog,
@@ -53,6 +53,10 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
   const menuAnchorRef = useRef<HostInstance>(null);
   const [menuAnchor, setMenuAnchor] = useState<Anchor | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  // The rev the user confirmed deleting — captured when the dialog
+  // OPENS, so a record that moved mid-confirmation conflicts instead
+  // of silently deleting a newer revision (P1).
+  const [confirmRev, setConfirmRev] = useState<number | undefined>(undefined);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   // Synchronous guard — double taps and repeat confirms never start a
@@ -70,10 +74,14 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
     setDeleting(true);
     setDeleteError(null);
     try {
-      await removeLocalRecipe(recipe.id);
-      // The removal is confirmed — drop the favorite reference and head
-      // back to the collection (deep links fall back to the tab root).
-      if (isFavorite(recipe.id)) toggleFavorite(recipe.id);
+      await removeLocalRecipe(recipe.id, confirmRev);
+      // The removal is confirmed — clean up the favorite reference and
+      // head back to the collection (deep links fall back to the tab
+      // root). A SYNCED record carries `favorite` on the server — the
+      // tombstone already dropped it, so NO remote toggle (that would
+      // be a PATCH on a deleted record); only local-set ids (demo and
+      // guest-owned recipes) need cleanup.
+      if (!isSyncedRecipe(recipe) && isFavorite(recipe.id)) toggleFavorite(recipe.id);
       if (router.canGoBack()) {
         router.back();
       } else {
@@ -135,6 +143,9 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
             onDelete={() => {
               setMenuOpen(false);
               setDeleteError(null);
+              // Snapshot the rev AT DIALOG OPEN — the confirm handler
+              // fences the DELETE with exactly this revision.
+              setConfirmRev(isSyncedRecipe(recipe) ? recipe.rev : undefined);
               setConfirmOpen(true);
             }}
             onClose={() => setMenuOpen(false)}
