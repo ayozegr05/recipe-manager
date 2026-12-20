@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { connectDatabase, disconnectDatabase } from '../../src/core/db';
 
 /**
@@ -7,22 +7,28 @@ import { connectDatabase, disconnectDatabase } from '../../src/core/db';
  * mongod, never a real/production database. The binary is downloaded
  * by mongodb-memory-server on first use (its install-time postinstall
  * is deliberately not approved; lazy download is equivalent).
+ *
+ * Single-node REPLICA SET: the Phase 4A recipe commit unit is a
+ * multi-document transaction, which standalone mongod rejects —
+ * a one-node replSet supports tx semantics without extra processes.
  */
 
-let mongod: MongoMemoryServer | undefined;
+let replSet: MongoMemoryReplSet | undefined;
 
 export async function startTestDb(): Promise<string> {
-  mongod = await MongoMemoryServer.create();
-  const uri = mongod.getUri('recipme-test');
+  replSet = await MongoMemoryReplSet.create({
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  });
+  const uri = replSet.getUri('recipme-test');
   await connectDatabase(uri);
   return uri;
 }
 
 export async function stopTestDb(): Promise<void> {
   await disconnectDatabase();
-  if (mongod) {
-    await mongod.stop();
-    mongod = undefined;
+  if (replSet) {
+    await replSet.stop();
+    replSet = undefined;
   }
 }
 

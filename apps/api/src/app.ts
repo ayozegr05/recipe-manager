@@ -12,6 +12,7 @@ import { logger, serializeRequest } from './core/logger';
 import { toLogSafeError } from './core/logsafe';
 import { createAuthRouter } from './modules/auth/auth.routes';
 import { healthRouter } from './modules/health/health.routes';
+import { createRecipesRouter } from './modules/recipes/recipes.routes';
 import { usersRouter } from './modules/users/users.routes';
 
 /**
@@ -35,6 +36,8 @@ export interface AppOptions {
   refreshRateLimitMax?: number;
   /** Per-USER /15min budget for /auth/sessions* (config default 60). */
   sessionsRateLimitMax?: number;
+  /** Per-USER /15min budget for recipe mutations (config default 120). */
+  recipesWriteRateLimitMax?: number;
   /** Auth bodies are tiny (email+password) — 10kb dedicated limit. */
   authBodyLimit?: string;
   /** General JSON body limit for non-auth routes. */
@@ -51,6 +54,7 @@ export function createApp(options: AppOptions = {}): Express {
     authRateLimitMax = config.AUTH_RATE_LIMIT_MAX,
     refreshRateLimitMax = config.REFRESH_RATE_LIMIT_MAX,
     sessionsRateLimitMax = config.SESSIONS_RATE_LIMIT_MAX,
+    recipesWriteRateLimitMax = config.RECIPES_WRITE_RATE_LIMIT_MAX,
     authBodyLimit = '10kb',
     jsonLimit = '1mb',
     responseTimeoutMs = config.SERVER_RESPONSE_TIMEOUT_MS,
@@ -97,11 +101,19 @@ export function createApp(options: AppOptions = {}): Express {
     limit: sessionsRateLimitMax,
     keyGenerator: (req) => req.auth?.userId ?? 'unauthenticated',
   });
+  // Same per-user keying as sessionsLimiter — mounted inside the recipes
+  // router AFTER requireAuth so req.auth.userId always exists.
+  const recipesWriteLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    limit: recipesWriteRateLimitMax,
+    keyGenerator: (req) => req.auth?.userId ?? 'unauthenticated',
+  });
 
   // Versioned API surface: feature routers mount here.
   const apiV1 = Router();
   apiV1.use('/auth', createAuthRouter(authLimiter, refreshLimiter, sessionsLimiter));
   apiV1.use('/users', usersRouter);
+  apiV1.use('/recipes', createRecipesRouter(recipesWriteLimiter));
   apiV1.use('/health', healthRouter);
   app.use('/api/v1', apiV1);
 

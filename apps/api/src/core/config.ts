@@ -86,6 +86,10 @@ export const envSchema = z.object({
   REFRESH_RATE_LIMIT_MAX: blankIsUnset(z.coerce.number().int().min(1).max(100_000).default(60)),
   /** Sessions list/revoke limiter per 15 min per authenticated user (plan §8: 60). */
   SESSIONS_RATE_LIMIT_MAX: blankIsUnset(z.coerce.number().int().min(1).max(100_000).default(60)),
+  /** Recipe-write limiter per 15 min per authenticated user (Phase 4A declared bound). */
+  RECIPES_WRITE_RATE_LIMIT_MAX: blankIsUnset(
+    z.coerce.number().int().min(1).max(100_000).default(120),
+  ),
   /** Socket inactivity bound while no request is in-flight — reaps stalled
    * reception and idle sockets via a safe close (see applyServerTimeouts). */
   SERVER_HEADERS_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(15_000)),
