@@ -710,3 +710,89 @@ describe('P1 — create reconcile applies EVERY consumed feed page', () => {
     expect(r3.recipes.some((r) => r.title === 'unrelated')).toBe(true);
   });
 });
+
+describe('P1 — stale deletion fences on the CONFIRMED rev', () => {
+  it('a queued update landing first turns a rev-1 delete into an honest conflict', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const lane = gate<void>();
+    let updateCalls = 0;
+    const api = backend.asApi({
+      update: async (b, id, body) => {
+        updateCalls += 1;
+        if (updateCalls === 1) await lane.promise;
+        return backend.update(b, id, body);
+      },
+    });
+    const { store } = makeStore(backend, storage, OWNER_A, { api });
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('target'))) as SyncedRecipe; // rev 1
+
+    // The update holds the lane; the delete — confirmed at rev 1 —
+    // queues behind it with the CONFIRMED rev, not the dispatch-time
+    // cache rev.
+    const u = store.save({ ...saved, title: 'moved' });
+    const d = store.remove(saved.id, saved.rev);
+    await new Promise((r) => setImmediate(r));
+    lane.resolve();
+    await u; // lands → server rev 2
+
+    // With the dispatch-time cache rev the delete would have silently
+    // rebased onto rev 2 and destroyed the newer state. Fenced at rev 1
+    // it conflicts — rev 2 is preserved and marked conflicted.
+    const err = await d.then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('conflict');
+    expect(backend.docs.get(saved.id)!.title).toBe('moved');
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev + 1);
+    const carried = err!.collection?.find((r) => r.id === saved.id);
+    expect(carried?.title).toBe('moved');
+    expect(carried?.conflicted).toBe(true);
+  });
+
+  it('a delete with no queued interference still uses the exact confirmed rev', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('gone'))) as SyncedRecipe;
+    // Server moved first — the user confirmed deleting rev 1.
+    await backend.update('', saved.id, updateBody(saved, { title: 'other device' }));
+    const err = await store.remove(saved.id, saved.rev).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('conflict');
+    expect(backend.docs.get(saved.id)!.title).toBe('other device');
+  });
+
+  it('omitting baseRev falls back to the CALL-TIME cache rev — still not dispatch-time', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const lane = gate<void>();
+    let updateCalls = 0;
+    const api = backend.asApi({
+      update: async (b, id, body) => {
+        updateCalls += 1;
+        if (updateCalls === 1) await lane.promise;
+        return backend.update(b, id, body);
+      },
+    });
+    const { store } = makeStore(backend, storage, OWNER_A, { api });
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('target'))) as SyncedRecipe;
+    const u = store.save({ ...saved, title: 'moved' });
+    const d = store.remove(saved.id); // call-time rev 1
+    await new Promise((r) => setImmediate(r));
+    lane.resolve();
+    await u;
+    const err = await d.then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('conflict');
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev + 1);
+  });
+});

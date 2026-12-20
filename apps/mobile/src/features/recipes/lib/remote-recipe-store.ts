@@ -625,9 +625,14 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       return run;
     },
 
-    remove(id) {
+    remove(id, baseRev) {
       const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
       if (guard) return Promise.reject(guard);
+      // The fence is captured AT CALL TIME — the rev the confirmer saw
+      // (caller's snapshot, else the cache at enqueue) — never re-derived
+      // at dispatch: a queued write landing first must conflict honestly,
+      // not silently rebase the delete onto a newer rev (P1 stale delete).
+      const snapshotRev = baseRev ?? cache.find((r) => r.id === id)?.rev;
       const run = queue.then(async () => {
         const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
         if (queueGuard) throw queueGuard;
@@ -638,10 +643,10 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         const intent: SaveIntent = {
           kind: 'update', // reconcile shape = mutation probe below
           serverId: id,
-          baseRev: existing.rev,
+          baseRev: snapshotRev ?? existing.rev,
         };
         try {
-          await call((b) => api.remove(b, id, existing.rev));
+          await call((b) => api.remove(b, id, intent.baseRev!));
           assertOwner();
           await settleCache(() => applyDeleted([id]));
         } catch (e) {

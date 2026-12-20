@@ -57,12 +57,16 @@ export interface RecipeStore {
   /** Create or update one recipe. Returns the persisted record. */
   save(recipe: StoredRecipe): Promise<StoredRecipe>;
   /**
-   * Delete one recipe. Resolves once the write is confirmed (a missing
-   * id is a no-op); rejects with the same guarantees as `save`,
-   * including 'write-uncertain' when the outcome cannot be proven —
-   * callers must then keep the recipe's photo files.
+   * Delete one recipe. `baseRev` is the revision the caller CONFIRMED
+   * deleting — a synced store fences the DELETE with exactly that rev
+   * (a queued write landing first must conflict, never silently rebase
+   * onto a newer rev). Ignored by the local store, which has no revs.
+   * Resolves once the write is confirmed (a missing id is a no-op);
+   * rejects with the same guarantees as `save`, including
+   * 'write-uncertain' when the outcome cannot be proven — callers must
+   * then keep the recipe's photo files.
    */
-  remove(id: string): Promise<void>;
+  remove(id: string, baseRev?: number): Promise<void>;
 }
 
 export class LocalRecipeStoreError extends Error {

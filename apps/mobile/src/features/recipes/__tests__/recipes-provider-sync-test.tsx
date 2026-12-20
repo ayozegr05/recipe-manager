@@ -17,7 +17,7 @@ import {
   type RecipeStore,
   type StoredRecipe,
 } from '../lib/local-recipe-store';
-import type { RemoteOwner } from '../lib/remote-recipe-store';
+import { RemoteRecipeStoreError, type RemoteOwner } from '../lib/remote-recipe-store';
 import { RecipesProvider, useRecipes, type RecipesAuthSeam } from '../lib/RecipesProvider';
 import { FavoritesProvider, useFavorites } from '../lib/FavoritesProvider';
 import type { FavoritesRecipesSeam } from '../lib/FavoritesProvider';
@@ -428,3 +428,208 @@ describe('P1 — owner switch while a write is in flight', () => {
     expect(mockFiles.has('doc/recipe-photos/own.jpg')).toBe(true);
   });
 });
+
+describe('P1 — render-time owner isolation (before effects run)', () => {
+  const OWNER_B = { gen: 1, sid: 'sidB', userId: 'bbbbbbbbbbbbbbbbbbbbbbbb' };
+
+  function fakeStore(recipes: StoredRecipe[]): RecipeStore {
+    return {
+      hydrate: async () => ({
+        status: (recipes.length > 0 ? 'ready' : 'empty') as 'ready' | 'empty',
+        recipes,
+      }),
+      save: async (r) => r,
+      remove: async () => {},
+    };
+  }
+
+  it('no render under another owner ever exposes the previous collection', async () => {
+    const recA = makeSynced({ title: 'A record' });
+    const recA2 = makeSynced({ id: 'dddddddddddddddddddddddd', title: 'A2 fresh' });
+    const history: { tag: string; ids: string[]; status: string }[] = [];
+    function Probe({ tag }: { tag: string }) {
+      const ctx = useRecipes();
+      history.push({ tag, ids: ctx.localRecipes.map((r) => r.id), status: ctx.status });
+      return null;
+    }
+    function ProbeTree({
+      auth,
+      tag,
+      storeFactory,
+    }: {
+      auth: RecipesAuthSeam | null;
+      tag: string;
+      storeFactory: (owner: RemoteOwner | null) => RecipeStore;
+    }) {
+      return (
+        <ThemeProvider>
+          <I18nProvider>
+            <RecipesProvider auth={auth} storeFactory={storeFactory}>
+              <Probe tag={tag} />
+            </RecipesProvider>
+          </I18nProvider>
+        </ThemeProvider>
+      );
+    }
+    // A and rotated-A share the userId — the factory proves per-binding
+    // rebuilds (gen rotates with UNCHANGED status and userId).
+    const storeA = fakeStore([recA]);
+    const storeA2 = fakeStore([recA2]);
+    const storeB = fakeStore([]);
+    const factory = (owner: RemoteOwner | null): RecipeStore => {
+      if (owner?.userId === OWNER_A.userId) {
+        return owner.gen === OWNER_A.gen ? storeA : storeA2;
+      }
+      return storeB;
+    };
+
+    const r = await render(<ProbeTree auth={authSeam(OWNER_A)} tag="A" storeFactory={factory} />);
+    await waitFor(() => expect(history.at(-1)!.status).toBe('ready'));
+    expect(history.at(-1)!.ids).toEqual([recA.id]);
+
+    // Switch to B — every B-tagged render must be free of A's data,
+    // INCLUDING the render committed before the hydrate effect runs.
+    await r.rerender(<ProbeTree auth={authSeam(OWNER_B)} tag="B" storeFactory={factory} />);
+    await waitFor(() => expect(history.at(-1)!.status).toBe('empty'));
+    const bEntries = history.filter((h) => h.tag === 'B');
+    expect(bEntries.length).toBeGreaterThan(0);
+    expect(bEntries[0]!.status).toBe('loading');
+    expect(bEntries[0]!.ids).toEqual([]);
+    expect(bEntries.every((h) => !h.ids.includes(recA.id))).toBe(true);
+
+    // Same-user session rotation (gen+1, same userId, same status) —
+    // a NEW binding: the stale in-memory collection is still hidden
+    // until the fresh hydrate resolves under the new key.
+    await r.rerender(
+      <ProbeTree
+        auth={authSeam({ ...OWNER_A, gen: OWNER_A.gen + 1 })}
+        tag="A2"
+        storeFactory={factory}
+      />,
+    );
+    await waitFor(() => expect(history.at(-1)!.status).toBe('ready'));
+    const a2Entries = history.filter((h) => h.tag === 'A2');
+    expect(a2Entries[0]!.status).toBe('loading');
+    expect(a2Entries[0]!.ids).toEqual([]);
+    expect(a2Entries.at(-1)!.ids).toEqual([recA2.id]);
+    expect(a2Entries.every((h) => !h.ids.includes(recA.id))).toBe(true);
+  });
+});
+
+describe('P2 — store-applied error state reaches consumers', () => {
+  const OWNER_B = { gen: 1, sid: 'sidB', userId: 'bbbbbbbbbbbbbbbbbbbbbbbb' };
+
+  it('a conflicted save publishes the carried collection — rejection preserved for the UI', async () => {
+    const recA = makeSynced({ rev: 1 });
+    const moved = { ...recA, rev: 2, title: 'server moved', conflicted: true as const };
+    const conflict = new RemoteRecipeStoreError(
+      'conflict',
+      'recipe changed on the server',
+      [moved],
+      moved,
+    );
+    const storeA: RecipeStore = {
+      hydrate: async () => ({ status: 'ready' as const, recipes: [recA] }),
+      save: async () => {
+        throw conflict;
+      },
+      remove: async () => {},
+    };
+    const r = await render(<Tree auth={authSeam(OWNER_A)} storeFactory={() => storeA} />);
+    await waitFor(() => expect(recipesCtx.localRecipes.map((x) => x.id)).toEqual([recA.id]));
+
+    let rejection: unknown;
+    await act(async () => {
+      try {
+        await recipesCtx.saveLocalRecipe({ ...recA, title: 'my edit' });
+      } catch (e) {
+        rejection = e;
+      }
+    });
+    // The rejection reaches the UI verbatim…
+    expect(rejection).toBe(conflict);
+    // …AND the store-applied collection reaches consumers — the
+    // conflicted flag is visible, pendingSync counting works.
+    expect(recipesCtx.localRecipes).toEqual([moved]);
+    expect((recipesCtx.localRecipes[0] as SyncedRecipe).conflicted).toBe(true);
+    void r;
+  });
+
+  it('an owner switch before error settlement drops the carried collection', async () => {
+    const recA = makeSynced({ rev: 1 });
+    const moved = { ...recA, rev: 2, title: 'server moved', conflicted: true as const };
+    const conflict = new RemoteRecipeStoreError(
+      'conflict',
+      'recipe changed on the server',
+      [moved],
+      moved,
+    );
+    const saveGate = gateFor<StoredRecipe>();
+    const storeA: RecipeStore = {
+      hydrate: async () => ({ status: 'ready' as const, recipes: [recA] }),
+      save: () => saveGate.promise,
+      remove: async () => {},
+    };
+    const storeB: RecipeStore = {
+      hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
+      save: async (r) => r,
+      remove: async () => {},
+    };
+    const factory = (owner: RemoteOwner | null): RecipeStore =>
+      owner?.userId === OWNER_A.userId ? storeA : storeB;
+    const r = await render(<Tree auth={authSeam(OWNER_A)} storeFactory={factory} />);
+    await waitFor(() => expect(recipesCtx.localRecipes.map((x) => x.id)).toEqual([recA.id]));
+
+    let settle: Promise<StoredRecipe> | undefined;
+    await act(async () => {
+      settle = recipesCtx.saveLocalRecipe({ ...recA, title: 'edit' });
+    });
+    // Owner switches while A's write is still in flight.
+    await r.rerender(<Tree auth={authSeam(OWNER_B)} storeFactory={factory} />);
+    await waitFor(() => expect(recipesCtx.status).toBe('empty'));
+
+    saveGate.reject(conflict);
+    await expect(settle!).rejects.toBe(conflict); // real error for the UI
+    // …but the carried collection belongs to the DEAD owner — B's
+    // state is untouched.
+    expect(recipesCtx.localRecipes).toEqual([]);
+  });
+
+  it('pendingSync marks reach consumers through a write-uncertain rejection', async () => {
+    const recA = makeSynced({ rev: 1 });
+    const pending = { ...recA, pendingSync: true as const };
+    const uncertain = new RemoteRecipeStoreError(
+      'write-uncertain',
+      'outcome unknown',
+      [pending],
+      pending,
+    );
+    const storeA: RecipeStore = {
+      hydrate: async () => ({ status: 'ready' as const, recipes: [recA] }),
+      save: async () => {
+        throw uncertain;
+      },
+      remove: async () => {},
+    };
+    await render(<Tree auth={authSeam(OWNER_A)} storeFactory={() => storeA} />);
+    await waitFor(() => expect(recipesCtx.localRecipes.map((x) => x.id)).toEqual([recA.id]));
+    expect(recipesCtx.pendingCount).toBe(0);
+
+    await act(async () => {
+      await recipesCtx.saveLocalRecipe({ ...recA, title: 'edit' }).catch(() => {});
+    });
+    expect(recipesCtx.localRecipes).toEqual([pending]);
+    expect(recipesCtx.pendingCount).toBe(1);
+    expect(recipesCtx.syncState).toBe('offline-pending');
+  });
+});
+
+function gateFor<T>() {
+  let resolve!: (v: T | PromiseLike<T>) => void;
+  let reject!: (e?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
