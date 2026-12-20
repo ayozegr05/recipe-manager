@@ -116,7 +116,13 @@ const MAX_TAGS = 32;
 
 const mutableFields = {
   title: z.string().trim().min(1).max(200),
-  description: z.string().trim().max(2000).optional(),
+  // Canonical form for an "empty" description is ABSENT — "" and
+  // whitespace-only normalize to undefined before hashing,
+  // persistence and serialization, so all three agree (audit P2).
+  description: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.string().trim().max(2000).optional(),
+  ),
   categoryId: recipeCategorySchema,
   prepMinutes: z.number().int().min(1).max(MAX_MINUTES),
   cookMinutes: z.number().int().min(1).max(MAX_MINUTES).optional(),

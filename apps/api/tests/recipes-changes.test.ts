@@ -263,6 +263,81 @@ describe('E4A.r3 retention-race continuity (audit P1)', () => {
   });
 });
 
+describe('E4A.r5 head-bounded feed completeness (audit P1)', () => {
+  it('missing FINAL event → SYNC_WINDOW_EXPIRED; nextSince can never skip it', async () => {
+    const { userId, auth } = await makeUser();
+    for (let n = 0; n < 3; n++) await createRecipe(userId, payload()); // seqs 1,2,3
+    // TTL removes the tail event — the Codex-reproduced case: before
+    // the fix, nextSince=head=3 permanently skipped it.
+    await RecipeEvent.deleteOne({ ownerId: userId, seq: 3 });
+    const res = await pull(auth, 0);
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('SYNC_WINDOW_EXPIRED');
+  });
+
+  it('missing FIRST event → SYNC_WINDOW_EXPIRED', async () => {
+    const { userId, auth } = await makeUser();
+    for (let n = 0; n < 3; n++) await createRecipe(userId, payload());
+    await RecipeEvent.deleteOne({ ownerId: userId, seq: 1 });
+    const res = await pull(auth, 0);
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('SYNC_WINDOW_EXPIRED');
+  });
+
+  it('pagination boundary: valid pages still deliver, the pull reaching the hole expires', async () => {
+    const { userId, auth } = await makeUser();
+    for (let n = 0; n < 5; n++) await createRecipe(userId, payload()); // seqs 1..5
+    await RecipeEvent.deleteOne({ ownerId: userId, seq: 5 });
+
+    const p1 = await pull(auth, 0, 2);
+    expect(p1.status).toBe(200);
+    expect(p1.body.items).toHaveLength(2);
+    expect(p1.body.nextSince).toBe(2);
+
+    const p2 = await pull(auth, 2, 2);
+    expect(p2.status).toBe(200);
+    expect(p2.body.items).toHaveLength(2);
+    expect(p2.body.nextSince).toBe(4);
+
+    // The pull whose required window contains the deleted seq 5.
+    const p3 = await pull(auth, 4, 2);
+    expect(p3.status).toBe(409);
+    expect(p3.body.error.code).toBe('SYNC_WINDOW_EXPIRED');
+  });
+
+  it('a commit landing between head capture and event retrieval is NOT delivered early', async () => {
+    const { userId, auth } = await makeUser();
+    const a = await createRecipe(userId, payload()); // seq 1
+    await createRecipe(userId, payload()); // seq 2 — counter head = 2
+
+    // Interleave: an event seq 3 exists BEFORE retrieval while the
+    // captured head is still 2 (commit in flight at read time).
+    await RecipeEvent.create({
+      ownerId: userId,
+      seq: 3,
+      recipeId: a.recipe._id,
+      kind: 'deleted',
+      rev: 2,
+      at: new Date(),
+    });
+
+    const res = await pull(auth, 0);
+    expect(res.status).toBe(200);
+    // seq 3 must NOT appear — it is beyond the captured head; had it
+    // leaked, a.id would land in deleted[].
+    expect(res.body.items).toHaveLength(2);
+    expect(res.body.deleted).toEqual([]);
+    expect(res.body.nextSince).toBe(2);
+
+    // Next pull with the committed head delivers it exactly once.
+    await RecipeSeqCounter.updateOne({ _id: userId }, { $set: { seq: 3 } });
+    const after = await pull(auth, 2);
+    expect(after.status).toBe(200);
+    expect(after.body.deleted).toEqual([a.recipe._id.toString()]);
+    expect(after.body.nextSince).toBe(3);
+  });
+});
+
 describe('sync-head watermark', () => {
   it('captures the committed seq before a scan; uncommitted work never inflates it', async () => {
     const { userId, auth } = await makeUser();

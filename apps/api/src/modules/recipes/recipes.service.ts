@@ -434,10 +434,12 @@ export interface ChangesPage {
 
 /**
  * Incremental feed pull. Events are commit-visible ⇒ `seq > since` is
- * complete and ordered; `nextSince` advances to the last event of the
- * page (or the current head when the page is short). A `since` below
- * the retained window → SYNC_WINDOW_EXPIRED (full re-pull required —
- * a partial feed is never delivered as complete).
+ * ordered; the query is bounded to the captured head and the page must
+ * prove continuity+completeness through `min(since+limit, head)` —
+ * `nextSince` is the last delivered seq, never an unverified head. A
+ * `since` whose window is not fully retained → SYNC_WINDOW_EXPIRED
+ * (full re-pull required — a partial feed is never delivered as
+ * complete).
  */
 export async function getChanges(
   ownerId: string,
@@ -448,28 +450,33 @@ export async function getChanges(
   const head = counter?.seq ?? 0;
   if (since >= head) return { items: [], deleted: [], nextSince: head };
 
-  const events = await RecipeEvent.find({ ownerId, seq: { $gt: since } })
+  // Bounded to the CAPTURED head: a commit landing between the
+  // counter read and this fetch is excluded — it belongs to the next
+  // pull (which captures a fresh head). Reading beyond head could
+  // deliver an event while nextSince advanced past it.
+  const events = await RecipeEvent.find({ ownerId, seq: { $gt: since, $lte: head } })
     .sort({ seq: 1 })
     .limit(limit + 1)
     .lean();
 
-  // Continuity, established on the RETURNED page itself — a separate
-  // "oldest retained" read first would race retention deletion
-  // (finding P1): TTL could expire events between the two reads and
-  // the page would silently skip them while nextSince advanced.
-  // Commit seqs are strictly contiguous (failed writes burn none), so
-  // the page must contain exactly since+1, since+2, … — anything else
-  // means events were lost to retention and the feed is unsafe.
-  if (events.length === 0 || events.some((e, i) => e.seq !== since + i + 1)) {
+  // Continuity AND completeness through the expected page boundary,
+  // validated on the fetched data itself — a separate "oldest
+  // retained" read first would race retention deletion (finding P1),
+  // and advancing nextSince to head on a short page would permanently
+  // skip a TTL-deleted tail event. Commit seqs are strictly
+  // contiguous (failed writes burn none), so the page must cover
+  // exactly since+1 … min(since+limit, head).
+  const pageEnd = Math.min(since + limit, head);
+  const needed = pageEnd - since;
+  if (events.length < needed || events.some((e, i) => e.seq !== since + i + 1)) {
     throw new AppError(
       409,
       'SYNC_WINDOW_EXPIRED',
       'Sync window expired — a full re-sync is required',
     );
   }
-  const hasMore = events.length > limit;
   const page = events.slice(0, limit);
-  const nextSince = hasMore ? page[page.length - 1]!.seq : head;
+  const nextSince = page[page.length - 1]!.seq;
 
   // One outcome per recipe: the page's LAST event for the id decides,
   // then the CURRENT document resolves it — an id whose doc is already

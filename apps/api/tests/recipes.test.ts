@@ -48,7 +48,7 @@ const makeUser = async () => {
   return { userId: user.id, auth: `Bearer ${tokens.accessToken}` };
 };
 
-const payload = (overrides: Record<string, unknown> = {}) => ({
+const payload = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
   clientId: `mr-${randomBytes(8).toString('hex')}`,
   contentHash: randomBytes(32).toString('hex'),
   title: 'Tortilla de patatas',
@@ -377,6 +377,49 @@ describe('E4A.r2 create replay after edits (audit P2)', () => {
       .send({ baseRev: 1 });
     const replay = await createAs(auth, original);
     expect(replay.status).toBe(410);
+  });
+});
+
+describe('E4A.r4 canonical empty description (audit P2)', () => {
+  it('"" and whitespace-only normalize to ABSENT — hashing, persistence, serialization agree', async () => {
+    const { auth } = await makeUser();
+    for (const desc of ['', '   ']) {
+      const res = await createAs(auth, payload({ description: desc }));
+      expect(res.status).toBe(201);
+      expect(res.body.recipe.description).toBeUndefined();
+      const doc = await Recipe.findById(res.body.recipe.id);
+      expect(doc!.description).toBeUndefined();
+    }
+  });
+
+  it('create omitted, replay with "" → SAME canonical intent → replayed, not 409', async () => {
+    const { auth } = await makeUser();
+    const clientId = `mr-${randomBytes(8).toString('hex')}`;
+    const created = await createAs(auth, payload({ clientId }));
+    expect(created.status).toBe(201);
+
+    // Same clientId; "" canonicalizes to absent → identical create
+    // intent → the server-recomputed hashes match → replayed.
+    const replay = await createAs(auth, payload({ clientId, description: '' }));
+    expect(replay.status).toBe(200);
+    expect(replay.body.meta).toEqual({ replayed: true });
+    expect(replay.body.recipe.id).toBe(created.body.recipe.id);
+    expect(await Recipe.countDocuments()).toBe(1);
+  });
+
+  it('PATCH with description:"" removes a stored description (canonical removal)', async () => {
+    const { auth } = await makeUser();
+    const created = await createAs(auth, payload({ description: 'present' }));
+    const id = created.body.recipe.id;
+    expect(created.body.recipe.description).toBe('present');
+
+    const patched = await request(testApp())
+      .patch(`/api/v1/recipes/${id}`)
+      .set('Authorization', auth)
+      .send({ ...patchBody({ description: '' }), baseRev: 1 });
+    expect(patched.status).toBe(200);
+    expect(patched.body.recipe.description).toBeUndefined();
+    expect((await Recipe.findById(id))!.description).toBeUndefined();
   });
 });
 
