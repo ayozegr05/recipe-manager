@@ -286,6 +286,47 @@ describe('updateRemoteProfile — serialized mutation lane (E4.23–E4.27)', () 
     expect(snap(m).user!.id).toBe('uB'); // B's profile untouched
   });
 
+  it("a late uncertain settle from a dead owner cannot reset the CURRENT owner's ordering state", async () => {
+    const m = mkStack();
+    standardAccounts(m.api);
+    await m.controller.signIn('a@x.test', 'pw');
+    const ac = new AbortController();
+    const flight = deferred<PublicUser>();
+    m.api.on('updateMe', () => flight.promise); // A's PATCH hangs in flight
+    const sA = m.controller.updateRemoteProfile({ displayName: 'A-edit' }, { signal: ac.signal });
+    await waitFor(() => m.api.count('updateMe') === 1);
+
+    // owner change while A's PATCH is still pending; B mints reads
+    await m.controller.signOut();
+    await m.controller.signIn('b@x.test', 'pw');
+    m.controller.ownerContext();
+    m.controller.ownerContext();
+    m.controller.ownerContext();
+    m.controller.ownerContext();
+    const staleRead = m.controller.ownerContext()!; // opSeq=5, minted BEFORE B's save
+
+    // A's waiter settles uncertain LATE under owner B (caller abort — a
+    // deadline-fired ApiTimeoutError reaches the very same branch via
+    // `bounded`, which bypasses authedCore's generation checks).
+    ac.abort();
+    expect((await sA).kind).toBe('dropped'); // dead owner's state untouched
+    expect(snap(m).user!.id).toBe('uB');
+
+    // B saves — the echo fences everything B minted before the ack…
+    m.api.on('updateMe', () => Promise.resolve(withProfile(user('uB'), { displayName: 'B-new' })));
+    const sB = await m.controller.updateRemoteProfile({ displayName: 'B-new' });
+    expect(sB.kind).toBe('saved');
+    // …including this older read. With the bug, A's late error had REPLACED
+    // B's record (opSeq/barriers/flags reset) — the read would slip the fence.
+    const applied = await applyRead(
+      m,
+      withProfile(user('uB'), { displayName: 'sneaky', updatedAt: '2999-01-01T00:00:00Z' }),
+      staleRead,
+    );
+    expect(applied).toBe('dropped'); // still fenced by the preserved barrier
+    expect(snap(m).user!.displayName).toBe('B-new');
+  });
+
   it('abort detaches the waiter; a late echo is never delivered to a dead caller (E4.27/A3)', async () => {
     const m = mkStack();
     await signInA(m);

@@ -593,6 +593,18 @@ export class AuthController {
         // Uncertain: the request may have landed AND may still be landing.
         // The lane holds through ONE bounded reconcile; `unresolvedWrites`
         // raises on EVERY settle branch (observed value ≠ proven completion).
+        // Re-validate the originating owner BEFORE touching profileOrder —
+        // `profileOrderFor` REPLACES the single record on key mismatch, so a
+        // late error from a dead owner would wipe the CURRENT owner's opSeq
+        // allocator, barriers and flags.
+        const stillActive = this.active;
+        if (
+          this.generation !== ctx.gen ||
+          !stillActive ||
+          sidOf(stillActive.refreshToken) !== ctx.sid ||
+          stillActive.user.id !== ctx.userId
+        )
+          return { kind: 'dropped' };
         const owner = this.profileOrderFor(ctx.gen, ctx.sid);
         owner.unresolvedWrites = true;
         this.emit();
