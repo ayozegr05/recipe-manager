@@ -351,6 +351,57 @@ export const es: Messages = {
   'settings.account.retryCleanup': 'Reintentar la limpieza del cierre de sesión',
   'settings.account.retryPending': 'La limpieza aún no está completa. Puedes volver a intentarlo.',
 
+  'settings.accountScreen.title': 'Cuenta',
+  'settings.accountScreen.manage': 'Gestionar cuenta',
+  'settings.accountScreen.profile.title': 'Perfil',
+  'settings.accountScreen.profile.displayName': 'Nombre visible',
+  'settings.accountScreen.profile.edit': 'Editar nombre',
+  'settings.accountScreen.profile.save': 'Guardar',
+  'settings.accountScreen.profile.saving': 'Guardando…',
+  'settings.accountScreen.profile.saved': 'Guardado',
+  'settings.accountScreen.profile.savedQualified':
+    'Guardado — pero un cambio anterior sigue sin confirmar y podría sobrescribirlo.',
+  'settings.accountScreen.profile.unconfirmed':
+    'No se pudo confirmar el cambio — puede que aún se aplique. Compruébalo en un momento.',
+  'settings.accountScreen.profile.blocked':
+    'Un cambio anterior sigue sin confirmar. Compruébalo de nuevo o guarda de todas formas.',
+  'settings.accountScreen.profile.checkAgain': 'Comprobar de nuevo',
+  'settings.accountScreen.profile.saveAnyway': 'Guardar de todas formas',
+  'settings.accountScreen.profile.error': 'No se pudo actualizar tu perfil. Inténtalo de nuevo.',
+  'settings.accountScreen.profile.loadError': 'No se pudo cargar tu perfil.',
+  'settings.accountScreen.profile.stale':
+    'No se pudo confirmar el perfil más reciente — la información mostrada puede estar desactualizada.',
+  'settings.accountScreen.profile.offline':
+    'Estás sin conexión — los cambios de perfil necesitan conectividad.',
+  'settings.accountScreen.sessions.title': 'Sesiones',
+  'settings.accountScreen.sessions.error': 'No se pudieron cargar tus sesiones.',
+  'settings.accountScreen.sessions.offline':
+    'Estás sin conexión — las sesiones necesitan conectividad.',
+  'settings.accountScreen.sessions.thisDevice': 'Este dispositivo',
+  'settings.accountScreen.sessions.elsewhere': 'Sesión iniciada en otro dispositivo',
+  'settings.accountScreen.sessions.started': 'Iniciada %{date}',
+  'settings.accountScreen.sessions.lastActive': 'Última actividad %{date}',
+  'settings.accountScreen.sessions.validUntil': 'Válida hasta %{date}',
+  'settings.accountScreen.sessions.noOthers': 'No hay otras sesiones',
+  'settings.accountScreen.sessions.refresh': 'Actualizar',
+  'settings.accountScreen.sessions.revoke': 'Cerrar sesión',
+  'settings.accountScreen.sessions.revokeConfirmTitle': '¿Cerrar sesión en este dispositivo?',
+  'settings.accountScreen.sessions.revokeConfirmBody':
+    'El otro dispositivo tendrá que iniciar sesión de nuevo. Este dispositivo no se ve afectado.',
+  'settings.accountScreen.sessions.revoked': 'Esa sesión se cerró.',
+  'settings.accountScreen.sessions.alreadyGone': 'Esa sesión ya estaba cerrada.',
+  'settings.accountScreen.sessions.unconfirmed':
+    'No se pudo confirmar — el cierre de sesión puede que aún se complete. Compruébalo en un momento.',
+  'settings.accountScreen.sessions.revokeFailed':
+    'No se pudo cerrar esa sesión. Inténtalo de nuevo.',
+  'settings.accountScreen.sessions.signOutOthers': 'Cerrar sesión en otros dispositivos',
+  'settings.accountScreen.sessions.signOutOthersTitle': '¿Cerrar sesión en otros dispositivos?',
+  'settings.accountScreen.sessions.signOutOthersBody':
+    'Los otros dispositivos tendrán que iniciar sesión de nuevo. Este dispositivo permanece conectado.',
+  'settings.accountScreen.sessions.bulkSummary':
+    '%{done} cerradas — %{pending} no se pudieron confirmar. Puedes reintentarlo.',
+  'settings.accountScreen.sessions.rowLabel': '%{device}, %{detail}',
+
   'states.loading.title': 'Cargando',
   'states.empty.title': 'Aún no hay nada aquí',
   'states.error.title': 'Algo salió mal',

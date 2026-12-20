@@ -10,13 +10,17 @@ import {
 import { AppState } from 'react-native';
 import { getDefaultVault, type Vault } from '@/lib/secure-vault';
 import { createAuthApi, type AuthApi } from './api-auth';
+import type { PublicUser, UpdateUserRequest } from '@recipe-manager/shared';
 import {
   AuthController,
   type AuthSnapshot,
   type AuthenticateResult,
+  type OwnerContext,
+  type RemoteApplySource,
   type RequestOptions,
   type RetryResult,
   type SignOutOutcome,
+  type UpdateProfileResult,
 } from './auth-controller';
 
 export interface AuthContextValue extends AuthSnapshot {
@@ -29,6 +33,26 @@ export interface AuthContextValue extends AuthSnapshot {
   reconnect(): Promise<void>;
   /** Generation-bound authenticated request (see AuthController.authedRequest). */
   authedRequest<T>(run: (bearer: string) => Promise<T>, options?: RequestOptions): Promise<T>;
+  /**
+   * Mints the originating `{gen,sid,userId,opSeq}` binding for a remote
+   * profile read — capture BEFORE dispatching the request (Phase 3E).
+   */
+  ownerContext(): OwnerContext | null;
+  /** Applies a remote profile document under the originating binding + ordering rules. */
+  applyRemoteUser(
+    user: PublicUser,
+    ctx: OwnerContext,
+    source: RemoteApplySource,
+  ): Promise<'applied' | 'dropped'>;
+  /**
+   * Serialized profile-mutation lane — one PATCH in flight per owner;
+   * unresolved writes block later edits unless `force` is set (qualified,
+   * non-final result).
+   */
+  updateRemoteProfile(
+    patch: UpdateUserRequest,
+    o?: { signal?: AbortSignal; force?: boolean },
+  ): Promise<UpdateProfileResult>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -86,6 +110,9 @@ export function AuthProvider({
       dismissNotice: (id) => controller.dismissNotice(id),
       reconnect: () => controller.reconnect(),
       authedRequest: (run, options) => controller.authedRequest(run, options),
+      ownerContext: () => controller.ownerContext(),
+      applyRemoteUser: (u, ctx, source) => controller.applyRemoteUser(u, ctx, source),
+      updateRemoteProfile: (patch, o) => controller.updateRemoteProfile(patch, o),
     }),
     [controller, snapshot],
   );

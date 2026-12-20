@@ -15,8 +15,10 @@ import type { RequestHandler } from 'express';
  *   HTTP response is NEVER injected into an open response stream.
  * - Already-dispatched async work is NOT cancelled — its outcome is
  *   uncertain (documented, no rollback claimed). Late `res.send` calls
- *   fail into the error handler, which delegates to the framework
- *   default after `headersSent` (no duplicate write).
+ *   fail into the error handler, which logs the error in the sanitized
+ *   shape and destroys the socket after `headersSent` — it NEVER
+ *   delegates to the Express default handler (no duplicate write, no
+ *   raw error to stderr).
  *
  * The timer is cleared on `finish`/`close` so it can never outlive the
  * request or fire against a reused keep-alive response object.

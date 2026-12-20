@@ -7,6 +7,7 @@ import {
   type PublicUser,
   type RefreshResponse,
   type RegisterRequest,
+  type UpdateUserRequest,
 } from '@recipe-manager/shared';
 import { getDefaultApiClient, type ApiClient, type ResponseSchema } from '@/lib/api-client';
 
@@ -31,8 +32,8 @@ export interface CallOptions {
 
 /**
  * The four UNAUTHENTICATED auth POSTs — no bearer, no interception, no
- * recursion — plus `getMe`, which is an AUTHENTICATED call (bearer supplied
- * by the caller; `GET /users/me` returns a `{user}` wrapper).
+ * recursion — plus `getMe`/`updateMe`, which are AUTHENTICATED calls
+ * (bearer supplied by the caller; `/users/me` returns a `{user}` wrapper).
  */
 export interface AuthApi {
   register(body: RegisterRequest, o?: CallOptions): Promise<AuthResponse>;
@@ -40,6 +41,7 @@ export interface AuthApi {
   refresh(refreshToken: string, o?: CallOptions): Promise<RefreshResponse>;
   logout(refreshToken: string, o?: CallOptions): Promise<void>;
   getMe(bearer: string, o?: CallOptions): Promise<PublicUser>;
+  updateMe(bearer: string, patch: UpdateUserRequest, o?: CallOptions): Promise<PublicUser>;
 }
 
 export function createAuthApi(client: ApiClient = getDefaultApiClient()): AuthApi {
@@ -77,6 +79,17 @@ export function createAuthApi(client: ApiClient = getDefaultApiClient()): AuthAp
           method: 'GET',
           path: '/users/me',
           bearer,
+          schema: meResponseSchema,
+          ...o,
+        })
+      ).user,
+    updateMe: async (bearer, patch, o) =>
+      (
+        await client.send({
+          method: 'PATCH',
+          path: '/users/me',
+          bearer,
+          body: patch,
           schema: meResponseSchema,
           ...o,
         })

@@ -90,6 +90,10 @@ function RootShell() {
           <Stack.Screen name="(auth)" options={{ headerShown: false, presentation: 'modal' }} />
           <Stack.Screen name="credits" options={{ title: t('credits.title') }} />
           <Stack.Screen
+            name="settings/account"
+            options={{ title: t('settings.accountScreen.title') }}
+          />
+          <Stack.Screen
             name="dev/design-system"
             options={{ title: t('dev.showcase.title'), presentation: 'modal' }}
           />

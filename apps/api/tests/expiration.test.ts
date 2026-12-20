@@ -4,9 +4,11 @@ import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import express from 'express';
 import { pino } from 'pino';
+import pinoHttp from 'pino-http';
 import request from 'supertest';
 import { RequestExpiredError, createErrorHandler } from '../src/core/errors';
-import { loggerOptions } from '../src/core/logger';
+import { loggerOptions, serializeRequest } from '../src/core/logger';
+import { toLogSafeError } from '../src/core/logsafe';
 import { responseTimeout } from '../src/core/middleware/responseTimeout';
 import { createAuthRouter } from '../src/modules/auth/auth.routes';
 import { login, logout, register } from '../src/modules/auth/auth.service';
@@ -220,6 +222,41 @@ describe('late errors after the response started — no unsanitized stderr', () 
       expect(out).not.toContain(CANARY);
       const stderrOut = stderrSpy.mock.calls.map((c) => String(c[0])).join('');
       expect(stderrOut).not.toContain(CANARY);
+    } finally {
+      stderrSpy.mockRestore();
+      server.close();
+    }
+  });
+
+  it('production wiring — pino-http + shared serializers: a late error can never reach stderr raw', async () => {
+    // 3E hygiene: the bootstrap path wires pino-http with the SAME
+    // allowlisted err serializer as the error handler, so even an error
+    // logged by the request logger itself is sanitized — no raw message
+    // can reach stderr through either path.
+    const { log, text } = makeCapture();
+    const stderrSpy = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const app = express()
+      .use(
+        pinoHttp({
+          logger: log,
+          serializers: { req: serializeRequest, err: toLogSafeError },
+        }),
+      )
+      .get('/late-prod', (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.write('partial-');
+        throw new Error(`prod-late ${CANARY}`);
+      })
+      .use(createErrorHandler(log));
+    const server = app.listen(0);
+    try {
+      const res = await rawGet(server, '/late-prod');
+      await new Promise((r) => setTimeout(r, 50));
+      expect(res.body).not.toContain(CANARY);
+      expect(text()).not.toContain(CANARY); // both logger paths sanitized
+      const stderrOut = stderrSpy.mock.calls.map((c) => String(c[0])).join('');
+      expect(stderrOut).not.toContain(CANARY);
+      expect(stderrOut).not.toContain('prod-late');
     } finally {
       stderrSpy.mockRestore();
       server.close();
