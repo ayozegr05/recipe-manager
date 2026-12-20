@@ -1,18 +1,23 @@
 /**
- * Minimal deterministic multipart/form-data parser + structural image
- * validation for the dev-only local upload receiver (P2-01).
+ * Minimal deterministic multipart/form-data parser + real image
+ * decoding for the dev-only local upload receiver (P2).
  *
  * - Extracts ONLY the `name="file"` part — never stores the envelope.
- * - Boundary recognition follows MIME delimiter lines: `--boundary`
- *   must start a line (offset 0 or preceded by LF) AND be followed by
- *   CRLF or `--`. Boundary-like bytes inside binary content are never
- *   treated as delimiters (P2 multipart binary preservation).
- * - `validateImageBytes` performs a structural parse of the container
- *   (PNG chunk walk + CRC32, JPEG marker/entropy walk to EOI, WebP
- *   RIFF chunk consistency, GIF trailer, ISO-BMFF box walk) — magic
- *   bytes alone are NOT accepted (P2). Single O(n) pass, no decode
- *   buffers: resource use is bounded by the existing 12mb cap.
+ * - Boundary recognition validates the COMPLETE MIME delimiter line:
+ *   `--boundary` must start a line AND be terminated by optional
+ *   transport padding + CRLF (open) or `--` + padding + CRLF/EOF
+ *   (close). `--boundary--junk` and mid-content occurrences are data,
+ *   never delimiters (P2-02).
+ * - `validateImageBytes` performs ACTUAL bounded decoding: the local
+ *   dev provider supports ONLY PNG — the one format decodable with
+ *   available pure-JS tooling (pngjs, already a workspace dep).
+ *   JPEG/WebP/GIF/HEIC/AVIF are explicitly rejected and documented;
+ *   production Cloudinary behavior is untouched (it accepts its own
+ *   supported set). Dimension and pixel-count bounds apply BEFORE
+ *   decode so a hostile IHDR cannot force huge allocations.
  */
+
+import { PNG } from 'pngjs';
 
 export interface MultipartFilePart {
   data: Buffer;
@@ -35,9 +40,17 @@ export function parseMultipartFile(body: Buffer, contentType: string): Multipart
   // same byte sequence inside file content — is data, never split.
   const delimKind = (pos: number): 'open' | 'close' | null => {
     if (pos > 0 && raw[pos - 1] !== '\n') return null;
-    const after = raw.slice(pos + marker.length, pos + marker.length + 2);
-    if (after.startsWith('--')) return 'close';
-    if (after === '\r\n' || after[0] === '\n') return 'open';
+    // Validate the COMPLETE delimiter line: `--boundary` [`--`]
+    // [transport padding] then CRLF (or EOF for the closing form).
+    const tail = raw.slice(pos + marker.length);
+    let i = 0;
+    const closing = tail.startsWith('--');
+    if (closing) i = 2;
+    while (tail[i] === ' ' || tail[i] === '\t') i += 1;
+    if (tail[i] === '\n' || (tail[i] === '\r' && tail[i + 1] === '\n')) {
+      return closing ? 'close' : 'open';
+    }
+    if (closing && i >= tail.length) return 'close'; // EOF terminator
     return null;
   };
   const delims: { pos: number; kind: 'open' | 'close' }[] = [];
@@ -96,115 +109,66 @@ export const crc32 = (() => {
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-/** Full PNG container walk: IHDR first, every chunk CRC-verified, IEND last, exact end. */
-function isValidPng(buf: Buffer): boolean {
-  if (buf.length < 8 + 12 + 12 || !buf.subarray(0, 8).equals(PNG_SIG)) return false;
+/** Decode bounds — checked BEFORE pixel decode so a hostile IHDR cannot force huge allocs. */
+const MAX_PNG_DIM = 8192;
+const MAX_PNG_PIXELS = 16_777_216; // 4096² → ≤ 64 MiB of RGBA
+
+/** colorType → allowed bit depths (PNG spec). */
+const PNG_BIT_DEPTHS: Record<number, readonly number[]> = {
+  0: [1, 2, 4, 8, 16],
+  2: [8, 16],
+  3: [1, 2, 4, 8],
+  4: [8, 16],
+  6: [8, 16],
+};
+
+/**
+ * CRC-verified PNG container walk — returns IHDR `{width,height}` or
+ * null. Structure alone does NOT prove decodability; the real decode
+ * happens in `validateImageBytes`.
+ */
+function parsePng(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length < 8 + 25 + 12 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
   let off = 8;
   let seenIhdr = false;
+  let seenIdat = false;
+  let width = 0;
+  let height = 0;
   while (off + 12 <= buf.length) {
     const len = buf.readUInt32BE(off);
-    if (len > 0x7fffffff) return false;
+    if (len > 0x7fffffff) return null;
     const type = buf.toString('latin1', off + 4, off + 8);
-    if (!/^[A-Za-z]{4}$/.test(type)) return false;
+    if (!/^[A-Za-z]{4}$/.test(type)) return null;
     const dataEnd = off + 8 + len;
-    if (dataEnd + 4 > buf.length) return false; // truncated chunk
+    if (dataEnd + 4 > buf.length) return null; // truncated chunk
     if (crc32(buf.subarray(off + 4, dataEnd)) !== buf.readUInt32BE(dataEnd)) {
-      return false; // corrupt chunk
+      return null; // corrupt chunk
     }
     if (!seenIhdr) {
-      if (type !== 'IHDR') return false;
+      if (type !== 'IHDR' || len !== 13) return null;
+      width = buf.readUInt32BE(off + 8);
+      height = buf.readUInt32BE(off + 12);
+      const bitDepth = buf[off + 16]!;
+      const colorType = buf[off + 17]!;
+      // compression and filter methods must be 0; interlace 0/1
+      if (buf[off + 18] !== 0 || buf[off + 19] !== 0 || (buf[off + 20] ?? 2) > 1) {
+        return null;
+      }
+      if (!PNG_BIT_DEPTHS[colorType]?.includes(bitDepth)) return null;
       seenIhdr = true;
     }
+    if (type === 'IDAT') seenIdat = true;
     off = dataEnd + 4;
-    if (type === 'IEND') return seenIhdr && off === buf.length;
-  }
-  return false; // no IEND
-}
-
-/** JPEG marker + entropy walk: SOI, well-formed segments, SOS scan data, must reach EOI at EOF. */
-function isValidJpeg(buf: Buffer): boolean {
-  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return false;
-  let off = 2;
-  while (off + 1 < buf.length) {
-    if (buf[off] !== 0xff) return false; // marker expected between segments
-    const marker = buf[off + 1]!;
-    if (marker === 0xd9) return off + 2 === buf.length; // EOI must end the file
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      off += 2; // standalone markers carry no length
-      continue;
+    if (type === 'IEND') {
+      // IHDR+IDAT are the minimum for ANY pixel stream — IHDR+IEND
+      // alone parses cleanly but cannot decode (P2-01).
+      return seenIhdr && seenIdat && off === buf.length ? { width, height } : null;
     }
-    if (off + 4 > buf.length) return false;
-    const segLen = buf.readUInt16BE(off + 2);
-    if (segLen < 2) return false;
-    if (marker === 0xda) {
-      // SOS — entropy-coded data runs until the next REAL marker
-      // (FF00 is stuffed data, FFD0-D7 are restart points).
-      off += 2 + segLen;
-      while (off + 1 < buf.length) {
-        if (buf[off] !== 0xff) {
-          off += 1;
-          continue;
-        }
-        const m = buf[off + 1]!;
-        if (m === 0x00 || (m >= 0xd0 && m <= 0xd7)) {
-          off += 2; // stuffed byte / restart marker
-          continue;
-        }
-        break; // real marker — outer loop re-handles it (next SOS, DNL, EOI…)
-      }
-      continue;
-    }
-    off += 2 + segLen;
   }
-  return false; // ran out of bytes without EOI → truncated
+  return null; // no IEND
 }
 
-/** WebP: RIFF container length must match exactly and chunks must be well-formed. */
-function isValidWebp(buf: Buffer): boolean {
-  if (buf.length < 12 || buf.readUInt32LE(4) !== buf.length - 8) return false;
-  let off = 12;
-  let image = false;
-  while (off + 8 <= buf.length) {
-    const fourcc = buf.toString('latin1', off, off + 4);
-    const len = buf.readUInt32LE(off + 4);
-    const end = off + 8 + len + (len % 2); // chunks are 2-byte aligned
-    if (end > buf.length) return false;
-    if (fourcc === 'VP8 ' || fourcc === 'VP8L' || fourcc === 'VP8X') image = true;
-    off = end;
-  }
-  return image && off === buf.length;
-}
-
-/** GIF: header + mandatory 0x3B trailer as the final byte (catches truncation). */
-function isValidGif(buf: Buffer): boolean {
-  return buf.length > 13 && buf[buf.length - 1] === 0x3b;
-}
-
-/** ISO-BMFF (HEIC/AVIF): box walk — ftyp must be first, sizes must tile exactly. */
-function isValidIsoBmff(buf: Buffer): boolean {
-  let off = 0;
-  let seenFtyp = false;
-  while (off + 8 <= buf.length) {
-    let size = buf.readUInt32BE(off);
-    const type = buf.toString('latin1', off + 4, off + 8);
-    if (!/^[A-Za-z0-9 ]{4}$/.test(type)) return false;
-    if (size === 1) {
-      if (off + 16 > buf.length) return false;
-      size = Number(buf.readBigUInt64BE(off + 8));
-    } else if (size === 0) {
-      size = buf.length - off; // box extends to EOF
-    }
-    if (size < 8 || off + size > buf.length) return false;
-    if (off === 0) {
-      if (type !== 'ftyp') return false;
-      seenFtyp = true;
-    }
-    off += size;
-  }
-  return seenFtyp && off === buf.length;
-}
-
-/** Magic-byte sniffing — used for the GET content type. */
+/** Magic-byte sniffing — used for the GET content type only. */
 export function sniffImageMime(buf: Buffer): string | null {
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
     return 'image/jpeg';
@@ -231,23 +195,32 @@ export function sniffImageMime(buf: Buffer): string | null {
 }
 
 /**
- * Sniffed mime + structural container validation — magic bytes alone
- * do not establish that the payload is a decodable image (P2). Returns
- * the mime on success, null on any structural failure.
+ * Real decodability check: the dev provider accepts PNG ONLY — every
+ * byte must survive an actual `pngjs` pixel decode. Dimension and
+ * pixel-count bounds are enforced before allocating the RGBA buffer.
+ * All other formats (even structurally plausible ones — SOI+EOI JPEG,
+ * header+trailer GIF, empty VP8X, ftyp-only BMFF) are rejected:
+ * structural validity was never decodability (P2-01).
  */
 export function validateImageBytes(buf: Buffer): string | null {
-  const mime = sniffImageMime(buf);
-  if (!mime) return null;
-  switch (mime) {
-    case 'image/png':
-      return isValidPng(buf) ? mime : null;
-    case 'image/jpeg':
-      return isValidJpeg(buf) ? mime : null;
-    case 'image/webp':
-      return isValidWebp(buf) ? mime : null;
-    case 'image/gif':
-      return isValidGif(buf) ? mime : null;
-    default:
-      return isValidIsoBmff(buf) ? mime : null; // heic/avif
+  const meta = parsePng(buf);
+  if (!meta) return null;
+  const { width, height } = meta;
+  if (
+    width < 1 ||
+    height < 1 ||
+    width > MAX_PNG_DIM ||
+    height > MAX_PNG_DIM ||
+    width * height > MAX_PNG_PIXELS
+  ) {
+    return null;
   }
+  try {
+    const decoded = PNG.sync.read(buf); // throws on ANY undecodable content
+    if (decoded.width !== width || decoded.height !== height) return null;
+    if (decoded.data.length !== width * height * 4) return null;
+  } catch {
+    return null;
+  }
+  return 'image/png';
 }

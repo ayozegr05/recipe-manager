@@ -2,9 +2,17 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PNG } from 'pngjs';
 import { createCloudinaryPhotoProvider } from '../src/modules/photos/cloudinary-provider';
 import { createLocalPhotoProvider } from '../src/modules/photos/local-provider';
 import { derivePhotoPublicId } from '../src/modules/photos/photo-provider';
+
+/** Real decodable 1×1 PNG — required by the decode-validating local provider. */
+const realPng = (): Buffer => {
+  const p = new PNG({ width: 1, height: 1 });
+  p.data = Buffer.from([255, 0, 0, 255]);
+  return PNG.sync.write(p);
+};
 
 /**
  * Provider unit tests (Phase 4B). Cloudinary's signing algorithm is
@@ -120,15 +128,20 @@ describe('LocalPhotoProvider', () => {
 
   it('verify returns a read capability; receiveUpload is create-only idempotent', async () => {
     const pid = 'recipme/o/r/p/g';
-    await provider.receiveUpload(pid, Buffer.from('img-bytes'));
+    const png = realPng();
+    await provider.receiveUpload(pid, png);
     const meta = await provider.verify({ publicId: pid });
-    expect(meta).toMatchObject({ bytes: Buffer.byteLength('img-bytes') });
+    expect(meta).toMatchObject({ bytes: png.length });
     const readCap = new URL(meta!.url).searchParams.get('cap')!;
     expect(provider.checkCap('read', pid, readCap)).toBe(true);
     expect(provider.checkCap('upload', pid, readCap)).toBe(false);
+    // Undecodable bytes on disk can never verify → never register.
+    const bad = 'recipme/o/r/p/bad';
+    await provider.receiveUpload(bad, Buffer.from('img-bytes'));
+    await expect(provider.verify({ publicId: bad })).resolves.toBeNull();
     // Re-upload of the same generation keeps the original bytes (no overwrite).
     await provider.receiveUpload(pid, Buffer.from('x'));
-    await expect(provider.readAsset(pid)).resolves.toEqual(Buffer.from('img-bytes'));
+    await expect(provider.readAsset(pid)).resolves.toEqual(png);
   });
 
   it('verify of a missing asset → null; destroy is idempotent (ENOENT ok)', async () => {

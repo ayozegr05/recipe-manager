@@ -159,26 +159,41 @@ const signUploadRegister = async (
   return { s, r, publicId };
 };
 
-/** Structurally valid 1x1 PNG (real CRCs) — passes container validation. */
-const buildPng = (): Buffer => {
-  const chunk = (type: string, data: Buffer) => {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length);
-    const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(td));
-    return Buffer.concat([len, td, crc]);
-  };
+/**
+ * Structurally valid decodable PNG (real CRCs) — optionally with
+ * custom dimensions and extra chunks. The 1×1 truecolor default
+ * survives real `pngjs` decode; arbitrary dimensions produce valid
+ * but possibly undecodable streams (empty IDAT) for negative tests.
+ */
+/** PNG chunk builder with real CRC32. */
+const pngChunk = (type: string, data: Buffer): Buffer => {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(td));
+  return Buffer.concat([len, td, crc]);
+};
+
+const buildPng = (
+  opts: { width?: number; height?: number; extraChunks?: Buffer[]; idat?: Buffer } = {},
+): Buffer => {
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(1, 0);
-  ihdr.writeUInt32BE(1, 4);
+  ihdr.writeUInt32BE(opts.width ?? 1, 0);
+  ihdr.writeUInt32BE(opts.height ?? 1, 4);
   ihdr[8] = 8; // bit depth
   ihdr[9] = 2; // truecolor
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk('IHDR', ihdr),
-    chunk('IDAT', Buffer.from([0x78, 0x01, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01])),
-    chunk('IEND', Buffer.alloc(0)),
+    pngChunk('IHDR', ihdr),
+    ...(opts.extraChunks ?? []),
+    // zlib-deflated scanline `[0x00, 0xff, 0x00, 0x00]` (filter 0 + red px) — decodes 1×1.
+    pngChunk(
+      'IDAT',
+      opts.idat ??
+        Buffer.from([0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00]),
+    ),
+    pngChunk('IEND', Buffer.alloc(0)),
   ]);
 };
 
@@ -934,7 +949,7 @@ describe('★★★E4B.r3 local multipart round-trip (P2-01)', () => {
       .use('/api/v1/recipes', createRecipesRouter(passThrough, local))
       .use(createErrorHandler(silentLogger()));
 
-  const jpeg = buildJpeg();
+  const png = buildPng();
 
   it('sign → multipart POST → register → GET returns the exact image bytes', async () => {
     const { userId, auth } = await makeUser();
@@ -952,7 +967,7 @@ describe('★★★E4B.r3 local multipart round-trip (P2-01)', () => {
 
     const up = await request(app)
       .post(rel)
-      .attach('file', jpeg, { filename: 'p.jpg', contentType: 'image/jpeg' });
+      .attach('file', png, { filename: 'p.png', contentType: 'image/png' });
     expect(up.status).toBe(201);
 
     const publicId = decodeURIComponent(u.pathname.replace(/^.*\/dev-photo-uploads\//, ''));
@@ -974,8 +989,8 @@ describe('★★★E4B.r3 local multipart round-trip (P2-01)', () => {
         _res.on('end', () => cb(null, Buffer.concat(chunks)));
       });
     expect(got.status).toBe(200);
-    expect(got.headers['content-type']).toBe('image/jpeg');
-    expect(got.body).toEqual(jpeg);
+    expect(got.headers['content-type']).toBe('image/png');
+    expect(got.body).toEqual(png);
 
     // Without the read capability the same asset is forbidden.
     const denied = await request(app).get(
@@ -1007,13 +1022,13 @@ describe('★★★E4B.r3 local multipart round-trip (P2-01)', () => {
 
     const wrongField = await request(app)
       .post(rel)
-      .attach('other', jpeg, { filename: 'p.jpg', contentType: 'image/jpeg' });
+      .attach('other', png, { filename: 'p.png', contentType: 'image/png' });
     expect(wrongField.status).toBe(422);
 
     const raw = await request(app)
       .post(rel)
       .set('content-type', 'application/octet-stream')
-      .send(jpeg);
+      .send(png);
     expect(raw.status).toBe(422);
     expect(await local.readAsset(decodeURIComponent(u.pathname.split('/').pop()!))).toBeNull();
   });
@@ -1148,6 +1163,70 @@ describe('★★★E4B.r5 image structural validation (P2)', () => {
     const publicId = decodeURIComponent(rel.split('/dev-photo-uploads/')[1]!.split('?')[0]!);
     await expect(local.readAsset(publicId)).resolves.toEqual(png);
   });
+
+  it('structurally-plausible but undecodable/unsupported fixtures are all rejected', async () => {
+    const { userId, auth } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+    const app = receiverApp();
+    const rel = await signAndRel(app, auth, id);
+    const publicId = decodeURIComponent(rel.split('/dev-photo-uploads/')[1]!.split('?')[0]!);
+
+    const ihdrOnlyPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk(
+        'IHDR',
+        (() => {
+          const h = Buffer.alloc(13);
+          h.writeUInt32BE(1, 0);
+          h.writeUInt32BE(1, 4);
+          h[8] = 8;
+          h[9] = 2;
+          return h;
+        })(),
+      ),
+      pngChunk('IEND', Buffer.alloc(0)), // NO IDAT — undecodable
+    ]);
+    // RIFF<size=12>WEBP + VP8X chunk with len 0 → empty image data.
+    const webpVp8xOnly = Buffer.concat([
+      Buffer.from('RIFF'),
+      Buffer.from([12, 0, 0, 0]),
+      Buffer.from('WEBP'),
+      Buffer.from('VP8X'),
+      Buffer.from([0, 0, 0, 0]),
+    ]);
+    // ISO-BMFF with ONLY a valid ftyp box (16B: size+type+major+minor).
+    const heicFtypOnly = Buffer.concat([
+      Buffer.from([0, 0, 0, 16]),
+      Buffer.from('ftyp'),
+      Buffer.from('heic'),
+      Buffer.from([0, 0, 0, 0]),
+    ]);
+
+    const fixtures: Array<[string, Buffer]> = [
+      ['jpeg-soi-eoi-only', Buffer.from([0xff, 0xd8, 0xff, 0xd9])],
+      ['jpeg-decodable-but-unsupported', buildJpeg()], // PNG-only seam
+      ['png-ihdr-iend-no-idat', ihdrOnlyPng],
+      ['gif-header-trailer-only', Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00\x3b', 'latin1')],
+      ['webp-empty-vp8x', webpVp8xOnly],
+      ['heic-ftyp-only', heicFtypOnly],
+      ['png-oversized-dims', buildPng({ width: 9000, height: 9000 })], // decode bounds
+    ];
+    for (const [name, bytes] of fixtures) {
+      const res = await request(app)
+        .post(rel)
+        .attach('file', bytes, { filename: name, contentType: 'application/octet-stream' });
+      expect({ name, status: res.status }).toEqual({ name, status: 422 });
+    }
+    // Nothing was ever written — register cannot attach absent bytes.
+    await expect(local.readAsset(publicId)).resolves.toBeNull();
+    const reg = await request(app)
+      .post(`/api/v1/recipes/${id}/photos`)
+      .set('Authorization', auth)
+      .send({ photoId: 'p1', publicId, baseRev: 1 });
+    expect(reg.status).toBe(422);
+    expect(reg.body.error.code).toBe('PHOTO_UPLOAD_INVALID');
+  });
 });
 
 describe('★★★E4B.r6 multipart binary preservation (P2)', () => {
@@ -1157,6 +1236,8 @@ describe('★★★E4B.r6 multipart binary preservation (P2)', () => {
     const fileBytes = Buffer.from(
       `\x89PNG fake\r\n` +
         `\r\n${marker}EXTRA\r\nnot-a-delim` + // boundary + junk suffix → data
+        `\r\n${marker}--junk` + // closing form + junk suffix → data (P2-02)
+        `\r\n${marker}--\tjunk` + // closing + padding + junk → data
         `mid${marker}line` + // boundary not at line start → data
         `\r\n${marker.slice(0, -2)}` + // near-match (short) → data
         `\r\n--${boundary}`.slice(0, 5) + // partial `--` prefix → data
@@ -1185,5 +1266,84 @@ describe('★★★E4B.r6 multipart binary preservation (P2)', () => {
     expect(parseMultipartFile(body, 'multipart/form-data; boundary=b1')).toBeNull();
     expect(parseMultipartFile(Buffer.from('raw'), 'application/octet-stream')).toBeNull();
     expect(parseMultipartFile(Buffer.from('x'), 'multipart/form-data')).toBeNull();
+  });
+
+  it('HTTP: valid decodable PNG with a fake closing delimiter inside round-trips byte-identical', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'recipme-upl-'));
+    const local = createLocalPhotoProvider({
+      dir,
+      baseUrl: 'http://local.test',
+      secret: 'receiver-test-secret',
+    });
+    try {
+      const app = express()
+        .use(
+          '/dev-photo-uploads',
+          express.raw({ type: () => true, limit: '15mb' }),
+          localUploadReceiver(local, hasEligibleGrant),
+        )
+        .use(express.json())
+        .use('/api/v1/recipes', createRecipesRouter(passThrough, local))
+        .use(createErrorHandler(silentLogger()));
+
+      const { userId, auth } = await makeUser();
+      const recipe = await createRecipe(userId, payload());
+      const id = recipe.recipe._id.toString();
+      const boundary = 'AuditBoundary';
+
+      // Decodable PNG whose tEXt chunk carries the exact collision:
+      // `\r\n--AuditBoundary--junk` — an invalid closing line that MUST
+      // be preserved as data (P2-02 exact regression).
+      const text = Buffer.from(
+        `comment\x00payload \r\n--${boundary}--junk \r\n--${boundary} trailing`,
+        'latin1',
+      );
+      const png = buildPng({ extraChunks: [pngChunk('tEXt', text)] });
+
+      const s = await request(app)
+        .post(`/api/v1/recipes/${id}/photos/sign`)
+        .set('Authorization', auth)
+        .send({ photoId: 'p1' });
+      const u = new URL(s.body.upload.url);
+      const rel = `${u.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads')}${u.search}`;
+      const publicId = decodeURIComponent(u.pathname.replace(/^.*\/dev-photo-uploads\//, ''));
+
+      // Manually-built envelope — the boundary is fully controlled.
+      const envelope = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\ncontent-disposition: form-data; name="file"; filename="p.png"\r\ncontent-type: image/png\r\n\r\n`,
+          'latin1',
+        ),
+        png,
+        Buffer.from(`\r\n--${boundary}--\r\n`, 'latin1'),
+      ]);
+      const up = await request(app)
+        .post(rel)
+        .set('content-type', `multipart/form-data; boundary=${boundary}`)
+        .send(envelope);
+      expect(up.status).toBe(201);
+      await expect(local.readAsset(publicId)).resolves.toEqual(png);
+
+      const reg = await request(app)
+        .post(`/api/v1/recipes/${id}/photos`)
+        .set('Authorization', auth)
+        .send({ photoId: 'p1', publicId, baseRev: 1 });
+      expect(reg.status).toBe(201);
+      const photoUrl = new URL(reg.body.recipe.photos[0].url as string);
+      const got = await request(app)
+        .get(
+          `${photoUrl.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads')}${photoUrl.search}`,
+        )
+        .buffer(true)
+        .parse((_res, cb) => {
+          const chunks: Buffer[] = [];
+          _res.on('data', (d: Buffer) => chunks.push(d));
+          _res.on('end', () => cb(null, Buffer.concat(chunks)));
+        });
+      expect(got.status).toBe(200);
+      expect(got.body).toEqual(png); // byte-identical upload → register → GET
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

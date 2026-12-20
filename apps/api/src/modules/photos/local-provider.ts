@@ -1,7 +1,8 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from '../../core/errors';
+import { validateImageBytes } from './multipart';
 import type { PhotoAssetMeta, PhotoProvider, SignedUploadTarget } from './photo-provider';
 
 /**
@@ -116,11 +117,14 @@ export function createLocalPhotoProvider(cfg: LocalProviderConfig): LocalPhotoPr
 
     async verify({ publicId }): Promise<PhotoAssetMeta | null> {
       try {
-        const info = await stat(confinedPath(publicId));
-        if (!info.isFile()) return null;
+        const bytes = await readFile(confinedPath(publicId));
+        // A stored asset must ALSO survive real decode — bytes that
+        // reached disk by any path (planted file, pre-validation
+        // upload) can never be registered (P2-01).
+        if (!validateImageBytes(bytes)) return null;
         return {
           url: `${assetUrl(publicId)}?cap=${encodeURIComponent(capFor('read', publicId))}`,
-          bytes: info.size,
+          bytes: bytes.length,
         };
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
