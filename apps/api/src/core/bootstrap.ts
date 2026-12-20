@@ -62,16 +62,26 @@ export function applyServerTimeouts(server: Server, t: ServerTimeouts = {}): voi
   server.headersTimeout = t.headersTimeout ?? SERVER_HEADERS_TIMEOUT_MS;
   server.requestTimeout = t.requestTimeout ?? SERVER_REQUEST_TIMEOUT_MS;
 
-  // In-flight tracking via public API: while a request is dispatched
-  // (headers parsed → response finished/closed) the socket belongs to
-  // the responseTimeout middleware, not to the idle bound.
-  const inflight = new WeakSet<object>();
+  // In-flight tracking via a per-socket counter: HTTP/1.1 keep-alive can
+  // dispatch pipelined requests on ONE socket, so a set cannot tell "one
+  // response finished" from "no request is in flight". While ANY request
+  // is dispatched the socket belongs to the responseTimeout middleware,
+  // not to the idle bound.
+  const inflight = new Map<object, number>();
   server.on('request', (req, res) => {
     const socket = req.socket;
-    inflight.add(socket);
-    const release = () => inflight.delete(socket);
+    inflight.set(socket, (inflight.get(socket) ?? 0) + 1);
+    let released = false; // 'finish' AND 'close' both fire — decrement once per request
+    const release = () => {
+      if (released) return;
+      released = true;
+      const n = (inflight.get(socket) ?? 1) - 1;
+      if (n <= 0) inflight.delete(socket);
+      else inflight.set(socket, n);
+    };
     res.once('finish', release);
     res.once('close', release);
+    socket.once('close', () => inflight.delete(socket));
   });
 
   server.setTimeout(server.headersTimeout, (socket) => {

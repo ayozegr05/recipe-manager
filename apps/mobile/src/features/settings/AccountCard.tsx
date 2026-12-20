@@ -178,6 +178,12 @@ export function AccountCard() {
             </AppText>
           ) : null}
           <Button
+            title={t('settings.accountScreen.manage')}
+            variant="secondary"
+            style={styles.action}
+            onPress={() => router.push('/settings/account' as Href)}
+          />
+          <Button
             title={t('settings.account.signOut')}
             variant="secondary"
             style={styles.action}

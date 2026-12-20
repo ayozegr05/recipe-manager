@@ -367,6 +367,11 @@ and verified** — ticking a box requires code + tests, not intent.
       kill/relaunch, incomplete-sign-out warning persistence limits, and
       Retry-control accessibility under TalkBack / font scale / dark
       theme. The synthetic and Jest evidence cannot prove native behavior.
+      *Status (3D, post-merge):* Android acceptance **PASSED** on the
+      Vivo X300 Pro — Expo Go + rebuilt release APK, P1–P16/P20 run on
+      device incl. the D-P1 navigation remediation (anchor + safe
+      dismissal). **iOS physical acceptance remains DEFERRED** — an iPhone
+      session is still required.
 - [ ] **Account management UI (Phase 3E)** — profile edit, sessions list
       and revocation (`getMe` and the sessions API are exposed but not yet
       consumed by any screen).
@@ -383,6 +388,33 @@ and verified** — ticking a box requires code + tests, not intent.
 - [ ] **Current-generation `write-uncertain` commits** — the user's own
       just-used pair may remain restorable; the outcome is surfaced (never
       reported as success) but has no cleanup obligation by design.
+- [ ] **`auth-modal.ts` docstring cleanup (3E)** — the JSDoc still says
+      the fallback "navigate[s] to the anchor explicitly" while the code
+      uses `router.replace()` (commit `fdb8951`). Comment-only fix.
+
+### Phase 3E — Mobile account management (design follow-ups)
+
+- [ ] **Profile write ordering and versioned updates** — *Risk:* a
+      timed-out PATCH may remain pending server-side and commit **after**
+      a later update, overwriting it; no client-side mechanism within the
+      current contract can prove a timed-out request died or attribute a
+      matching read value to our own request, and under non-monotonic
+      `updatedAt` ordering may never be establishable. *Current
+      mitigation (3E design):* serialized mutation lane per
+      `{gen,sid,userId}`; unresolved writes **block subsequent edits by
+      default** (`{kind:'blocked'}`) with an explicit user override
+      (`force` → `{kind:'saved', qualified:true}`); qualified/non-final
+      UI feedback; `profileStale` persists until an orderable read or
+      owner change, while `unresolvedWrites` persists until owner change
+      ONLY — no subsequent GET can prove a timed-out PATCH completed —
+      never a guaranteed final state.
+      *Future solution:* server-enforced version checks or equivalent
+      concurrency control — e.g. `If-Match`/ETag conditional PATCH,
+      server write tokens / `clientMutationId` echoed on reads, or a
+      durable operation-id the client can poll (contract change, deferred
+      to a future phase). *Status:* **accepted limitation for Phase 3E** —
+      owner-approved; the honest-UI policy is the correct ceiling within
+      existing contracts.
 
 ## Phase 4/5 — Recipes, search & pagination
 

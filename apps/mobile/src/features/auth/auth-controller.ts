@@ -1,5 +1,5 @@
-import type { PublicUser } from '@recipe-manager/shared';
-import { ApiConfigError, ApiError, ApiTimeoutError } from '@/lib/api-client';
+import type { PublicUser, UpdateUserRequest } from '@recipe-manager/shared';
+import { ApiConfigError, ApiError, ApiNetworkError, ApiTimeoutError } from '@/lib/api-client';
 import {
   isRestorable,
   nonce,
@@ -42,6 +42,19 @@ export interface AuthSnapshot {
   notice: AuthNotice | null;
   /** True while any cleanup obligation is unresolved — drives the visible Retry control. */
   recoveryPending: boolean;
+  /**
+   * An unordered external profile write could not be ordered against the
+   * applied profile (non-monotonic/equal `updatedAt`). Clears only when an
+   * orderable read or mutation echo lands — never silently.
+   */
+  profileStale: boolean;
+  /**
+   * A profile PATCH settled with an uncertain outcome (timeout/network) and
+   * may still commit server-side. Persists until the owner changes — reads
+   * can never prove a timed-out request died. Blocks subsequent edits
+   * (unless explicitly forced) and qualifies any "saved" copy.
+   */
+  unresolvedWrites: boolean;
 }
 
 export class StaleGenerationError extends Error {
@@ -137,6 +150,38 @@ export interface RequestOptions {
   deadlineMs?: number;
 }
 
+/**
+ * Originating binding for profile reads/writes — minted atomically by
+ * `ownerContext()`. `opSeq` orders the caller's operations inside the
+ * `{gen,sid}` owner; it does NOT establish server commit order.
+ */
+export interface OwnerContext {
+  gen: number;
+  sid: string;
+  userId: string;
+  opSeq: number;
+}
+export type RemoteApplySource = 'read' | 'mutation';
+export type UpdateProfileResult =
+  | { kind: 'saved'; user: PublicUser; qualified?: true }
+  | { kind: 'unconfirmed' }
+  | { kind: 'blocked' }
+  | { kind: 'rejected'; failure: RemoteFailure }
+  | { kind: 'dropped' };
+
+/** Per-`{gen,sid}` profile ordering state — allocated lazily, reset on owner change. */
+interface ProfileOrder {
+  key: string;
+  opSeq: number;
+  appliedOpSeq: number;
+  appliedSource: RemoteApplySource | null;
+  /** Any read minted at or below this seq is fenced stale (pre-ack). */
+  readBarrierSeq: number;
+  reconcilePending: boolean;
+  profileStale: boolean;
+  unresolvedWrites: boolean;
+}
+
 const DEFAULT_REQUEST_DEADLINE_MS = 30_000;
 const sidOf = (token: string) => token.split('.')[0]!;
 const secretOf = (token: string) => token.split('.')[1] ?? '';
@@ -221,11 +266,15 @@ export class AuthController {
   private chain: Promise<unknown> = Promise.resolve();
   private readonly flights = new Map<string, Promise<RefreshOutcome>>();
   private readonly listeners = new Set<() => void>();
+  private profileOrder: ProfileOrder | null = null;
+  private profileLane: Promise<unknown> = Promise.resolve();
   private snap: AuthSnapshot = {
     status: 'loading',
     user: null,
     notice: null,
     recoveryPending: false,
+    profileStale: false,
+    unresolvedWrites: false,
   };
 
   constructor({ vault, api }: AuthControllerOptions) {
@@ -244,14 +293,26 @@ export class AuthController {
   private emit(): void {
     const user = this.active?.user ?? null;
     const recoveryPending = this.obligations.length > 0;
+    const p = this.currentProfileOrder();
+    const profileStale = p?.profileStale ?? false;
+    const unresolvedWrites = p?.unresolvedWrites ?? false;
     const s = this.snap;
     if (
       s.status !== this.status ||
       s.user !== user ||
       s.notice?.id !== this.notice?.id ||
-      s.recoveryPending !== recoveryPending
+      s.recoveryPending !== recoveryPending ||
+      s.profileStale !== profileStale ||
+      s.unresolvedWrites !== unresolvedWrites
     ) {
-      this.snap = { status: this.status, user, notice: this.notice, recoveryPending };
+      this.snap = {
+        status: this.status,
+        user,
+        notice: this.notice,
+        recoveryPending,
+        profileStale,
+        unresolvedWrites,
+      };
     }
     for (const l of [...this.listeners]) l();
   }
@@ -297,6 +358,258 @@ export class AuthController {
   }
   get epoch(): number {
     return this.vaultEpoch;
+  }
+
+  /* --------------------- profile ordering (Phase 3E) --------------------- */
+
+  /**
+   * The ordering record for the CURRENT owner only — `null` when no session
+   * is active or the stored record belongs to a previous `{gen,sid}`.
+   */
+  private currentProfileOrder(): ProfileOrder | null {
+    const a = this.active;
+    const key = a ? `${this.generation}|${sidOf(a.refreshToken)}` : null;
+    return this.profileOrder && this.profileOrder.key === key ? this.profileOrder : null;
+  }
+  private profileOrderFor(gen: number, sid: string): ProfileOrder {
+    const key = `${gen}|${sid}`;
+    if (this.profileOrder?.key !== key) {
+      this.profileOrder = {
+        key,
+        opSeq: 0,
+        appliedOpSeq: 0,
+        appliedSource: null,
+        readBarrierSeq: 0,
+        reconcilePending: false,
+        profileStale: false,
+        unresolvedWrites: false,
+      };
+    }
+    return this.profileOrder;
+  }
+
+  /**
+   * Mints the originating binding for a profile read/write — `{gen,sid,userId}`
+   * plus the next `opSeq`, atomically and scoped to the current owner. The
+   * allocator lives here so the sequence stays monotonic across screen
+   * unmount/remount and multiple account-screen instances; a new owner
+   * restarts it at 1 (the barrier is meaningless across owners anyway).
+   */
+  ownerContext(): OwnerContext | null {
+    const a = this.active;
+    if (!a || this.status === 'guest' || this.status === 'loading') return null;
+    const sid = sidOf(a.refreshToken);
+    const p = this.profileOrderFor(this.generation, sid);
+    return { gen: this.generation, sid, userId: a.user.id, opSeq: ++p.opSeq };
+  }
+
+  /** Metadata rewrite preserving `rev`/`prevRev`/`refreshToken` — NOT a commit. */
+  private async persistUser(user: PublicUser): Promise<void> {
+    const a = this.active;
+    if (!a) return;
+    const entry: StoredEntry = {
+      v: a.v,
+      rev: a.rev,
+      prevRev: a.prevRev,
+      refreshToken: a.refreshToken,
+      user,
+      storedAt: new Date().toISOString(),
+    };
+    await this.vault.writeEntry(entry);
+  }
+
+  /**
+   * Applies a remote profile document under the originating `{gen,sid,userId}`
+   * binding, inside the serialized queue. Ordering (Rev 3.6):
+   *  1. local operation fencing — a mutation echo always applies and raises
+   *     `readBarrierSeq` (the controller's own counter captured synchronously
+   *     at the ack, before any await); any read minted ≤ the barrier drops;
+   *  2. strict `updatedAt` gate for unordered ops;
+   *  3. explicit ambiguity for unordered EXTERNAL writes — ONE bounded
+   *     reconcile; residual ambiguity keeps applied + `profileStale` (no
+   *     unconditional convergence under a non-monotonic `updatedAt`).
+   */
+  applyRemoteUser(
+    user: PublicUser,
+    ctx: OwnerContext,
+    source: RemoteApplySource,
+  ): Promise<'applied' | 'dropped'> {
+    // Barrier candidate read SYNCHRONOUSLY at the ack — before any await/queued work.
+    const ackSeq =
+      source === 'mutation'
+        ? this.profileOrder && this.profileOrder.key === `${ctx.gen}|${ctx.sid}`
+          ? this.profileOrder.opSeq
+          : 0
+        : 0;
+    return this.enqueue(async () => {
+      const a = this.active;
+      if (
+        this.generation !== ctx.gen ||
+        !a ||
+        sidOf(a.refreshToken) !== ctx.sid ||
+        a.user.id !== ctx.userId ||
+        user.id !== ctx.userId
+      ) {
+        return 'dropped';
+      }
+      const p = this.profileOrderFor(ctx.gen, ctx.sid);
+      const apply = async (): Promise<'applied'> => {
+        this.active = { ...a, user };
+        try {
+          await this.persistUser(user); // non-fatal: memory wins; a later applied read converges
+        } catch {
+          /* vault keeps the older profile — bounded divergence, not credential material */
+        }
+        this.emit();
+        return 'applied';
+      };
+
+      if (source === 'mutation') {
+        p.appliedOpSeq = ctx.opSeq;
+        p.appliedSource = 'mutation';
+        p.readBarrierSeq = Math.max(p.readBarrierSeq, ackSeq); // max-preserved per owner
+        p.profileStale = false;
+        return apply();
+      }
+
+      if (ctx.opSeq <= p.readBarrierSeq) return 'dropped'; // fenced: minted before the ack
+      const cur = a.user;
+      const same =
+        user.displayName === cur.displayName &&
+        user.email === cur.email &&
+        user.avatarUrl === cur.avatarUrl &&
+        user.locale === cur.locale;
+      if (same) return 'applied'; // idempotent — no state change regardless of ts
+      const cmp = user.updatedAt > cur.updatedAt ? 1 : user.updatedAt < cur.updatedAt ? -1 : 0;
+      if (cmp > 0) {
+        p.appliedOpSeq = ctx.opSeq;
+        p.appliedSource = 'read';
+        p.profileStale = false;
+        return apply();
+      }
+      // `==`+different or `<`+different from a newer-issued read → unordered
+      // EXTERNAL write evidence: never a silent pick, never a loop.
+      if (p.reconcilePending) {
+        p.profileStale = true; // reconcile could not establish ordering → flag stays
+        this.emit();
+        return 'dropped';
+      }
+      p.reconcilePending = true;
+      this.reconcileProfile(ctx);
+      return 'dropped';
+    });
+  }
+
+  /**
+   * ONE bounded read-after-ambiguity reconcile (fire-and-forget). The read is
+   * minted strictly after, so it passes fencing and decides ordering via the
+   * timestamp gate; if it cannot establish order the follow-up job raises
+   * `profileStale` — under a non-monotonic `updatedAt` there is no guaranteed
+   * convergence. A failed reconcile leaves `profileStale` raised.
+   */
+  private reconcileProfile(ctx: OwnerContext): void {
+    const key = `${ctx.gen}|${ctx.sid}`;
+    const markStale = () =>
+      this.enqueue(async () => {
+        const p = this.profileOrder;
+        if (p?.key === key) {
+          p.profileStale = true;
+          this.emit();
+        }
+      });
+    const clearPending = () =>
+      this.enqueue(async () => {
+        const p = this.profileOrder;
+        if (p?.key === key) p.reconcilePending = false;
+      });
+    void (async () => {
+      try {
+        const fresh = this.ownerContext();
+        if (!fresh || fresh.gen !== ctx.gen || fresh.sid !== ctx.sid || fresh.userId !== ctx.userId)
+          return;
+        const u = await this.authedRequest((b) => this.api.getMe(b));
+        // an ambiguous reconcile hits the reconcilePending branch above → profileStale
+        await this.applyRemoteUser(u, fresh, 'read');
+      } catch {
+        await markStale();
+      } finally {
+        await clearPending();
+      }
+    })();
+  }
+
+  /**
+   * Serialized profile-mutation lane per `{gen,sid,userId}` owner — at most
+   * ONE PATCH in flight per owner (separate from the vault queue, which is
+   * never held during network). Steps mint their ctx AT dispatch position and
+   * re-verify the caller's signal; an unresolved write blocks subsequent
+   * edits (`blocked`) unless the caller explicitly forces — a forced save is
+   * qualified, never a guaranteed final state.
+   */
+  updateRemoteProfile(
+    patch: UpdateUserRequest,
+    o?: { signal?: AbortSignal; force?: boolean },
+  ): Promise<UpdateProfileResult> {
+    const step = async (): Promise<UpdateProfileResult> => {
+      const ctx = this.ownerContext();
+      if (!ctx || o?.signal?.aborted) return { kind: 'dropped' };
+      const p = this.profileOrderFor(ctx.gen, ctx.sid);
+      if (p.unresolvedWrites && !o?.force) return { kind: 'blocked' };
+      try {
+        const u = await this.authedRequest((b) => this.api.updateMe(b, patch), {
+          signal: o?.signal,
+        });
+        const applied = await this.applyRemoteUser(u, ctx, 'mutation');
+        if (applied === 'dropped') return { kind: 'dropped' };
+        const owner = this.currentProfileOrder();
+        return {
+          kind: 'saved',
+          user: this.active?.user ?? u,
+          qualified: owner?.unresolvedWrites ? true : undefined,
+        };
+      } catch (e) {
+        if (e instanceof StaleGenerationError || e instanceof NotAuthenticatedError)
+          return { kind: 'dropped' };
+        if (e instanceof AuthSessionError)
+          return e.outcome === 'transient'
+            ? { kind: 'rejected', failure: { status: 'network' } }
+            : { kind: 'dropped' };
+        const name = (e as Error).name;
+        const aborted = name === 'AbortError';
+        const uncertain = aborted || e instanceof ApiTimeoutError || e instanceof ApiNetworkError;
+        if (!uncertain) return { kind: 'rejected', failure: failureOf(e) };
+        // Uncertain: the request may have landed AND may still be landing.
+        // The lane holds through ONE bounded reconcile; `unresolvedWrites`
+        // raises on EVERY settle branch (observed value ≠ proven completion).
+        const owner = this.profileOrderFor(ctx.gen, ctx.sid);
+        owner.unresolvedWrites = true;
+        this.emit();
+        let unconfirmed: UpdateProfileResult = aborted
+          ? { kind: 'dropped' }
+          : { kind: 'unconfirmed' };
+        try {
+          const fresh = this.ownerContext();
+          if (!fresh || fresh.userId !== ctx.userId) return unconfirmed;
+          const u2 = await this.authedRequest((b) => this.api.getMe(b));
+          await this.applyRemoteUser(u2, fresh, 'read'); // server truth applies if orderable
+          const matches =
+            (patch.displayName === undefined || u2.displayName === patch.displayName) &&
+            (patch.avatarUrl === undefined || u2.avatarUrl === patch.avatarUrl) &&
+            (patch.locale === undefined || u2.locale === patch.locale);
+          if (matches && !aborted)
+            unconfirmed = { kind: 'saved', user: this.active?.user ?? u2, qualified: true };
+        } catch {
+          /* stays unconfirmed — the read cannot disprove a still-running write */
+        }
+        return unconfirmed;
+      }
+    };
+    const run = this.profileLane.then(step, step);
+    this.profileLane = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
   }
 
   /* ------------------------- Protocol B: target attribution ------------------------- */
@@ -430,6 +743,23 @@ export class AuthController {
         if (gen !== this.generation) throw new StaleGenerationError();
         await this.vault.invalidatePermit();
         if (gen !== this.generation) throw new StaleGenerationError();
+        // Phase 3E merge — a mid-flight applied profile must survive the
+        // refresh's pre-captured `user`. Runs only when the FULL originating
+        // binding still holds at queue position (gen + sid + user.id); the
+        // applied profile wins on a mutation echo regardless of `updatedAt`,
+        // otherwise the newer `updatedAt` document is kept. `user.id` alone
+        // is insufficient — a same-user re-login must not leak the previous
+        // session's profile into the new session's commit.
+        const cur = this.active;
+        if (
+          cur &&
+          sidOf(cur.refreshToken) === sidOf(entry.refreshToken) &&
+          cur.user.id === entry.user.id &&
+          (this.currentProfileOrder()?.appliedSource === 'mutation' ||
+            cur.user.updatedAt >= entry.user.updatedAt)
+        ) {
+          entry.user = cur.user;
+        }
         try {
           await this.vault.writeEntry(entry);
         } catch (e) {

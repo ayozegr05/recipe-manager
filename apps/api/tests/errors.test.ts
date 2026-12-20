@@ -2,6 +2,7 @@ import express from 'express';
 import request from 'supertest';
 import { app } from '../src/app';
 import { errorHandler } from '../src/core/errors';
+import { logger } from '../src/core/logger';
 
 describe('HTTP error handling', () => {
   it('returns 400 INVALID_JSON for a malformed JSON body', async () => {
@@ -52,10 +53,11 @@ describe('HTTP error handling', () => {
     expect(res.body.error.code).toBe('NOT_FOUND');
   });
 
-  it('delegates to the Express default handler when headers are already sent', async () => {
+  it('terminates the connection when headers are already sent — never the Express default handler', async () => {
     // Route that commits a response and then throws — errorHandler must not
-    // attempt a second write; the default handler terminates the connection
-    // instead of corrupting the in-flight response.
+    // attempt a second write NOR delegate to the default handler (which would
+    // dump the raw error to stderr); it logs the sanitized shape and
+    // destroys the socket.
     const miniApp = express();
     miniApp.get('/partial', (_req, res) => {
       res.status(200).set('Content-Type', 'text/plain').flushHeaders();
@@ -67,5 +69,55 @@ describe('HTTP error handling', () => {
     await expect(request(miniApp).get('/partial')).rejects.toThrow(
       /aborted|socket hang up|ECONNRESET/i,
     );
+  });
+});
+
+describe('HTTP 500 — non-AppError regression suite', () => {
+  it('unhandled route error → INTERNAL_ERROR contract, no internals, logged once sanitized', async () => {
+    const CANARY = `secret-marker-${Date.now()}`;
+    const spy = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const miniApp = express();
+      miniApp.get('/boom', () => {
+        throw new Error(`unhandled ${CANARY}`);
+      });
+      miniApp.use(errorHandler);
+
+      const res = await request(miniApp).get('/boom');
+      expect(res.status).toBe(500);
+      expect(res.body).toEqual({
+        error: { code: 'INTERNAL_ERROR', message: 'Internal server error', details: {} },
+      });
+      // No internals leak into the body.
+      expect(JSON.stringify(res.body)).not.toContain(CANARY);
+
+      // Logged exactly once, through the allowlisted toLogSafeError shape —
+      // the raw message can never reach the log.
+      expect(spy).toHaveBeenCalledTimes(1);
+      const [logged] = spy.mock.calls[0]!;
+      expect((logged as { err?: { name?: string } }).err?.name).toBe('Error');
+      expect(JSON.stringify(logged)).not.toContain(CANARY);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejected (non-Error) throw inside a route → same 500 contract', async () => {
+    const spy = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const miniApp = express();
+      miniApp.get('/reject', (_req, _res, next) => {
+        next('stringly-typed-boom'); // non-Error rejection forwarded to the handler
+      });
+      miniApp.use(errorHandler);
+
+      const res = await request(miniApp).get('/reject');
+      expect(res.status).toBe(500);
+      expect(res.body.error.code).toBe('INTERNAL_ERROR');
+      expect(JSON.stringify(res.body)).not.toContain('stringly-typed-boom');
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

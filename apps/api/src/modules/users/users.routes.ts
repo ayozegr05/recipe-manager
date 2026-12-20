@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { updateUserRequestSchema } from '@recipe-manager/shared';
 import { AppError, RequestExpiredError } from '../../core/errors';
 import { requireAuth } from '../../core/middleware/requireAuth';
@@ -13,9 +13,16 @@ import { User, toPublicUser } from './user.model';
 export const usersRouter = Router();
 usersRouter.use(noStore);
 
+/** Liveness gate — a dead socket/timed-out request must not consume a reply. */
+const alive = (req: Parameters<RequestHandler>[0], res: Parameters<RequestHandler>[1]) =>
+  res.locals.responseTimedOut !== true && req.aborted !== true && !req.socket.destroyed;
+
 usersRouter.get('/me', requireAuth, async (req, res) => {
   const user = await User.findById(req.auth!.userId);
   if (!user) throw new AppError(404, 'NOT_FOUND', 'User not found');
+  // The awaited read above may have outlived the request's processing
+  // deadline — never send a reply to a dead request.
+  if (!alive(req, res)) throw new RequestExpiredError();
   res.json({ user: toPublicUser(user) });
 });
 
@@ -28,9 +35,9 @@ usersRouter.patch('/me', requireAuth, validateBody(updateUserRequestSchema), asy
   if (locale !== undefined) user.locale = locale;
   // Liveness gate immediately before the mutation — the awaited read
   // above may have outlived the request's processing deadline.
-  const alive =
-    res.locals.responseTimedOut !== true && req.aborted !== true && !req.socket.destroyed;
-  if (!alive) throw new RequestExpiredError();
+  if (!alive(req, res)) throw new RequestExpiredError();
   await user.save();
+  // A dead request must not consume the reply either.
+  if (!alive(req, res)) throw new RequestExpiredError();
   res.json({ user: toPublicUser(user) });
 });

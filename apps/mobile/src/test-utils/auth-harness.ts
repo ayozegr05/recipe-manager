@@ -1,7 +1,13 @@
-import type { AuthResponse, PublicUser, RefreshResponse } from '@recipe-manager/shared';
+import type {
+  AuthResponse,
+  PublicUser,
+  RefreshResponse,
+  SessionInfo,
+  UpdateUserRequest,
+} from '@recipe-manager/shared';
 import { ApiError, ApiNetworkError } from '@/lib/api-client';
 import { createVault, ENTRY_KEY, PERMIT_KEY, type StoredEntry } from '@/lib/secure-vault';
-import type { AuthApi } from '@/features/auth/api-auth';
+import type { AuthApi, CallOptions } from '@/features/auth/api-auth';
 import { AuthController } from '@/features/auth/auth-controller';
 import { MemStore } from './mem-store';
 
@@ -48,13 +54,26 @@ export const entryOf = (
   storedAt: '2027-01-15T08:00:00.000Z',
 });
 
-type Handler = (arg: any) => unknown | Promise<unknown>; // eslint-disable-line @typescript-eslint/no-explicit-any
+type Handler = (...args: any[]) => unknown | Promise<unknown>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+type FakeFn =
+  | 'register'
+  | 'login'
+  | 'refresh'
+  | 'logout'
+  | 'getMe'
+  | 'updateMe'
+  | 'listSessions'
+  | 'revokeSession';
 
 export interface FakeApi extends AuthApi {
-  calls: { fn: 'register' | 'login' | 'refresh' | 'logout' | 'getMe'; arg: unknown }[];
-  on(fn: 'register' | 'login' | 'refresh' | 'logout' | 'getMe', handler: Handler): void;
-  count(fn: 'register' | 'login' | 'refresh' | 'logout' | 'getMe'): number;
-  args(fn: 'register' | 'login' | 'refresh' | 'logout' | 'getMe'): unknown[];
+  calls: { fn: FakeFn; arg: unknown }[];
+  on(fn: FakeFn, handler: Handler): void;
+  count(fn: FakeFn): number;
+  args(fn: FakeFn): unknown[];
+  /** AccountApi surface — the account screen consumes these via authedRequest. */
+  listSessions(bearer: string, o?: CallOptions): Promise<SessionInfo[]>;
+  revokeSession(bearer: string, sid: string, o?: CallOptions): Promise<void>;
 }
 
 /** AuthApi double — handlers return data (resolve) or throw/reject (ApiError / network). */
@@ -62,12 +81,12 @@ export function mkApi(): FakeApi {
   const handlers: Partial<Record<string, Handler>> = {};
   const calls: FakeApi['calls'] = [];
   const dispatch =
-    <T>(fn: FakeApi['calls'][number]['fn']) =>
-    async (arg: unknown): Promise<T> => {
-      calls.push({ fn, arg });
+    <T>(fn: FakeFn) =>
+    async (...args: unknown[]): Promise<T> => {
+      calls.push({ fn, arg: args.length === 1 ? args[0] : args });
       const h = handlers[fn];
       if (!h) throw offline();
-      return (await h(arg)) as T;
+      return (await h(...(args as any[]))) as T; // eslint-disable-line @typescript-eslint/no-explicit-any
     };
   return {
     calls,
@@ -81,6 +100,12 @@ export function mkApi(): FakeApi {
     refresh: dispatch('refresh'),
     logout: dispatch('logout'),
     getMe: dispatch('getMe'),
+    updateMe: dispatch('updateMe') as (
+      bearer: string,
+      patch: UpdateUserRequest,
+    ) => Promise<PublicUser>,
+    listSessions: dispatch('listSessions') as (bearer: string) => Promise<SessionInfo[]>,
+    revokeSession: dispatch('revokeSession') as (bearer: string, sid: string) => Promise<void>,
   };
 }
 

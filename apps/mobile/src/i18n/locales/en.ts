@@ -346,6 +346,54 @@ export const en = {
   'settings.account.retryCleanup': 'Retry sign-out cleanup',
   'settings.account.retryPending': "Cleanup isn't complete yet. You can try again.",
 
+  'settings.accountScreen.title': 'Account',
+  'settings.accountScreen.manage': 'Manage account',
+  'settings.accountScreen.profile.title': 'Profile',
+  'settings.accountScreen.profile.displayName': 'Display name',
+  'settings.accountScreen.profile.edit': 'Edit name',
+  'settings.accountScreen.profile.save': 'Save',
+  'settings.accountScreen.profile.saving': 'Saving…',
+  'settings.accountScreen.profile.saved': 'Saved',
+  'settings.accountScreen.profile.savedQualified':
+    'Saved — but an earlier change is still unconfirmed and may overwrite it.',
+  'settings.accountScreen.profile.unconfirmed':
+    "Couldn't confirm your change — it may still apply. Check again in a moment.",
+  'settings.accountScreen.profile.blocked':
+    'A previous change is still unconfirmed. Check again or save anyway.',
+  'settings.accountScreen.profile.checkAgain': 'Check again',
+  'settings.accountScreen.profile.saveAnyway': 'Save anyway',
+  'settings.accountScreen.profile.error': "Couldn't update your profile. Try again.",
+  'settings.accountScreen.profile.loadError': "Couldn't load your profile.",
+  'settings.accountScreen.profile.stale':
+    "Couldn't confirm the latest profile — shown info may be out of date.",
+  'settings.accountScreen.profile.offline': "You're offline — profile changes need connectivity.",
+  'settings.accountScreen.sessions.title': 'Sessions',
+  'settings.accountScreen.sessions.error': "Couldn't load your sessions.",
+  'settings.accountScreen.sessions.offline': "You're offline — sessions need connectivity.",
+  'settings.accountScreen.sessions.thisDevice': 'This device',
+  'settings.accountScreen.sessions.elsewhere': 'Signed in elsewhere',
+  'settings.accountScreen.sessions.started': 'Started %{date}',
+  'settings.accountScreen.sessions.lastActive': 'Last active %{date}',
+  'settings.accountScreen.sessions.validUntil': 'Valid until %{date}',
+  'settings.accountScreen.sessions.noOthers': 'No other sessions',
+  'settings.accountScreen.sessions.refresh': 'Refresh',
+  'settings.accountScreen.sessions.revoke': 'Sign out',
+  'settings.accountScreen.sessions.revokeConfirmTitle': 'Sign out this device?',
+  'settings.accountScreen.sessions.revokeConfirmBody':
+    'The other device will need to sign in again. This device is unaffected.',
+  'settings.accountScreen.sessions.revoked': 'That session was signed out.',
+  'settings.accountScreen.sessions.alreadyGone': 'That session was already signed out.',
+  'settings.accountScreen.sessions.unconfirmed':
+    "Couldn't confirm — the sign-out may still complete. Check again in a moment.",
+  'settings.accountScreen.sessions.revokeFailed': "Couldn't sign out that session. Try again.",
+  'settings.accountScreen.sessions.signOutOthers': 'Sign out other devices',
+  'settings.accountScreen.sessions.signOutOthersTitle': 'Sign out other devices?',
+  'settings.accountScreen.sessions.signOutOthersBody':
+    'Other devices will need to sign in again. This device stays signed in.',
+  'settings.accountScreen.sessions.bulkSummary':
+    '%{done} signed out — %{pending} could not be confirmed. You can retry.',
+  'settings.accountScreen.sessions.rowLabel': '%{device}, %{detail}',
+
   'states.loading.title': 'Loading',
   'states.empty.title': 'Nothing here yet',
   'states.error.title': 'Something went wrong',
