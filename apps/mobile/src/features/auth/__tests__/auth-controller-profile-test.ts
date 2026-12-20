@@ -268,6 +268,24 @@ describe('updateRemoteProfile — serialized mutation lane (E4.23–E4.27)', () 
     expect(m.api.count('updateMe')).toBe(1); // #2 was never sent under the dead owner
   });
 
+  it('a queued edit never crosses owners: A queues → logout → B logs in → never dispatched (E4.26b)', async () => {
+    const m = mkStack();
+    standardAccounts(m.api);
+    await m.controller.signIn('a@x.test', 'pw');
+    const flight = deferred<PublicUser>();
+    m.api.on('updateMe', () => flight.promise);
+    const s1 = m.controller.updateRemoteProfile({ displayName: 'One' });
+    const s2 = m.controller.updateRemoteProfile({ displayName: 'Two' }); // queued under owner A
+    await waitFor(() => m.api.count('updateMe') === 1);
+    await m.controller.signOut();
+    await m.controller.signIn('b@x.test', 'pw'); // a NEW owner is active when #2 reaches dispatch
+    flight.resolve(withProfile(user('uA'), { displayName: 'One' }));
+    expect((await s1).kind).toBe('dropped');
+    expect((await s2).kind).toBe('dropped'); // originating owner captured at enqueue — mismatch at dispatch
+    expect(m.api.count('updateMe')).toBe(1); // the queued edit NEVER ran under B
+    expect(snap(m).user!.id).toBe('uB'); // B's profile untouched
+  });
+
   it('abort detaches the waiter; a late echo is never delivered to a dead caller (E4.27/A3)', async () => {
     const m = mkStack();
     await signInA(m);

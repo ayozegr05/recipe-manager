@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
 import { router, type Href } from 'expo-router';
 import { displayNameSchema, type SessionInfo } from '@recipe-manager/shared';
@@ -43,7 +43,12 @@ const silent = (e: unknown) =>
  * reports unconfirmed states honestly, never a guaranteed final state while
  * `unresolvedWrites` is raised.
  */
-export function AccountScreen({ api = createAccountApi() }: { api?: AccountApi }) {
+export function AccountScreen({ api }: { api?: AccountApi }) {
+  // A default-parameter `createAccountApi()` would mint a NEW instance per
+  // render — every useCallback below would churn and the load effects would
+  // refetch on each state change. Memoize so the default is created once;
+  // injected test apis keep working unchanged.
+  const accountApi = useMemo(() => api ?? createAccountApi(), [api]);
   const { t } = useI18n();
   const auth = useAuth();
   // The provider value is recreated per snapshot — callbacks must read the
@@ -69,14 +74,14 @@ export function AccountScreen({ api = createAccountApi() }: { api?: AccountApi }
     const ctx = a.ownerContext();
     if (!ctx) return;
     try {
-      const u = await a.authedRequest((b) => api.getMe(b, { signal }), { signal });
+      const u = await a.authedRequest((b) => accountApi.getMe(b, { signal }), { signal });
       await a.applyRemoteUser(u, ctx, 'read');
       setProfileState('ready');
     } catch (e) {
       if (silent(e)) return;
       setProfileState('error');
     }
-  }, [api, signal]);
+  }, [accountApi, signal]);
 
   useEffect(() => {
     if (auth.status === 'authenticated' || auth.status === 'degraded') void refreshProfile();
@@ -123,7 +128,7 @@ export function AccountScreen({ api = createAccountApi() }: { api?: AccountApi }
     const seq = ++listSeq.current;
     setSessionsState((s) => (s === 'ready' ? s : 'loading'));
     try {
-      const list = await a.authedRequest((b) => api.listSessions(b, { signal }), { signal });
+      const list = await a.authedRequest((b) => accountApi.listSessions(b, { signal }), { signal });
       if (seq !== listSeq.current) return; // stale epoch — a mutation settled or a newer fetch issued
       if (a.status !== 'authenticated' && a.status !== 'degraded') return;
       setSessions([...list].sort((a2, b2) => Number(b2.current) - Number(a2.current)));
@@ -133,7 +138,7 @@ export function AccountScreen({ api = createAccountApi() }: { api?: AccountApi }
       if (seq !== listSeq.current) return;
       setSessionsState('error');
     }
-  }, [api, signal]);
+  }, [accountApi, signal]);
 
   useEffect(() => {
     if (auth.status === 'authenticated' || auth.status === 'degraded') void fetchSessions();
@@ -168,7 +173,7 @@ export function AccountScreen({ api = createAccountApi() }: { api?: AccountApi }
   const revokeOne = useCallback(
     async (sid: string): Promise<'revoked' | 'alreadyGone' | 'failed' | 'unconfirmed'> => {
       try {
-        await authRef.current.authedRequest((b) => api.revokeSession(b, sid, { signal }), {
+        await authRef.current.authedRequest((b) => accountApi.revokeSession(b, sid, { signal }), {
           signal,
         });
         return 'revoked';
@@ -179,9 +184,12 @@ export function AccountScreen({ api = createAccountApi() }: { api?: AccountApi }
         // Timeout/network — the DELETE may have landed AND may still land.
         try {
           const seq = ++listSeq.current;
-          const list = await authRef.current.authedRequest((b) => api.listSessions(b, { signal }), {
-            signal,
-          });
+          const list = await authRef.current.authedRequest(
+            (b) => accountApi.listSessions(b, { signal }),
+            {
+              signal,
+            },
+          );
           if (seq === listSeq.current)
             setSessions([...list].sort((a2, b2) => Number(b2.current) - Number(a2.current)));
           return list.some((s) => s.id === sid) ? 'unconfirmed' : 'revoked';
@@ -192,7 +200,7 @@ export function AccountScreen({ api = createAccountApi() }: { api?: AccountApi }
         ++listSeq.current; // settlement invalidates any pre-revoke list response
       }
     },
-    [api, signal],
+    [accountApi, signal],
   );
 
   const revokeRow = useCallback(

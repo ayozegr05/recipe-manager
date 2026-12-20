@@ -541,8 +541,10 @@ export class AuthController {
   /**
    * Serialized profile-mutation lane per `{gen,sid,userId}` owner — at most
    * ONE PATCH in flight per owner (separate from the vault queue, which is
-   * never held during network). Steps mint their ctx AT dispatch position and
-   * re-verify the caller's signal; an unresolved write blocks subsequent
+   * never held during network). The ORIGINATING owner is captured at enqueue
+   * time and re-verified at dispatch position — a queued step can never mint
+   * its binding under a later owner (A queues → logout → B logs in → the
+   * queued edit drops, never sent). An unresolved write blocks subsequent
    * edits (`blocked`) unless the caller explicitly forces — a forced save is
    * qualified, never a guaranteed final state.
    */
@@ -550,9 +552,19 @@ export class AuthController {
     patch: UpdateUserRequest,
     o?: { signal?: AbortSignal; force?: boolean },
   ): Promise<UpdateProfileResult> {
+    const origin = this.ownerContext(); // captured at ENQUEUE — the originating binding
     const step = async (): Promise<UpdateProfileResult> => {
-      const ctx = this.ownerContext();
-      if (!ctx || o?.signal?.aborted) return { kind: 'dropped' };
+      const ctx = origin;
+      const a = this.active;
+      if (
+        !ctx ||
+        o?.signal?.aborted ||
+        this.generation !== ctx.gen ||
+        !a ||
+        sidOf(a.refreshToken) !== ctx.sid ||
+        a.user.id !== ctx.userId
+      )
+        return { kind: 'dropped' };
       const p = this.profileOrderFor(ctx.gen, ctx.sid);
       if (p.unresolvedWrites && !o?.force) return { kind: 'blocked' };
       try {
@@ -589,7 +601,13 @@ export class AuthController {
           : { kind: 'unconfirmed' };
         try {
           const fresh = this.ownerContext();
-          if (!fresh || fresh.userId !== ctx.userId) return unconfirmed;
+          if (
+            !fresh ||
+            fresh.gen !== ctx.gen ||
+            fresh.sid !== ctx.sid ||
+            fresh.userId !== ctx.userId
+          )
+            return unconfirmed;
           const u2 = await this.authedRequest((b) => this.api.getMe(b));
           await this.applyRemoteUser(u2, fresh, 'read'); // server truth applies if orderable
           const matches =

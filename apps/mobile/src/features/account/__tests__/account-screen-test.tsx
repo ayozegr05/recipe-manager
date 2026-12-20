@@ -5,6 +5,7 @@ import { ApiTimeoutError } from '@/lib/api-client';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { mkStack, signInA, user, apiFail, type Stack } from '@/test-utils/auth-harness';
 import { AccountScreen } from '../AccountScreen';
+import * as apiAccountModule from '../api-account';
 import type { AccountApi } from '../api-account';
 
 jest.mock('expo-router', () => ({
@@ -195,6 +196,37 @@ describe('AccountScreen — sessions section', () => {
     await act(async () => buttons.find((b) => b.style === 'destructive')!.onPress!());
     await waitFor(() => expect((api.revokeSession as jest.Mock).mock.calls.length).toBe(2));
     expect(await screen.findByText(/1 signed out — 1 could not be confirmed/i)).toBeTruthy();
+  });
+});
+
+describe('AccountScreen — default api instance', () => {
+  it('is created ONCE for the real default path — re-renders never refetch (P2)', async () => {
+    const fakes: ReturnType<typeof mkAccountApi>[] = [];
+    const spy = jest.spyOn(apiAccountModule, 'createAccountApi').mockImplementation(() => {
+      const fake = mkAccountApi();
+      fakes.push(fake);
+      return fake;
+    });
+    try {
+      const m = mkStack();
+      await signInA(m);
+      await renderWithProviders(<AccountScreen />, {
+        auth: { controller: m.controller, hydrate: false },
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+      const fake = fakes[0]!;
+      await screen.findByText('uA@x.test');
+      await screen.findByText('iPad');
+      // drive re-renders — callbacks must stay stable, no extra GETs
+      await fireEvent.press(await screen.findByRole('button', { name: 'Edit name' }));
+      await fireEvent.changeText(screen.getByLabelText('Display name'), 'Ayoze');
+      await fireEvent.press(screen.getByRole('button', { name: 'Cancel' }));
+      expect(spy).toHaveBeenCalledTimes(1); // one instance for the whole mount
+      expect(fake.calls.filter((c) => c.fn === 'getMe')).toHaveLength(1);
+      expect(fake.calls.filter((c) => c.fn === 'listSessions')).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
