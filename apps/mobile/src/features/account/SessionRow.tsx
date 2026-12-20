@@ -48,7 +48,9 @@ export function SessionRow({
     >
       <View style={styles.sessionText}>
         <View style={styles.sessionTitleRow}>
-          <AppText variant="label">{device}</AppText>
+          <AppText variant="label" style={styles.sessionTitle}>
+            {device}
+          </AppText>
           {s.current ? (
             <Badge label={t('settings.accountScreen.sessions.thisDevice')} variant="neutral" />
           ) : null}
@@ -97,5 +99,11 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.xs,
   },
   sessionText: { flex: 1, gap: spacing.xs },
-  sessionTitleRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  sessionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    flexWrap: 'wrap', // at 200% font scale the badge wraps under the label — never clipped
+  },
+  sessionTitle: { flexShrink: 1 },
 });
