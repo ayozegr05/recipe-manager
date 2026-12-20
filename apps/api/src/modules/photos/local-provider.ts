@@ -16,6 +16,15 @@ import type { PhotoAssetMeta, PhotoProvider, SignedUploadTarget } from './photo-
  * already contains owner/recipe/photoId/generation). The receiver
  * additionally requires the server-side grant to still be pending
  * — the capability alone cannot create arbitrary files (P1-02).
+ *
+ * READ-CAPABILITY LIFETIME: `read.<hmac>` is embedded in the stored
+ * asset URL by verify() and lives as long as the asset itself — it
+ * has no expiry and there is deliberately NO refresh protocol in
+ * Phase 4B (destroying the photo removes the file; the token then
+ * just 404s). This is acceptable because the seam is dev/test-only
+ * and hard-refused in production; production reads use the provider's
+ * own CDN URLs. Upload capabilities, by contrast, are additionally
+ * bound by the pending-grant lifecycle (consume/retire/expire).
  */
 export interface LocalProviderConfig {
   dir: string;

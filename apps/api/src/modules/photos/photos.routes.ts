@@ -12,7 +12,7 @@ import { toPublicRecipe } from '../recipes/recipe.model';
 import type { PhotoProvider } from './photo-provider';
 import { deletePhoto, registerPhoto, signPhotoUpload } from './photos.service';
 import type { LocalPhotoProvider } from './local-provider';
-import { parseMultipartFile, sniffImageMime } from './multipart';
+import { parseMultipartFile, sniffImageMime, validateImageBytes } from './multipart';
 
 /**
  * Photo routes mounted inside the recipes router (Phase 4B) —
@@ -164,7 +164,10 @@ export function localUploadReceiver(
       if (part.data.length > LOCAL_MAX_UPLOAD_BYTES) {
         throw new AppError(413, 'PHOTO_UPLOAD_INVALID', 'Upload exceeds the size limit');
       }
-      if (!sniffImageMime(part.data)) {
+      // Magic bytes alone do not establish validity — the container
+      // must structurally parse (CRC-verified PNG chunks, JPEG walk to
+      // EOI, exact-length RIFF/BMFF boxes) or the write is refused.
+      if (!validateImageBytes(part.data)) {
         throw new AppError(422, 'PHOTO_UPLOAD_INVALID', 'File bytes are not a supported image');
       }
       await provider.receiveUpload(publicId, part.data);

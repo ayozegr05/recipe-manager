@@ -178,10 +178,13 @@ export async function registerPhoto(
   if (!publicId.startsWith(photoBindingPrefix(ownerId, recipeId, photoId))) throw invalid();
   // Early grant read — the authoritative check is inside the commit.
   // Expired grants are treated as retired (reclaimed on next sign).
-  const cutoff = new Date(Date.now() - PHOTO_GRANT_TTL_MS);
+  const earlyCutoff = new Date(Date.now() - PHOTO_GRANT_TTL_MS);
   const grant = doc.pendingUploads.find(
     (g) =>
-      g.photoId === photoId && g.publicId === publicId && g.status === 'pending' && g.at > cutoff,
+      g.photoId === photoId &&
+      g.publicId === publicId &&
+      g.status === 'pending' &&
+      g.at > earlyCutoff,
   );
   if (!grant) throw retired();
 
@@ -200,8 +203,31 @@ export async function registerPhoto(
           deletedAt: null,
           'photos.id': { $ne: photoId },
           [`photos.${RECIPE_PHOTO_LIMIT - 1}`]: { $exists: false },
-          pendingUploads: {
-            $elemMatch: { photoId, publicId, status: 'pending', at: { $gt: cutoff } },
+          // Grant eligibility re-proven ATOMICALLY at write time —
+          // expiry uses server-side $$NOW, so a grant that expires
+          // while verify() is in flight can never register (P1).
+          $expr: {
+            $gt: [
+              {
+                $size: {
+                  $filter: {
+                    input: '$pendingUploads',
+                    as: 'g',
+                    cond: {
+                      $and: [
+                        { $eq: ['$$g.photoId', photoId] },
+                        { $eq: ['$$g.publicId', publicId] },
+                        { $eq: ['$$g.status', 'pending'] },
+                        {
+                          $gt: ['$$g.at', { $subtract: ['$$NOW', PHOTO_GRANT_TTL_MS] }],
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+              0,
+            ],
           },
         },
         {
@@ -235,9 +261,14 @@ export async function registerPhoto(
       recipe: toPublicRecipe(after),
     });
   }
+  // Fresh cutoff — do NOT reuse the pre-verify boundary (P1).
+  const missCutoff = new Date(Date.now() - PHOTO_GRANT_TTL_MS);
   const stillPending = after.pendingUploads.some(
     (g) =>
-      g.photoId === photoId && g.publicId === publicId && g.status === 'pending' && g.at > cutoff,
+      g.photoId === photoId &&
+      g.publicId === publicId &&
+      g.status === 'pending' &&
+      g.at > missCutoff,
   );
   if (!stillPending) throw retired();
   if (after.photos.length >= RECIPE_PHOTO_LIMIT) {

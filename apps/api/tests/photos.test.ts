@@ -21,7 +21,8 @@ import {
   type PhotoProvider,
 } from '../src/modules/photos/photo-provider';
 import { localUploadReceiver } from '../src/modules/photos/photos.routes';
-import { hasEligibleGrant } from '../src/modules/photos/photos.service';
+import { hasEligibleGrant, PHOTO_GRANT_TTL_MS } from '../src/modules/photos/photos.service';
+import { crc32, parseMultipartFile } from '../src/modules/photos/multipart';
 import type { CreateRecipeRequest } from '@recipe-manager/shared';
 import { register } from '../src/modules/auth/auth.service';
 import { clearTestDb, startTestDb, stopTestDb } from './helpers/db';
@@ -157,6 +158,62 @@ const signUploadRegister = async (
   const r = await registerPhotoReq(auth, recipeId, { photoId, publicId, baseRev });
   return { s, r, publicId };
 };
+
+/** Structurally valid 1x1 PNG (real CRCs) — passes container validation. */
+const buildPng = (): Buffer => {
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(td));
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // truecolor
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', Buffer.from([0x78, 0x01, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01])),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+};
+
+/** Structurally valid JPEG — SOI, APP0, SOS, entropy bytes (stuffed FF00 + restart FFD0), EOI. */
+const buildJpeg = (): Buffer =>
+  Buffer.from([
+    0xff,
+    0xd8, // SOI
+    0xff,
+    0xe0,
+    0x00,
+    0x04,
+    0xaa,
+    0xbb, // APP0 len=4 (+2 data bytes)
+    0xff,
+    0xda,
+    0x00,
+    0x08,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6, // SOS len=8 (+6 header bytes)
+    0x11,
+    0x22,
+    0xff,
+    0x00,
+    0x33,
+    0xff,
+    0xd0,
+    0x44, // entropy: data + stuffed FF + restart
+    0xff,
+    0xd9, // EOI
+  ]);
 
 beforeAll(async () => {
   await startTestDb();
@@ -877,7 +934,7 @@ describe('★★★E4B.r3 local multipart round-trip (P2-01)', () => {
       .use('/api/v1/recipes', createRecipesRouter(passThrough, local))
       .use(createErrorHandler(silentLogger()));
 
-  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 7, 8]);
+  const jpeg = buildJpeg();
 
   it('sign → multipart POST → register → GET returns the exact image bytes', async () => {
     const { userId, auth } = await makeUser();
@@ -959,5 +1016,174 @@ describe('★★★E4B.r3 local multipart round-trip (P2-01)', () => {
       .send(jpeg);
     expect(raw.status).toBe(422);
     expect(await local.readAsset(decodeURIComponent(u.pathname.split('/').pop()!))).toBeNull();
+  });
+});
+
+describe('★★★E4B.r4 grant expiry evaluated at commit time (P1)', () => {
+  it('grant expiring while verify() is in flight → 409 RETIRED, recipe untouched', async () => {
+    const { userId, auth } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+    const s1 = await sign(auth, id, 'p1');
+    provider.upload(s1.body.upload.publicId);
+    const rev = (await Recipe.findById(id))!.rev;
+
+    // Age the grant to just inside the window — the early check passes.
+    await Recipe.updateOne(
+      { _id: id },
+      { $set: { 'pendingUploads.0.at': new Date(Date.now() - PHOTO_GRANT_TTL_MS + 60_000) } },
+      { timestamps: false },
+    );
+
+    // Hold verify() in flight…
+    let releaseVerify!: (v: unknown) => void;
+    const gate = new Promise((r) => {
+      releaseVerify = r;
+    });
+    jest.spyOn(provider, 'verify').mockImplementationOnce(() => gate as never);
+    const pendingRegister = registerPhotoReq(auth, id, {
+      photoId: 'p1',
+      publicId: s1.body.upload.publicId,
+      baseRev: rev,
+    });
+    await new Promise((r) => setImmediate(r));
+    // …and push the grant PAST expiry before the commit runs. The
+    // atomic write evaluates $$NOW — the expired grant cannot match.
+    await Recipe.updateOne(
+      { _id: id },
+      { $set: { 'pendingUploads.0.at': new Date(Date.now() - PHOTO_GRANT_TTL_MS - 1) } },
+      { timestamps: false },
+    );
+    releaseVerify({ url: `https://cdn.example.test/x`, bytes: 1 });
+
+    const r = await pendingRegister;
+    expect(r.status).toBe(409);
+    expect(r.body.error.code).toBe('PHOTO_GENERATION_RETIRED');
+    const doc = await Recipe.findById(id);
+    expect(doc!.photos).toHaveLength(0);
+    expect(doc!.rev).toBe(rev); // no commit touched the recipe
+  });
+});
+
+describe('★★★E4B.r5 image structural validation (P2)', () => {
+  let dir: string;
+  let local: ReturnType<typeof createLocalPhotoProvider>;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'recipme-upl-'));
+    local = createLocalPhotoProvider({
+      dir,
+      baseUrl: 'http://local.test',
+      secret: 'receiver-test-secret',
+    });
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const receiverApp = () =>
+    express()
+      .use(
+        '/dev-photo-uploads',
+        express.raw({ type: () => true, limit: '15mb' }),
+        localUploadReceiver(local, hasEligibleGrant),
+      )
+      .use(express.json())
+      .use('/api/v1/recipes', createRecipesRouter(passThrough, local))
+      .use(createErrorHandler(silentLogger()));
+
+  const signAndRel = async (app: express.Express, auth: string, id: string) => {
+    const s = await request(app)
+      .post(`/api/v1/recipes/${id}/photos/sign`)
+      .set('Authorization', auth)
+      .send({ photoId: 'p1' });
+    expect(s.status).toBe(201);
+    const u = new URL(s.body.upload.url);
+    return `${u.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads')}${u.search}`;
+  };
+
+  it('truncated JPEG/PNG and CRC-corrupt PNG are rejected; valid PNG round-trips', async () => {
+    const { userId, auth } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+    const app = receiverApp();
+    const png = buildPng();
+    const jpeg = buildJpeg();
+
+    // Truncated JPEG — no EOI.
+    let rel = await signAndRel(app, auth, id);
+    let res = await request(app)
+      .post(rel)
+      .attach('file', jpeg.subarray(0, jpeg.length - 4), {
+        filename: 't.jpg',
+        contentType: 'image/jpeg',
+      });
+    expect(res.status).toBe(422);
+
+    // Truncated PNG — missing IEND + trailing bytes.
+    rel = await signAndRel(app, auth, id);
+    res = await request(app)
+      .post(rel)
+      .attach('file', png.subarray(0, png.length - 10), {
+        filename: 't.png',
+        contentType: 'image/png',
+      });
+    expect(res.status).toBe(422);
+
+    // Corrupt PNG — flipped byte inside IDAT data breaks the CRC.
+    rel = await signAndRel(app, auth, id);
+    const corrupt = Buffer.from(png);
+    corrupt[8 + 12 + 8 + 4] = corrupt[8 + 12 + 8 + 4]! ^ 0xff; // inside IDAT data region
+    res = await request(app)
+      .post(rel)
+      .attach('file', corrupt, { filename: 'c.png', contentType: 'image/png' });
+    expect(res.status).toBe(422);
+
+    // Valid PNG stores the exact bytes.
+    rel = await signAndRel(app, auth, id);
+    res = await request(app)
+      .post(rel)
+      .attach('file', png, { filename: 'ok.png', contentType: 'image/png' });
+    expect(res.status).toBe(201);
+    const publicId = decodeURIComponent(rel.split('/dev-photo-uploads/')[1]!.split('?')[0]!);
+    await expect(local.readAsset(publicId)).resolves.toEqual(png);
+  });
+});
+
+describe('★★★E4B.r6 multipart binary preservation (P2)', () => {
+  it('boundary-like bytes inside file content are NEVER treated as delimiters', () => {
+    const boundary = 'XtestBOUNDARY42';
+    const marker = `--${boundary}`;
+    const fileBytes = Buffer.from(
+      `\x89PNG fake\r\n` +
+        `\r\n${marker}EXTRA\r\nnot-a-delim` + // boundary + junk suffix → data
+        `mid${marker}line` + // boundary not at line start → data
+        `\r\n${marker.slice(0, -2)}` + // near-match (short) → data
+        `\r\n--${boundary}`.slice(0, 5) + // partial `--` prefix → data
+        'tail-bytes',
+      'latin1',
+    );
+    const body = Buffer.concat([
+      Buffer.from(
+        `${marker}\r\ncontent-disposition: form-data; name="file"; filename="a.bin"\r\ncontent-type: application/octet-stream\r\n\r\n`,
+        'latin1',
+      ),
+      fileBytes,
+      Buffer.from(`\r\n${marker}--\r\n`, 'latin1'),
+    ]);
+    const part = parseMultipartFile(body, `multipart/form-data; boundary=${boundary}`);
+    expect(part).not.toBeNull();
+    expect(part!.data).toEqual(fileBytes); // byte-exact
+    expect(part!.filename).toBe('a.bin');
+  });
+
+  it('missing file part → null; wrong field and non-multipart bodies rejected', () => {
+    const body = Buffer.from(
+      `--b1\r\ncontent-disposition: form-data; name="other"\r\n\r\nx\r\n--b1--\r\n`,
+      'latin1',
+    );
+    expect(parseMultipartFile(body, 'multipart/form-data; boundary=b1')).toBeNull();
+    expect(parseMultipartFile(Buffer.from('raw'), 'application/octet-stream')).toBeNull();
+    expect(parseMultipartFile(Buffer.from('x'), 'multipart/form-data')).toBeNull();
   });
 });
