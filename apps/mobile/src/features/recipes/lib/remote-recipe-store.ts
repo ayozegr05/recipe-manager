@@ -360,17 +360,25 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     let s = sinceSeq ?? 0;
     for (let page = 0; page < MAX_FEED_PAGES; page += 1) {
       const res = await call((b) => api.changes(b, s, { limit: FEED_PAGE_LIMIT }));
+      if (!isOwner()) throw staleOwnerError();
+      // EVERY consumed page applies in full — unrelated upserts and
+      // tombstones the probe walked past must survive: advancing
+      // sinceSeq past unapplied events would skip them permanently
+      // (P1: feed continuity). Collection and cursor persist together
+      // so a crash mid-probe replays the whole window cleanly.
+      res.items.forEach(applyItem);
+      applyDeleted(res.deleted);
+      const advanced = res.nextSince > s;
+      s = Math.max(s, res.nextSince);
       const hit = res.items.find((d) => d.clientId === intent.clientId);
-      if (hit) {
-        const synced = toSyncedRecipe(hit);
-        applyItem(hit);
-        sinceSeq = res.nextSince;
+      if (hit || !advanced) {
+        sinceSeq = s;
         await persist();
-        return synced;
+        return hit ? toSyncedRecipe(hit) : null;
       }
-      if (res.nextSince <= s) break;
-      s = res.nextSince;
     }
+    sinceSeq = s;
+    await persist();
     return null;
   };
 
@@ -560,18 +568,28 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
         if (queueGuard) throw queueGuard;
         const existing = cache.find((r) => r.id === recipe.id);
-        const intent: SaveIntent = { kind: existing ? 'update' : 'create' };
         if (existing) {
           const blocked = recordBlocked(existing);
           if (blocked) throw blocked;
+        }
+        const intent: SaveIntent = { kind: 'create' };
+        if (isSyncedRecipe(recipe)) {
+          // A synced record is ALWAYS an update to its server id —
+          // never a duplicate create. The fence is the rev captured by
+          // the EDITING SNAPSHOT (the input record): a cache refresh
+          // mid-queue must not silently rebase the write onto a newer
+          // rev — a moved record conflicts honestly instead (P1.4).
+          intent.kind = 'update';
+          intent.serverId = recipe.id;
+          intent.baseRev = recipe.rev;
+        } else if (existing) {
+          intent.kind = 'update';
           intent.serverId = existing.id;
           intent.baseRev = existing.rev;
         } else {
-          intent.clientId = isSyncedRecipe(recipe)
-            ? recipe.clientId
-            : /^(local|mr)-[A-Za-z0-9_-]{1,64}$/.test(recipe.id)
-              ? recipe.id
-              : `mr-${createId()}`;
+          intent.clientId = /^(local|mr)-[A-Za-z0-9_-]{1,64}$/.test(recipe.id)
+            ? recipe.id
+            : `mr-${createId()}`;
         }
         const fields = mutableWireFields(recipe as OwnedRecipe);
         intent.contentHash = await recipeContentHash(fields);

@@ -4,8 +4,13 @@ import { isIngredientId } from '../data/ingredients';
 import {
   MAX_RECIPE_PHOTOS,
   RECIPE_MAX_MINUTES,
+  isSyncedRecipe,
+  photoFileUri,
   type LocalRecipe,
   type LocalRecipePhoto,
+  type OwnedRecipe,
+  type RemoteRecipePhoto,
+  type SyncedRecipe,
 } from '../data/local-recipe';
 import { MIN_SERVINGS, MAX_SERVINGS } from './quantity';
 
@@ -19,10 +24,23 @@ import { MIN_SERVINGS, MAX_SERVINGS } from './quantity';
 export interface DraftPhoto {
   /** Stable id — also used as cover reference. */
   id: string;
-  /** File name under recipe-photos/ once persisted. */
-  fileName: string;
+  /** File name under recipe-photos/ once persisted — local-file photos. */
+  fileName?: string;
+  /**
+   * Server-managed photo of a synced record (4B lifecycle) — the FULL
+   * remote reference, preserved verbatim through the draft. Remote
+   * entries are read-only in the editor until the 4B upload pipeline
+   * is wired into the form.
+   */
+  remote?: RemoteRecipePhoto;
   /** True while the file exists only in the editing session's staging. */
   isNew: boolean;
+}
+
+/** Image source for a draft photo — remote URL or local file URI. */
+export function draftPhotoSource(photo: DraftPhoto): { uri: string } | undefined {
+  if (photo.remote != null) return { uri: photo.remote.url };
+  return photo.fileName != null ? { uri: photoFileUri(photo.fileName) } : undefined;
 }
 
 export interface RecipeDraft {
@@ -60,7 +78,7 @@ export function emptyDraft(): RecipeDraft {
 }
 
 /** Deep-enough copy: editing must never mutate the stored recipe. */
-export function draftFromRecipe(recipe: LocalRecipe): RecipeDraft {
+export function draftFromRecipe(recipe: OwnedRecipe): RecipeDraft {
   return {
     sourceRecipeId: recipe.id,
     title: recipe.title,
@@ -70,7 +88,9 @@ export function draftFromRecipe(recipe: LocalRecipe): RecipeDraft {
     prepMinutes: String(recipe.prepMinutes),
     cookMinutes: recipe.cookMinutes != null ? String(recipe.cookMinutes) : '',
     difficulty: recipe.difficulty,
-    photos: recipe.photos.map((p) => ({ id: p.id, fileName: p.fileName, isNew: false })),
+    photos: isSyncedRecipe(recipe)
+      ? recipe.photos.map((p) => ({ id: p.id, remote: p, isNew: false }))
+      : recipe.photos.map((p) => ({ id: p.id, fileName: p.fileName, isNew: false })),
     coverPhotoId: recipe.coverPhotoId ?? recipe.photos[0]?.id ?? null,
     ingredients: recipe.ingredients.map((i) => ({ ...i })),
     steps: recipe.steps.map((s) => ({ ...s })),
@@ -175,7 +195,7 @@ export function draftsEqual(a: RecipeDraft, b: RecipeDraft): boolean {
 }
 
 /** Is the draft abandoning unsaved work? */
-export function isDraftDirty(draft: RecipeDraft, source?: LocalRecipe): boolean {
+export function isDraftDirty(draft: RecipeDraft, source?: OwnedRecipe): boolean {
   if (source != null) return !draftsEqual(draft, draftFromRecipe(source));
   return isNewDraftDirty(draft);
 }
@@ -183,15 +203,16 @@ export function isDraftDirty(draft: RecipeDraft, source?: LocalRecipe): boolean 
 /** Serialize the draft into a persistable recipe (validated separately). */
 export function draftToRecipe(
   draft: RecipeDraft,
-  existing?: LocalRecipe,
+  existing?: OwnedRecipe,
 ): Omit<LocalRecipe, 'createdAt' | 'updatedAt'> {
   const servings = parseInteger(draft.servings) ?? MIN_SERVINGS;
   const prepMinutes = parseInteger(draft.prepMinutes) ?? 0;
   const cookMinutes = draft.cookMinutes.trim() === '' ? undefined : parseInteger(draft.cookMinutes);
-  const photos: LocalRecipePhoto[] = draft.photos.map((p) => ({
-    id: p.id,
-    fileName: p.fileName,
-  }));
+  // Local-file photos only — remote references are carried by
+  // draftToSyncedRecipe, never folded into the local shape.
+  const photos: LocalRecipePhoto[] = draft.photos
+    .filter((p) => p.fileName != null)
+    .map((p) => ({ id: p.id, fileName: p.fileName! }));
   const coverPhotoId =
     draft.coverPhotoId != null && photos.some((p) => p.id === draft.coverPhotoId)
       ? draft.coverPhotoId
@@ -212,4 +233,39 @@ export function draftToRecipe(
     steps: draft.steps.map((s) => ({ ...s, text: s.text.trim() })),
     tags: [],
   };
+}
+
+/**
+ * Serialize a draft editing a SYNCED record (Phase 4C). The returned
+ * record keeps the server `id`, the immutable `clientId`, and —
+ * critically — the `rev` captured by this editing snapshot: the store
+ * fences the PATCH with exactly this rev, so a record that moved
+ * server-side mid-edit conflicts instead of silently overwriting.
+ * Server-managed fields (remote `photos`, `favorite`, `source`, sync
+ * flags) are preserved verbatim — the 4B photo lifecycle owns them.
+ */
+export function draftToSyncedRecipe(draft: RecipeDraft, source: SyncedRecipe): SyncedRecipe {
+  const body = draftToRecipe(draft, source);
+  // Remote photo references survive verbatim — the PATCH carries only
+  // mutable fields, so no draft-side edit may drop or fabricate them.
+  const photos = draft.photos.filter((p) => p.remote != null).map((p) => p.remote!);
+  const coverPhotoId =
+    draft.coverPhotoId != null && photos.some((p) => p.id === draft.coverPhotoId)
+      ? draft.coverPhotoId
+      : source.coverPhotoId;
+  return {
+    ...body,
+    id: source.id,
+    clientId: source.clientId,
+    rev: source.rev,
+    photos,
+    ...(coverPhotoId != null ? { coverPhotoId } : {}),
+    favorite: source.favorite,
+    tags: [...source.tags],
+    ...(source.source != null ? { source: source.source } : {}),
+    ...(source.pendingSync === true ? { pendingSync: true } : {}),
+    ...(source.conflicted === true ? { conflicted: true } : {}),
+    createdAt: source.createdAt,
+    updatedAt: source.updatedAt,
+  } as SyncedRecipe;
 }

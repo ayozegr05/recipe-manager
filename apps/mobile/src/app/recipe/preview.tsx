@@ -1,8 +1,8 @@
 import { useI18n } from '@/i18n';
 import { EmptyState, Screen } from '@/design-system/components';
-import { photoFileUri, type LocalRecipe } from '@/features/recipes/data/local-recipe';
+import { type LocalRecipe } from '@/features/recipes/data/local-recipe';
 import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
-import { draftToRecipe } from '@/features/recipes/lib/recipe-draft';
+import { draftPhotoSource, draftToRecipe } from '@/features/recipes/lib/recipe-draft';
 import { RecipeDetailView } from '@/features/recipes/components/RecipeDetailView';
 
 /**
@@ -30,7 +30,9 @@ export default function RecipePreviewScreen() {
     createdAt: sourceRecipe?.createdAt ?? '',
     updatedAt: '',
   };
-  const sources = draft.photos.map((p) => ({ uri: photoFileUri(p.fileName) }));
+  const sources = draft.photos
+    .map((p) => draftPhotoSource(p))
+    .filter((s): s is { uri: string } => s != null);
 
   return (
     <Screen scroll edges={['left', 'right', 'bottom']}>

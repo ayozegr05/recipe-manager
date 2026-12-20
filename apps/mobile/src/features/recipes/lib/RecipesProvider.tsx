@@ -25,6 +25,7 @@ import {
 } from './local-recipe-store';
 import {
   createRemoteRecipeStore,
+  RemoteRecipeStoreError,
   type RemoteOwner,
   type RemoteRecipeStoreDeps,
 } from './remote-recipe-store';
@@ -212,10 +213,20 @@ export function RecipesProvider({
             : 'synced';
 
   const saveLocalRecipe = useCallback(async (recipe: OwnedRecipe) => {
+    // The originating store is captured BEFORE the await — a late
+    // resolution can only land if it still owns state (P1: an owner
+    // switch mid-write must see no state merge and no file cleanup).
+    const store = storeRef.current;
     // The confirmed record this save replaces — its dropped photo
     // files leave only after the write commits.
     const before = confirmedRef.current.find((r) => r.id === recipe.id);
-    const saved = await storeRef.current.save(recipe);
+    const saved = await store.save(recipe);
+    if (storeRef.current !== store) {
+      // Another owner took over while the write settled — the result
+      // belongs to the dead binding; provider state and local photo
+      // files stay exactly as the NEW owner found them.
+      throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+    }
     const current = confirmedRef.current;
     const exists = current.some((r) => r.id === saved.id);
     const next = exists ? current.map((r) => (r.id === saved.id ? saved : r)) : [...current, saved];
@@ -233,7 +244,13 @@ export function RecipesProvider({
   }, []);
 
   const removeLocalRecipe = useCallback(async (id: string) => {
-    await storeRef.current.remove(id);
+    // Same binding rule as save: capture the store, re-validate before
+    // ANY state or file mutation after the await.
+    const store = storeRef.current;
+    await store.remove(id);
+    if (storeRef.current !== store) {
+      throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+    }
     // The write is confirmed — files the removed recipe owned can leave
     // once no remaining confirmed recipe still references them.
     const removed = confirmedRef.current.find((r) => r.id === id);

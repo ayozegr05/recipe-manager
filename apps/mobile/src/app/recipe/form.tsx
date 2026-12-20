@@ -22,13 +22,15 @@ import {
 import {
   LOCAL_RECIPE_ID_PREFIX,
   MAX_RECIPE_PHOTOS,
-  isLocalRecipe,
-  type LocalRecipe,
+  isOwnedRecipe,
+  isSyncedRecipe,
+  type OwnedRecipe,
 } from '@/features/recipes/data/local-recipe';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
 import {
   draftToRecipe,
+  draftToSyncedRecipe,
   isDraftDirty,
   isDraftValid,
   validateDraft,
@@ -128,6 +130,9 @@ export default function RecipeFormScreen() {
   const pendingIdRef = useRef<string | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  // Synced records keep server-managed photos (4B lifecycle) — the
+  // editor shows them read-only; the upload pipeline is not wired in 4C.
+  const photosReadOnly = sourceRecipe != null && isSyncedRecipe(sourceRecipe);
 
   useFocusEffect(
     useCallback(() => {
@@ -138,7 +143,7 @@ export default function RecipeFormScreen() {
       if (initializedFor.current === key && draft != null) return;
       initializedFor.current = key;
       const source = id ? getRecipe(id) : undefined;
-      if (source && isLocalRecipe(source)) {
+      if (source && isOwnedRecipe(source)) {
         startEditDraft(source);
       } else {
         startNewDraft();
@@ -169,8 +174,8 @@ export default function RecipeFormScreen() {
           // cleanup reaps unreferenced files on the next hydration.
           if (!uncertainWriteRef.current) {
             draftRef.current?.photos
-              .filter((p) => p.isNew)
-              .forEach((p) => deletePhotoFile(p.fileName));
+              .filter((p) => p.isNew && p.fileName != null)
+              .forEach((p) => deletePhotoFile(p.fileName!));
           }
           clearDraft();
           navigation.dispatch(data.action);
@@ -308,7 +313,8 @@ export default function RecipeFormScreen() {
   };
 
   const runPhotoOp = (op: () => ReturnType<typeof pickPhotosFromGallery>) => {
-    if (photoBusyRef.current || savingRef.current) return; // one pipeline at a time, none during a write
+    // one pipeline at a time, none during a write, none on remote photos
+    if (photoBusyRef.current || savingRef.current || photosReadOnly) return;
     photoBusyRef.current = true;
     setPhotosBusy(true);
     setPhotoNotice(null);
@@ -323,7 +329,7 @@ export default function RecipeFormScreen() {
   };
 
   const reorderPhotos = (from: number, to: number) => {
-    if (savingRef.current || photoBusyRef.current) return;
+    if (savingRef.current || photoBusyRef.current || photosReadOnly) return;
     if (from === to || from < 0 || to < 0) return;
     if (from >= draft.photos.length || to >= draft.photos.length) return;
     const photos = [...draft.photos];
@@ -334,7 +340,7 @@ export default function RecipeFormScreen() {
   };
 
   const movePhoto = (photoId: string, direction: -1 | 1) => {
-    if (savingRef.current || photoBusyRef.current) return false;
+    if (savingRef.current || photoBusyRef.current || photosReadOnly) return false;
     const index = draft.photos.findIndex((p) => p.id === photoId);
     const target = index + direction;
     if (index < 0 || target < 0 || target >= draft.photos.length) return false;
@@ -346,7 +352,7 @@ export default function RecipeFormScreen() {
   };
 
   const replacePhoto = async (photoId: string) => {
-    if (photoBusyRef.current || savingRef.current) return;
+    if (photoBusyRef.current || savingRef.current || photosReadOnly) return;
     photoBusyRef.current = true;
     setPhotosBusy(true);
     setPhotoNotice(null);
@@ -382,7 +388,9 @@ export default function RecipeFormScreen() {
         // file is cleaned now when staged, or post-save when stored.
         // After an uncertain write the file may already be referenced
         // by the persisted snapshot — keep it whatever happens.
-        if (p.isNew && !uncertainWriteRef.current) deletePhotoFile(p.fileName);
+        if (p.isNew && p.fileName != null && !uncertainWriteRef.current) {
+          deletePhotoFile(p.fileName);
+        }
         return { ...p, fileName, isNew: true };
       });
       updateDraft({ photos });
@@ -396,13 +404,15 @@ export default function RecipeFormScreen() {
     // Blocked during a save AND while a photo pipeline owns the strip —
     // deleting a file a pending replace is about to reference would
     // leave a dangling entry (or leak the replacement).
-    if (savingRef.current || photoBusyRef.current) return;
+    if (savingRef.current || photoBusyRef.current || photosReadOnly) return;
     const photo = draft.photos.find((p) => p.id === photoId);
     // New staged files are deleted now; files referenced by the stored
     // recipe are deleted only after a successful save. After an
     // uncertain write even staged files may already be referenced by
     // the persisted snapshot — they are kept until a confirmed state.
-    if (photo?.isNew && !uncertainWriteRef.current) deletePhotoFile(photo.fileName);
+    if (photo?.isNew && photo.fileName != null && !uncertainWriteRef.current) {
+      deletePhotoFile(photo.fileName);
+    }
     const photos = draft.photos.filter((p) => p.id !== photoId);
     const coverPhotoId =
       draft.coverPhotoId === photoId ? (photos[0]?.id ?? null) : draft.coverPhotoId;
@@ -426,20 +436,31 @@ export default function RecipeFormScreen() {
     setSaveFailed(false);
     try {
       const now = new Date().toISOString();
-      const body = draftToRecipe(draft, sourceRecipe ?? undefined);
-      const recipe: LocalRecipe = {
-        ...body,
-        id: sourceRecipe?.id ?? (pendingIdRef.current ??= `${LOCAL_RECIPE_ID_PREFIX}${createId()}`),
-        createdAt: sourceRecipe?.createdAt ?? now,
-        updatedAt: now,
-      };
+      // A synced source keeps its server id and the snapshot rev —
+      // the store PATCHes (never a duplicate create) and a record
+      // that moved mid-edit conflicts instead of overwriting.
+      const recipe: OwnedRecipe =
+        sourceRecipe != null && isSyncedRecipe(sourceRecipe)
+          ? { ...draftToSyncedRecipe(draft, sourceRecipe), updatedAt: now }
+          : {
+              ...draftToRecipe(draft, sourceRecipe ?? undefined),
+              id:
+                sourceRecipe?.id ??
+                (pendingIdRef.current ??= `${LOCAL_RECIPE_ID_PREFIX}${createId()}`),
+              createdAt: sourceRecipe?.createdAt ?? now,
+              updatedAt: now,
+            };
       const saved = await saveLocalRecipe(recipe);
       // Save committed — the provider already reaped files dropped
       // from the stored record against every confirmed recipe; staged
       // files this session ended up not using can leave too.
-      const keep = new Set(recipe.photos.map((p) => p.fileName));
+      const keep = new Set(
+        recipe.photos
+          .map((p) => ('fileName' in p ? p.fileName : undefined))
+          .filter((f): f is string => f != null),
+      );
       draft.photos.forEach((p) => {
-        if (p.isNew && !keep.has(p.fileName)) deletePhotoFile(p.fileName);
+        if (p.isNew && p.fileName != null && !keep.has(p.fileName)) deletePhotoFile(p.fileName);
       });
       savedRef.current = true;
       uncertainWriteRef.current = false;
@@ -496,13 +517,17 @@ export default function RecipeFormScreen() {
                       pickPhotosFromGallery(MAX_RECIPE_PHOTOS - draft.photos.length),
                     ),
                   onCaptureCamera: () => runPhotoOp(capturePhotoFromCamera),
-                  onSetCover: (photoId) => patchDraft({ coverPhotoId: photoId }),
+                  onSetCover: (photoId) => {
+                    if (photosReadOnly) return;
+                    patchDraft({ coverPhotoId: photoId });
+                  },
                   onRemove: removePhoto,
                   onReplace: (photoId) => void replacePhoto(photoId),
                   onMove: movePhoto,
                   onReorder: reorderPhotos,
                   notice: photoNotice ? t(photoNotice) : undefined,
                   busy: photosBusy || saving,
+                  readOnly: photosReadOnly,
                 }}
               />
             </View>

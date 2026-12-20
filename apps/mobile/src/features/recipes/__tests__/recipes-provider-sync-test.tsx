@@ -24,7 +24,9 @@ import type { FavoritesRecipesSeam } from '../lib/FavoritesProvider';
 import type { RecipesApi } from '../lib/sync-client';
 import { FakeRecipesBackend, memoryStorage } from '@/test-utils/fake-recipes-backend';
 
-// In-memory photo dir — recipeCoverSource builds real File URIs.
+// In-memory photo dir — recipeCoverSource builds real File URIs and
+// deletePhotoFile/cleanupOrphanPhotos mutate `mockFiles` observably.
+const mockFiles = new Map<string, string>();
 jest.mock('expo-file-system', () => {
   class MockFile {
     uri: string;
@@ -32,6 +34,15 @@ jest.mock('expo-file-system', () => {
       const last = parts[parts.length - 1];
       this.uri =
         typeof last === 'string' && parts.length > 1 ? `doc/recipe-photos/${last}` : String(last);
+    }
+    get exists() {
+      return mockFiles.has(this.uri);
+    }
+    delete() {
+      mockFiles.delete(this.uri);
+    }
+    copy(target: MockFile) {
+      mockFiles.set(target.uri, mockFiles.get(this.uri) ?? 'x');
     }
   }
   class MockDirectory {
@@ -41,7 +52,9 @@ jest.mock('expo-file-system', () => {
     }
     create() {}
     list() {
-      return [];
+      return [...mockFiles.keys()]
+        .filter((u) => u.startsWith('doc/recipe-photos/'))
+        .map((u) => new MockFile(u));
     }
   }
   return { File: MockFile, Directory: MockDirectory, Paths: { document: 'doc' } };
@@ -141,6 +154,7 @@ function Tree({
 
 beforeEach(async () => {
   await AsyncStorage.clear();
+  mockFiles.clear();
 });
 
 describe('E4C.1 — auth transitions swap the owned collection', () => {
@@ -323,5 +337,94 @@ describe('E4C.11 — gen rotation rebuilds the store (same user re-login)', () =
     expect(built[2]!.hydrations).toBe(1);
     // The first store was hydrated exactly once — no replay on the dead binding.
     expect(built[0]!.hydrations).toBe(1);
+  });
+});
+
+describe('P1 — owner switch while a write is in flight', () => {
+  const OWNER_B = { gen: 1, sid: 'sidB', userId: 'bbbbbbbbbbbbbbbbbbbbbbbb' };
+
+  function gate<T>() {
+    let resolve!: (v: T | PromiseLike<T>) => void;
+    let reject!: (e?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function fakeStore(
+    recipes: StoredRecipe[],
+    ops: Partial<Pick<RecipeStore, 'save' | 'remove'>> = {},
+  ): RecipeStore {
+    return {
+      hydrate: async () => ({
+        status: (recipes.length > 0 ? 'ready' : 'empty') as 'ready' | 'empty',
+        recipes,
+      }),
+      save: ops.save ?? (async (r) => r),
+      remove: ops.remove ?? (async () => {}),
+    };
+  }
+
+  it('a save settling after the switch is dropped — B sees no state merge', async () => {
+    const recA = makeSynced({ title: 'A record' });
+    const saveGate = gate<StoredRecipe>();
+    const storeA = fakeStore([recA], { save: () => saveGate.promise });
+    const storeB = fakeStore([]);
+    const factory = (owner: RemoteOwner | null): RecipeStore =>
+      owner?.userId === OWNER_A.userId ? storeA : storeB;
+
+    const r = await render(<Tree auth={authSeam(OWNER_A)} storeFactory={factory} />);
+    await waitFor(() => expect(recipesCtx.localRecipes.map((x) => x.id)).toEqual([recA.id]));
+
+    let settle: Promise<StoredRecipe> | undefined;
+    await act(async () => {
+      settle = recipesCtx.saveLocalRecipe({ ...recA, title: 'edit under A' });
+    });
+
+    // Owner switch mid-flight — B's store hydrates its own collection.
+    await r.rerender(<Tree auth={authSeam(OWNER_B)} storeFactory={factory} />);
+    await waitFor(() => expect(recipesCtx.status).toBe('empty'));
+    expect(recipesCtx.localRecipes).toEqual([]);
+
+    // A's write lands LATE — it must be dropped: no state merge into B.
+    saveGate.resolve({ ...recA, title: 'edit under A', rev: 4 });
+    await expect(settle!).rejects.toMatchObject({ reason: 'stale-owner' });
+    expect(recipesCtx.localRecipes).toEqual([]);
+    expect(recipesCtx.recipes).toHaveLength(DEMO_RECIPES.length);
+  });
+
+  it('a remove settling after the switch deletes no photo files and touches no state', async () => {
+    mockFiles.set('doc/recipe-photos/own.jpg', 'bytes');
+    const recA: LocalRecipe = {
+      ...makeLocalRecipe('local-a', 'A local'),
+      photos: [{ id: 'p', fileName: 'own.jpg' }],
+      coverPhotoId: 'p',
+    };
+    const removeGate = gate<void>();
+    const storeA = fakeStore([recA], { remove: () => removeGate.promise });
+    const storeB = fakeStore([]);
+    const factory = (owner: RemoteOwner | null): RecipeStore =>
+      owner?.userId === OWNER_A.userId ? storeA : storeB;
+
+    const r = await render(<Tree auth={authSeam(OWNER_A)} storeFactory={factory} />);
+    await waitFor(() => expect(recipesCtx.localRecipes.map((x) => x.id)).toEqual([recA.id]));
+
+    let settle: Promise<void> | undefined;
+    await act(async () => {
+      settle = recipesCtx.removeLocalRecipe(recA.id);
+    });
+
+    await r.rerender(<Tree auth={authSeam(OWNER_B)} storeFactory={factory} />);
+    await waitFor(() => expect(recipesCtx.status).toBe('empty'));
+
+    // The dead owner's remove resolves — the confirmed write lands
+    // server-side, but the provider must NOT touch B's state nor reap
+    // A's photo file under the new owner.
+    removeGate.resolve();
+    await expect(settle!).rejects.toMatchObject({ reason: 'stale-owner' });
+    expect(recipesCtx.localRecipes).toEqual([]);
+    expect(mockFiles.has('doc/recipe-photos/own.jpg')).toBe(true);
   });
 });

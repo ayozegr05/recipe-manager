@@ -1,6 +1,8 @@
 import {
   draftFromRecipe,
+  draftPhotoSource,
   draftToRecipe,
+  draftToSyncedRecipe,
   draftsEqual,
   emptyDraft,
   isDraftDirty,
@@ -9,7 +11,7 @@ import {
   validateIngredientEntry,
   type RecipeDraft,
 } from '../lib/recipe-draft';
-import type { LocalRecipe } from '../data/local-recipe';
+import type { LocalRecipe, SyncedRecipe } from '../data/local-recipe';
 import type { RecipeIngredient } from '../data/demo-recipes';
 
 function validDraft(): RecipeDraft {
@@ -233,5 +235,91 @@ describe('draftToRecipe', () => {
     const d = validDraft();
     d.steps[0].text = 'Añadir el sofrito.';
     expect(draftToRecipe(d).steps[0].text).toBe('Añadir el sofrito.');
+  });
+});
+
+function syncedRecipe(over: Partial<SyncedRecipe> = {}): SyncedRecipe {
+  return {
+    id: 'cccccccccccccccccccccccc',
+    clientId: 'local-11111111-1111-4111-8111-111111111111',
+    rev: 2,
+    title: 'Synced original',
+    description: 'Server desc',
+    categoryId: 'mains',
+    prepMinutes: 10,
+    cookMinutes: 15,
+    minutes: 25,
+    difficulty: 'medium',
+    servings: 3,
+    photos: [
+      { id: 'rp1', url: 'https://cdn.example.com/a.png', provider: 'cloudinary' },
+      { id: 'rp2', url: 'https://cdn.example.com/b.png' },
+    ],
+    coverPhotoId: 'rp1',
+    ingredients: [
+      { id: 'i1', ingredientId: 'egg', quantity: 2, unit: 'unit' },
+      { id: 'i2', customName: 'Secreto', toTaste: true },
+    ],
+    steps: [{ id: 's1', text: 'Paso.' }],
+    favorite: true,
+    tags: ['server-tag'],
+    createdAt: 't0',
+    updatedAt: 't1',
+    ...over,
+  };
+}
+
+describe('synced records — Phase 4C editing', () => {
+  it('draftFromRecipe maps remote photos into DraftPhoto.remote — no fileName', () => {
+    const d = draftFromRecipe(syncedRecipe());
+    expect(d.sourceRecipeId).toBe('cccccccccccccccccccccccc');
+    expect(d.photos).toEqual([
+      {
+        id: 'rp1',
+        remote: { id: 'rp1', url: 'https://cdn.example.com/a.png', provider: 'cloudinary' },
+        isNew: false,
+      },
+      { id: 'rp2', remote: { id: 'rp2', url: 'https://cdn.example.com/b.png' }, isNew: false },
+    ]);
+    expect(d.photos.every((p) => p.fileName == null)).toBe(true);
+    expect(d.coverPhotoId).toBe('rp1');
+    expect(isDraftDirty(d, syncedRecipe())).toBe(false);
+  });
+
+  it('draftPhotoSource resolves remote URLs, never file URIs', () => {
+    const d = draftFromRecipe(syncedRecipe());
+    expect(draftPhotoSource(d.photos[0]!)).toEqual({ uri: 'https://cdn.example.com/a.png' });
+    expect(draftPhotoSource({ id: 'x', fileName: 'f.jpg', isNew: true })).toEqual({
+      uri: expect.stringContaining('f.jpg'),
+    });
+    expect(draftPhotoSource({ id: 'x', isNew: true })).toBeUndefined();
+  });
+
+  it('draftToSyncedRecipe preserves server id, snapshot rev, clientId and remote photos', () => {
+    const src = syncedRecipe();
+    const d = draftFromRecipe(src);
+    d.title = 'Edited title';
+    const out = draftToSyncedRecipe(d, src);
+    expect(out.id).toBe(src.id); // same server id — a PATCH, never a create
+    expect(out.rev).toBe(src.rev); // the SNAPSHOT rev fences the write
+    expect(out.clientId).toBe(src.clientId);
+    expect(out.title).toBe('Edited title');
+    expect(out.photos).toEqual(src.photos); // remote refs preserved verbatim
+    expect(out.coverPhotoId).toBe('rp1');
+    expect(out.favorite).toBe(true);
+    expect(out.tags).toEqual(['server-tag']);
+  });
+
+  it('draftToSyncedRecipe recomputes mutable fields and keeps cover among remote photos', () => {
+    const src = syncedRecipe();
+    const d = draftFromRecipe(src);
+    d.coverPhotoId = 'rp2';
+    d.prepMinutes = '30';
+    d.cookMinutes = '';
+    const out = draftToSyncedRecipe(d, src);
+    expect(out.coverPhotoId).toBe('rp2');
+    expect(out.prepMinutes).toBe(30);
+    expect(out.cookMinutes).toBeUndefined();
+    expect(out.minutes).toBe(30);
   });
 });

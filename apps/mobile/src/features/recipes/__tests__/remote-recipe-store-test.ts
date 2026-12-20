@@ -529,3 +529,184 @@ describe('Uncertain-write reconcile (design §6.1)', () => {
     expect(err!.recipe?.pendingSync).toBe(true);
   });
 });
+
+function gate<T>() {
+  let resolve!: (v: T | PromiseLike<T>) => void;
+  let reject!: (e?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Full UpdateRecipeRequest body from a synced record (+ overrides). */
+function updateBody(
+  r: SyncedRecipe,
+  over: Partial<{ title: string; baseRev: number }> = {},
+): Parameters<FakeRecipesBackend['update']>[2] {
+  return {
+    title: over.title ?? r.title,
+    ...(r.description != null ? { description: r.description } : {}),
+    categoryId: r.categoryId,
+    prepMinutes: r.prepMinutes,
+    ...(r.cookMinutes != null ? { cookMinutes: r.cookMinutes } : {}),
+    minutes: r.minutes,
+    difficulty: r.difficulty,
+    servings: r.servings,
+    ingredients: r.ingredients as never,
+    steps: r.steps,
+    favorite: r.favorite,
+    tags: [...r.tags],
+    baseRev: over.baseRev ?? r.rev,
+  };
+}
+
+describe('P1 — synced recipe editing fences on the SNAPSHOT rev', () => {
+  it('editing a synced recipe PATCHes the same server id — never a duplicate create', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('rev1'))) as SyncedRecipe;
+    const base = { create: backend.calls.create, update: backend.calls.update };
+
+    const edited = (await store.save({ ...saved, title: 'edited' })) as SyncedRecipe;
+    expect(backend.calls.create).toBe(base.create); // NO create — a PATCH only
+    expect(backend.calls.update).toBe(base.update + 1);
+    expect(edited.id).toBe(saved.id); // same server id
+    expect(edited.rev).toBe(saved.rev + 1);
+    expect(edited.title).toBe('edited');
+  });
+
+  it('a queued save keeps the SNAPSHOT rev — a mid-queue refresh conflicts instead of overwriting', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const lane = gate<void>();
+    let updateCalls = 0;
+    const api = backend.asApi({
+      update: async (b, id, body) => {
+        updateCalls += 1;
+        if (updateCalls === 1) await lane.promise; // first edit holds the lane
+        return backend.update(b, id, body);
+      },
+    });
+    const { store } = makeStore(backend, storage, OWNER_A, { api });
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe; // rev 1
+
+    // Two edits drafted from the SAME rev-1 snapshot; the second queues.
+    const s1 = store.save({ ...saved, title: 'first edit' });
+    const s2 = store.save({ ...saved, title: 'stale edit' });
+    await new Promise((r) => setImmediate(r)); // s1 reaches the gated update
+    lane.resolve();
+    await s1; // lands → server + cache at rev 2
+
+    // s2 dispatched AFTER the refresh: the OLD code silently rebased
+    // onto the cache rev (2) and overwrote 'first edit'; the snapshot
+    // rev (1) must fence → honest conflict, server state preserved.
+    const err = await s2.then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('conflict');
+    expect(err!.recipe?.title).toBe('first edit');
+    expect(err!.recipe?.conflicted).toBe(true);
+    expect(backend.docs.get(saved.id)!.title).toBe('first edit');
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev + 1);
+  });
+
+  it('edits started before a delta refresh fence on the draft rev, not the pulled rev', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe; // rev 1
+    // Another device moves the record BEFORE the stale save arrives.
+    await backend.update('', saved.id, updateBody(saved, { title: 'server moved' }));
+
+    const err = await store.save({ ...saved, title: 'my stale edit' }).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('conflict');
+    expect(err!.recipe?.title).toBe('server moved');
+    expect(backend.docs.get(saved.id)!.title).toBe('server moved');
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev + 1);
+  });
+});
+
+describe('P1 — create reconcile applies EVERY consumed feed page', () => {
+  it('unrelated upserts and tombstones in the probed window are not skipped — restart-safe', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const doomed = (await store.save(makeLocalRecipe('will be tombstoned'))) as SyncedRecipe;
+    const moved = (await store.save(makeLocalRecipe('will move'))) as SyncedRecipe;
+
+    // Server-side commits land AFTER our cursor: an unrelated update
+    // and an unrelated tombstone sit in the window the probe consumes.
+    await backend.update('', moved.id, updateBody(moved, { title: 'moved elsewhere' }));
+    await backend.remove('', doomed.id, doomed.rev);
+
+    // Our create LANDS server-side but the ack is lost — the
+    // changes-probe must walk the whole window to find our clientId.
+    const api = backend.asApi({
+      create: async (b, body) => {
+        await backend.create(b, body); // commits the feed event
+        throw new ApiTimeoutError(5_000); // ...but the response is lost
+      },
+    });
+    const s2 = makeStore(backend, storage, OWNER_A, { api });
+    await s2.store.hydrate();
+    const settled = (await s2.store.save(makeLocalRecipe('ours'))) as SyncedRecipe;
+    expect(settled.title).toBe('ours');
+
+    // RESTART: a fresh store replays from the persisted cursor — the
+    // unrelated update and tombstone must have been applied, not
+    // skipped past when sinceSeq advanced.
+    const s3 = makeStore(backend, storage, OWNER_A);
+    const r3 = await s3.store.hydrate();
+    const byId = new Map(r3.recipes.map((r) => [r.id, r]));
+    expect(byId.has(doomed.id)).toBe(false); // tombstone applied
+    const movedAfter = byId.get(moved.id) as SyncedRecipe;
+    expect(movedAfter.title).toBe('moved elsewhere'); // unrelated update applied
+    expect(movedAfter.rev).toBe(moved.rev + 1);
+    expect(byId.get(settled.id)?.title).toBe('ours'); // our create resolved
+    const persisted = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(persisted.sinceSeq).toBe(backend.seq); // cursor covered the window
+  });
+
+  it('a create probe finding nothing still applies and persists the consumed window', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const doomed = (await store.save(makeLocalRecipe('doomed'))) as SyncedRecipe;
+    await backend.remove('', doomed.id, doomed.rev);
+    await backend.serverCreate(wireOf(makeLocalRecipe('unrelated')));
+
+    // The create never landed AND its ack was lost — probe walks the
+    // window, applies everything, proves nothing → writes blocked.
+    const api = backend.asApi({
+      create: async () => {
+        throw new ApiTimeoutError(5_000);
+      },
+    });
+    const s2 = makeStore(backend, storage, OWNER_A, { api });
+    await s2.store.hydrate();
+    const err = await s2.store.save(makeLocalRecipe('lost')).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('write-uncertain');
+
+    // Restart — the consumed window (tombstone + unrelated create)
+    // persists; the blocked lane still refuses writes.
+    const s3 = makeStore(backend, storage, OWNER_A);
+    const r3 = await s3.store.hydrate();
+    expect(r3.recipes.find((r) => r.id === doomed.id)).toBeUndefined();
+    expect(r3.recipes.some((r) => r.title === 'unrelated')).toBe(true);
+  });
+});

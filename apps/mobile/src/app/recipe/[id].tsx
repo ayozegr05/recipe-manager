@@ -8,7 +8,7 @@ import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { EmptyState, IconButton, Screen, type Anchor } from '@/design-system/components';
 import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
-import { isLocalRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
+import { isOwnedRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
 import { RecipeDetailView } from '@/features/recipes/components/RecipeDetailView';
 import {
   ConfirmDeleteRecipeDialog,
@@ -18,9 +18,11 @@ import {
 /**
  * Recipe detail — resolves the id through RecipesProvider so demo and
  * user recipes share the same screen. The header heart stays in sync
- * with FavoritesProvider like the cards; locally stored recipes get a
- * ⋮ menu with edit (shared editor form) and delete (explicit confirm,
- * serialized store removal, safe photo cleanup, back to the list).
+ * with FavoritesProvider like the cards; OWNED recipes (local drafts
+ * or synced records) get a ⋮ menu with edit (shared editor form) and
+ * delete (explicit confirm, serialized store removal — the remote
+ * store tombstones through the same seam, safe photo cleanup, back
+ * to the list).
  */
 export default function RecipeDetailScreen() {
   const { t, locale } = useI18n();
@@ -45,7 +47,7 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
   const { isFavorite, toggleFavorite } = useFavorites();
   const { removeLocalRecipe } = useRecipes();
   const favorite = isFavorite(recipe.id);
-  const editable = isLocalRecipe(recipe);
+  const editable = isOwnedRecipe(recipe);
   const [menuOpen, setMenuOpen] = useState(false);
   // Window rect of the ⋮ button — the floating menu anchors under it.
   const menuAnchorRef = useRef<HostInstance>(null);
