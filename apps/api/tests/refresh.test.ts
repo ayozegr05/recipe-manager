@@ -656,10 +656,11 @@ describe('liveness & failure mapping (deterministic interleavings)', () => {
 describe('timeout & log hygiene', () => {
   it('response timeout AFTER a committed rotation → single 503 RESPONSE_TIMEOUT; write persisted', async () => {
     const timed = createApp({ responseTimeoutMs: 100 });
-    const email = nextEmail();
-    const reg = await request(timed)
-      .post('/api/v1/auth/register')
-      .send({ email, password: TEST_PASSWORD, displayName: 'T' });
+    // Register on the default app — bcrypt legitimately takes >100 ms
+    // under CI load, so doing it through `timed` races the deadline and
+    // flakes (503 before tokens are returned). Sessions are shared; only
+    // the refresh call needs the short timeout.
+    const reg = await register();
     const { sid, secret } = parts(reg.body.tokens.refreshToken);
     const orig = Session.findOneAndUpdate.bind(Session);
     // rotation CAS completes (the write commits), then resolution stalls
