@@ -1,7 +1,7 @@
 import { config } from '../../core/config';
 import { AppError } from '../../core/errors';
 import { createCloudinaryPhotoProvider } from './cloudinary-provider';
-import { createLocalPhotoProvider } from './local-provider';
+import { createLocalPhotoProvider, type LocalPhotoProvider } from './local-provider';
 
 /**
  * `PhotoProvider` port (design §5.2). The server OWNS the storage
@@ -71,13 +71,28 @@ function unavailableProvider(): PhotoProvider {
  * Cloudinary, which requires all three credentials. Missing config →
  * an unavailable provider that fails loudly per call, never silently.
  */
+/**
+ * Dev/test local seam — returns null when the provider is not local,
+ * when NODE_ENV is production (hard refusal even with full config,
+ * P1-02), or when the required env is incomplete. Single source for
+ * both the service provider and the dev receiver mount.
+ */
+export function getLocalPhotoProvider(): LocalPhotoProvider | null {
+  if (config.PHOTO_PROVIDER !== 'local' || config.NODE_ENV === 'production') return null;
+  const secret = config.PHOTO_LOCAL_SECRET ?? config.JWT_SECRET;
+  if (!config.UPLOADS_DIR || !config.PHOTO_LOCAL_BASE_URL || !secret) return null;
+  return createLocalPhotoProvider({
+    dir: config.UPLOADS_DIR,
+    baseUrl: config.PHOTO_LOCAL_BASE_URL,
+    secret,
+  });
+}
+
 export function getPhotoProvider(): PhotoProvider {
   if (config.PHOTO_PROVIDER === 'local') {
-    if (!config.UPLOADS_DIR || !config.PHOTO_LOCAL_BASE_URL) return unavailableProvider();
-    return createLocalPhotoProvider({
-      dir: config.UPLOADS_DIR,
-      baseUrl: config.PHOTO_LOCAL_BASE_URL,
-    });
+    // The local dev seam can NEVER run in production — refuse loudly
+    // even if every other env var is present (P1-02).
+    return getLocalPhotoProvider() ?? unavailableProvider();
   }
   const { CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET } = config;
   if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) {

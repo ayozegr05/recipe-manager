@@ -1,4 +1,5 @@
-import { mkdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from '../../core/errors';
 import type { PhotoAssetMeta, PhotoProvider, SignedUploadTarget } from './photo-provider';
@@ -6,21 +7,39 @@ import type { PhotoAssetMeta, PhotoProvider, SignedUploadTarget } from './photo-
 /**
  * LocalPhotoProvider — env-gated dev/test seam (design §5.2, E4B.6):
  * enabled ONLY by explicit `PHOTO_PROVIDER=local` + `UPLOADS_DIR` +
- * `PHOTO_LOCAL_BASE_URL`. The API itself acts as the provider through
- * the dev-only receiver route; every publicId is confined inside
- * `UPLOADS_DIR` (path traversal is rejected before touching disk).
+ * `PHOTO_LOCAL_BASE_URL` and NEVER in production (see
+ * `getPhotoProvider`). The API acts as the provider through a
+ * dev-only receiver; every publicId is confined inside `UPLOADS_DIR`.
+ *
+ * Uploads and reads carry an unforgeable, generation-bound HMAC
+ * capability (`upload`/`read` scoped to the exact publicId, which
+ * already contains owner/recipe/photoId/generation). The receiver
+ * additionally requires the server-side grant to still be pending
+ * — the capability alone cannot create arbitrary files (P1-02).
  */
-interface LocalConfig {
+export interface LocalProviderConfig {
   dir: string;
   baseUrl: string;
+  /** HMAC key for capabilities — `PHOTO_LOCAL_SECRET` or `JWT_SECRET`. */
+  secret: string;
+}
+
+export interface LocalPhotoProvider extends PhotoProvider {
+  /** Dev receiver target — stores bytes create-only, confined to dir. */
+  receiveUpload(publicId: string, body: Buffer): Promise<void>;
+  /** Dev receiver read — returns stored bytes or null. */
+  readAsset(publicId: string): Promise<Buffer | null>;
+  /** Verify a capability token of `kind` ('upload'|'read') for publicId. */
+  checkCap(kind: 'upload' | 'read', publicId: string, cap: string | undefined): boolean;
 }
 
 /** publicId chars are already constrained by the shared schema; keep a defense-in-depth check. */
 const SAFE_PUBLIC_ID = /^[A-Za-z0-9_/-]+$/;
 
-export function createLocalPhotoProvider(cfg: LocalConfig): PhotoProvider & {
-  receiveUpload(publicId: string, body: Buffer): Promise<void>;
-} {
+const b64url = (buf: Buffer): string =>
+  buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+export function createLocalPhotoProvider(cfg: LocalProviderConfig): LocalPhotoProvider {
   const root = path.resolve(cfg.dir);
   const base = cfg.baseUrl.replace(/\/+$/, '');
 
@@ -36,26 +55,54 @@ export function createLocalPhotoProvider(cfg: LocalConfig): PhotoProvider & {
     return file;
   };
 
+  const capFor = (kind: 'upload' | 'read', publicId: string): string =>
+    `${kind}.${b64url(createHmac('sha256', cfg.secret).update(`${kind}.${publicId}`).digest())}`;
+
+  const assetUrl = (publicId: string): string =>
+    `${base}/api/v1/dev-photo-uploads/${encodeURIComponent(publicId)}`;
+
   return {
     name: 'local',
 
     async signUpload({ publicId }): Promise<SignedUploadTarget> {
-      // The upload URL is bound to the same generation-scoped path —
-      // the receiver refuses any other shape. No secret fields exist
-      // for the local provider; the binding is the path itself.
       confinedPath(publicId);
+      // The upload capability is bound to the exact generation-scoped
+      // publicId — unforgeable without the server secret (P1-02).
       return {
-        url: `${base}/api/v1/dev-photo-uploads/${encodeURIComponent(publicId)}`,
+        url: `${assetUrl(publicId)}?cap=${encodeURIComponent(capFor('upload', publicId))}`,
         fields: {},
       };
     },
 
-    /** Dev-only receiver target — accepts the raw binary, confined to UPLOADS_DIR. */
+    checkCap(kind, publicId, cap): boolean {
+      if (!cap || !cap.startsWith(`${kind}.`)) return false;
+      const expected = capFor(kind, publicId);
+      const a = Buffer.from(cap);
+      const b = Buffer.from(expected);
+      return a.length === b.length && timingSafeEqual(a, b);
+    },
+
+    /** Create-only store — mirrors `overwrite=false`. An existing file is left untouched. */
     async receiveUpload(publicId: string, body: Buffer): Promise<void> {
       if (body.length === 0) throw new AppError(422, 'PHOTO_UPLOAD_INVALID', 'Empty upload');
       const file = confinedPath(publicId);
       await mkdir(path.dirname(file), { recursive: true });
-      await writeFile(file, body, { flag: 'wx' }); // create-only: mirrors overwrite=false
+      try {
+        await writeFile(file, body, { flag: 'wx' });
+      } catch (err) {
+        // Re-upload of the same generation is an idempotent retry —
+        // the stored bytes are already the create-only target.
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+    },
+
+    async readAsset(publicId: string): Promise<Buffer | null> {
+      try {
+        return await readFile(confinedPath(publicId));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw err;
+      }
     },
 
     async verify({ publicId }): Promise<PhotoAssetMeta | null> {
@@ -63,7 +110,7 @@ export function createLocalPhotoProvider(cfg: LocalConfig): PhotoProvider & {
         const info = await stat(confinedPath(publicId));
         if (!info.isFile()) return null;
         return {
-          url: `${base}/api/v1/dev-photo-uploads/${encodeURIComponent(publicId)}`,
+          url: `${assetUrl(publicId)}?cap=${encodeURIComponent(capFor('read', publicId))}`,
           bytes: info.size,
         };
       } catch (err) {

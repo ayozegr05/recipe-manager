@@ -92,30 +92,43 @@ describe('LocalPhotoProvider', () => {
   let provider: ReturnType<typeof createLocalPhotoProvider>;
   beforeEach(async () => {
     dir = await mkdtemp(path.join(tmpdir(), 'recipme-uploads-'));
-    provider = createLocalPhotoProvider({ dir, baseUrl: 'http://localhost:3000' });
+    provider = createLocalPhotoProvider({
+      dir,
+      baseUrl: 'http://localhost:3000',
+      secret: 'local-test-secret',
+    });
   });
   afterEach(async () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it('sign targets the local receiver bound to the publicId', async () => {
+  it('sign targets the local receiver bound to the publicId with an upload capability', async () => {
     const pid = derivePhotoPublicId('o'.repeat(24), 'r'.repeat(24), 'p1', 'gen-1');
     const target = await provider.signUpload({ publicId: pid });
-    expect(target.url).toBe(
-      `http://localhost:3000/api/v1/dev-photo-uploads/${encodeURIComponent(pid)}`,
+    expect(target.url).toMatch(
+      new RegExp(
+        `^http://localhost:3000/api/v1/dev-photo-uploads/${encodeURIComponent(pid)}\\?cap=upload\\.`,
+      ),
     );
+    // Capability is unforgeable and generation-bound.
+    const cap = new URL(target.url).searchParams.get('cap')!;
+    expect(provider.checkCap('upload', pid, cap)).toBe(true);
+    expect(provider.checkCap('read', pid, cap)).toBe(false);
+    expect(provider.checkCap('upload', 'recipme/o/r/p/other', cap)).toBe(false);
+    expect(provider.checkCap('upload', pid, 'upload.forged')).toBe(false);
   });
 
-  it('receiveUpload → verify returns stored bytes; overwrite of an existing asset is refused', async () => {
+  it('verify returns a read capability; receiveUpload is create-only idempotent', async () => {
     const pid = 'recipme/o/r/p/g';
     await provider.receiveUpload(pid, Buffer.from('img-bytes'));
-    await expect(provider.verify({ publicId: pid })).resolves.toMatchObject({
-      bytes: Buffer.byteLength('img-bytes'),
-      url: `http://localhost:3000/api/v1/dev-photo-uploads/${encodeURIComponent(pid)}`,
-    });
-    await expect(provider.receiveUpload(pid, Buffer.from('x'))).rejects.toMatchObject({
-      code: 'EEXIST',
-    });
+    const meta = await provider.verify({ publicId: pid });
+    expect(meta).toMatchObject({ bytes: Buffer.byteLength('img-bytes') });
+    const readCap = new URL(meta!.url).searchParams.get('cap')!;
+    expect(provider.checkCap('read', pid, readCap)).toBe(true);
+    expect(provider.checkCap('upload', pid, readCap)).toBe(false);
+    // Re-upload of the same generation keeps the original bytes (no overwrite).
+    await provider.receiveUpload(pid, Buffer.from('x'));
+    await expect(provider.readAsset(pid)).resolves.toEqual(Buffer.from('img-bytes'));
   });
 
   it('verify of a missing asset → null; destroy is idempotent (ENOENT ok)', async () => {

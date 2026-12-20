@@ -13,8 +13,9 @@ import { toLogSafeError } from './core/logsafe';
 import { createAuthRouter } from './modules/auth/auth.routes';
 import { healthRouter } from './modules/health/health.routes';
 import { createRecipesRouter } from './modules/recipes/recipes.routes';
-import { createLocalPhotoProvider } from './modules/photos/local-provider';
+import { getLocalPhotoProvider } from './modules/photos/photo-provider';
 import { localUploadReceiver } from './modules/photos/photos.routes';
+import { hasEligibleGrant } from './modules/photos/photos.service';
 import { usersRouter } from './modules/users/users.routes';
 
 /**
@@ -87,17 +88,16 @@ export function createApp(options: AppOptions = {}): Express {
   // `Cache-Control: no-store` (Phase 3C).
   app.use('/api/v1/auth', noStore, express.json({ limit: authBodyLimit }));
   // Dev-only binary receiver for LocalPhotoProvider (Phase 4B): mounted
-  // ONLY under PHOTO_PROVIDER=local + UPLOADS_DIR + base URL, BEFORE the
-  // JSON parser (raw body), write-confined by the provider itself.
-  if (config.PHOTO_PROVIDER === 'local' && config.UPLOADS_DIR && config.PHOTO_LOCAL_BASE_URL) {
-    const localProvider = createLocalPhotoProvider({
-      dir: config.UPLOADS_DIR,
-      baseUrl: config.PHOTO_LOCAL_BASE_URL,
-    });
+  // ONLY when getLocalPhotoProvider() yields a provider — which hard-
+  // refuses production even with full env (P1-02). Rate-limited, raw
+  // body capped at 15mb, capability-checked per request.
+  const localPhotos = getLocalPhotoProvider();
+  if (localPhotos) {
     app.use(
       '/api/v1/dev-photo-uploads',
+      createRateLimiter({ windowMs: 15 * 60 * 1000, limit: 300 }),
       express.raw({ type: () => true, limit: '15mb' }),
-      localUploadReceiver(localProvider),
+      localUploadReceiver(localPhotos, hasEligibleGrant),
     );
   }
   app.use(express.json({ limit: jsonLimit }));

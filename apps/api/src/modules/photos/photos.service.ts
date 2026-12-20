@@ -14,8 +14,10 @@ import { derivePhotoPublicId, photoBindingPrefix, type PhotoProvider } from './p
  */
 
 export const RECIPE_PHOTO_LIMIT = 3;
-/** Bound on the grant array — photos are capped at 3, grants are cheap bookkeeping. */
+/** Bound on ACTIVE pending grants — retired/expired grants are reclaimed on every sign. */
 const MAX_PENDING_GRANTS = 8;
+/** Grants expire with the signed window — abandoned uploads reclaim on the next sign. */
+export const PHOTO_GRANT_TTL_MS = 60 * 60 * 1000;
 
 const gone = () => new AppError(410, 'RECIPE_GONE', 'Recipe was deleted');
 const notFound = () => new AppError(404, 'RECIPE_NOT_FOUND', 'Recipe not found');
@@ -53,17 +55,49 @@ export async function signPhotoUpload(
 
   const generation = randomUUID();
   const grantAt = new Date();
+  const grantCutoff = new Date(Date.now() - PHOTO_GRANT_TTL_MS);
+  // Fast-path bound on ACTIVE grants (retired/expired don't count and
+  // are reclaimed by the write below). The $expr in the conditional
+  // update re-proves this atomically for concurrent signs (P1-01).
+  const activePending = doc.pendingUploads.filter(
+    (g) => g.status === 'pending' && g.at > grantCutoff,
+  ).length;
+  if (activePending >= MAX_PENDING_GRANTS) {
+    throw new AppError(429, 'PHOTO_PENDING_LIMIT', 'Too many pending uploads');
+  }
   const publicId = derivePhotoPublicId(ownerId, recipeId, photoId, generation);
-  // Pipeline update: retire older pending grants for this photoId AND
-  // append the new one in a single atomic write (a $push + arrayFilter
-  // $set on the same root path is a Mongo conflict). `timestamps:false`
-  // keeps this bookkeeping invisible to updatedAt (Rev 4.4).
+  // Compute the signature BEFORE persisting anything — a failed sign
+  // creates no grant to release (P1-01). The client cannot reach the
+  // publicId until both steps complete.
+  const target = await provider.signUpload({ publicId });
+  // Single atomic pipeline write: (1) retire older pending grants for
+  // this photoId, (2) RECLAIM every retired or expired grant — storage
+  // is bounded by ACTIVE grants only, so abandoned uploads can never
+  // exhaust the array, (3) append the new grant. The filter bounds
+  // ACTIVE pending grants via $expr evaluated at write time, so
+  // concurrent signs cannot overshoot. `timestamps:false` keeps this
+  // bookkeeping invisible to updatedAt (Rev 4.4).
   const granted = await Recipe.updateOne(
     {
       _id: recipeId,
       ownerId,
       deletedAt: null,
-      [`pendingUploads.${MAX_PENDING_GRANTS - 1}`]: { $exists: false },
+      $expr: {
+        $lt: [
+          {
+            $size: {
+              $filter: {
+                input: '$pendingUploads',
+                as: 'g',
+                cond: {
+                  $and: [{ $eq: ['$$g.status', 'pending'] }, { $gt: ['$$g.at', grantCutoff] }],
+                },
+              },
+            },
+          },
+          MAX_PENDING_GRANTS,
+        ],
+      },
     },
     [
       {
@@ -71,20 +105,28 @@ export async function signPhotoUpload(
           pendingUploads: {
             $concatArrays: [
               {
-                $map: {
-                  input: '$pendingUploads',
-                  as: 'g',
-                  in: {
-                    $cond: [
-                      {
-                        $and: [
-                          { $eq: ['$$g.photoId', photoId] },
-                          { $eq: ['$$g.status', 'pending'] },
+                $filter: {
+                  input: {
+                    $map: {
+                      input: '$pendingUploads',
+                      as: 'g',
+                      in: {
+                        $cond: [
+                          {
+                            $and: [
+                              { $eq: ['$$g.photoId', photoId] },
+                              { $eq: ['$$g.status', 'pending'] },
+                            ],
+                          },
+                          { $mergeObjects: ['$$g', { status: 'retired' }] },
+                          '$$g',
                         ],
                       },
-                      { $mergeObjects: ['$$g', { status: 'retired' }] },
-                      '$$g',
-                    ],
+                    },
+                  },
+                  as: 'g',
+                  cond: {
+                    $and: [{ $eq: ['$$g.status', 'pending'] }, { $gt: ['$$g.at', grantCutoff] }],
                   },
                 },
               },
@@ -101,7 +143,6 @@ export async function signPhotoUpload(
     await classifyActiveMiss(ownerId, recipeId);
   }
 
-  const target = await provider.signUpload({ publicId });
   return { upload: { url: target.url, fields: target.fields, publicId } };
 }
 
@@ -136,8 +177,11 @@ export async function registerPhoto(
   // pattern check before any provider lookup (foreign-asset probe).
   if (!publicId.startsWith(photoBindingPrefix(ownerId, recipeId, photoId))) throw invalid();
   // Early grant read — the authoritative check is inside the commit.
+  // Expired grants are treated as retired (reclaimed on next sign).
+  const cutoff = new Date(Date.now() - PHOTO_GRANT_TTL_MS);
   const grant = doc.pendingUploads.find(
-    (g) => g.photoId === photoId && g.publicId === publicId && g.status === 'pending',
+    (g) =>
+      g.photoId === photoId && g.publicId === publicId && g.status === 'pending' && g.at > cutoff,
   );
   if (!grant) throw retired();
 
@@ -157,7 +201,7 @@ export async function registerPhoto(
           'photos.id': { $ne: photoId },
           [`photos.${RECIPE_PHOTO_LIMIT - 1}`]: { $exists: false },
           pendingUploads: {
-            $elemMatch: { photoId, publicId, status: 'pending' },
+            $elemMatch: { photoId, publicId, status: 'pending', at: { $gt: cutoff } },
           },
         },
         {
@@ -192,7 +236,8 @@ export async function registerPhoto(
     });
   }
   const stillPending = after.pendingUploads.some(
-    (g) => g.photoId === photoId && g.publicId === publicId && g.status === 'pending',
+    (g) =>
+      g.photoId === photoId && g.publicId === publicId && g.status === 'pending' && g.at > cutoff,
   );
   if (!stillPending) throw retired();
   if (after.photos.length >= RECIPE_PHOTO_LIMIT) {
@@ -258,4 +303,32 @@ export async function deletePhoto(
     // Best-effort by contract — the committed delete already happened.
     logger.warn({ err, recipeId, photoId }, 'photo destroy failed after commit (orphan asset)');
   }
+}
+
+/**
+ * Grant eligibility probe for the development upload receiver —
+ * parses the derived publicId and requires a matching recipe whose
+ * grant for THIS generation is still pending and unexpired (P1-02).
+ */
+export async function hasEligibleGrant(publicId: string): Promise<boolean> {
+  const match =
+    /^recipme\/([0-9a-f]{24})\/([0-9a-f]{24})\/([A-Za-z0-9_-]{1,64})\/[A-Za-z0-9-]{1,64}$/i.exec(
+      publicId,
+    );
+  if (!match || !match[1] || !match[2] || !match[3]) return false;
+  const [, ownerId, recipeId, photoId] = match;
+  const doc = await Recipe.findOne({
+    _id: recipeId,
+    ownerId,
+    deletedAt: null,
+    pendingUploads: {
+      $elemMatch: {
+        photoId,
+        publicId,
+        status: 'pending',
+        at: { $gt: new Date(Date.now() - PHOTO_GRANT_TTL_MS) },
+      },
+    },
+  }).select('_id');
+  return doc != null;
 }

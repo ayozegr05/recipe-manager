@@ -105,6 +105,8 @@ export const envSchema = z.object({
   UPLOADS_DIR: blankIsUnset(z.string().min(1).optional()),
   /** Dev/test only: absolute base URL the local provider hands to clients for upload/verify. */
   PHOTO_LOCAL_BASE_URL: blankIsUnset(z.string().url().optional()),
+  /** Dev/test only: HMAC key for local upload/read capabilities (falls back to JWT_SECRET). */
+  PHOTO_LOCAL_SECRET: blankIsUnset(z.string().min(16).optional()),
   /** Socket inactivity bound while no request is in-flight — reaps stalled
    * reception and idle sockets via a safe close (see applyServerTimeouts). */
   SERVER_HEADERS_TIMEOUT_MS: blankIsUnset(z.coerce.number().int().min(100).default(15_000)),

@@ -1,15 +1,27 @@
 import { randomBytes } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { Writable } from 'node:stream';
 import express, { type RequestHandler } from 'express';
 import { pino } from 'pino';
 import request from 'supertest';
-import { createErrorHandler } from '../src/core/errors';
+import { config } from '../src/core/config';
+import { AppError, createErrorHandler } from '../src/core/errors';
 import { loggerOptions } from '../src/core/logger';
 import { createRecipesRouter } from '../src/modules/recipes/recipes.routes';
 import { Recipe } from '../src/modules/recipes/recipe.model';
 import { RecipeEvent } from '../src/modules/recipes/recipe-event.model';
 import { createRecipe } from '../src/modules/recipes/recipes.service';
-import type { PhotoProvider } from '../src/modules/photos/photo-provider';
+import { createLocalPhotoProvider } from '../src/modules/photos/local-provider';
+import {
+  derivePhotoPublicId,
+  getLocalPhotoProvider,
+  getPhotoProvider,
+  type PhotoProvider,
+} from '../src/modules/photos/photo-provider';
+import { localUploadReceiver } from '../src/modules/photos/photos.routes';
+import { hasEligibleGrant } from '../src/modules/photos/photos.service';
 import type { CreateRecipeRequest } from '@recipe-manager/shared';
 import { register } from '../src/modules/auth/auth.service';
 import { clearTestDb, startTestDb, stopTestDb } from './helpers/db';
@@ -42,6 +54,8 @@ const fakeProvider = () => {
     assets: Map<string, { bytes: number }>;
     signed: string[];
     destroyed: string[];
+    /** When >0, signUpload rejects and decrements — a provider outage. */
+    failSigns: number;
     /** Simulates a client upload honoring overwrite=false. */
     upload: (publicId: string, bytes?: number) => void;
   } = {
@@ -49,11 +63,16 @@ const fakeProvider = () => {
     assets,
     signed,
     destroyed,
+    failSigns: 0,
     upload(publicId, bytes = 2048) {
       if (assets.has(publicId)) throw new Error('provider: asset exists (overwrite=false)');
       assets.set(publicId, { bytes });
     },
     async signUpload({ publicId }) {
+      if (provider.failSigns > 0) {
+        provider.failSigns -= 1;
+        throw new AppError(503, 'PHOTO_PROVIDER_UNAVAILABLE', 'provider down');
+      }
       signed.push(publicId);
       return {
         url: `https://provider.example.test/upload`,
@@ -521,13 +540,15 @@ describe('★★★E4B.18 grant lifecycle', () => {
 
     const s2 = await sign(auth, id, 'p1');
     doc = await Recipe.findById(id);
-    expect(doc!.pendingUploads).toHaveLength(2);
-    const grants = doc!.pendingUploads.map(
-      (g) =>
-        `${g.publicId.endsWith(s1.body.upload.publicId.slice(-36)) ? 'old' : 'new'}:${g.status}`,
-    );
-    expect(grants).toEqual(['old:retired', 'new:pending']);
-    expect(doc!.pendingUploads[1]!.publicId).toBe(s2.body.upload.publicId);
+    // Retired grants are RECLAIMED in the same atomic update — only the
+    // fresh pending grant remains (P1-01: storage bounded by ACTIVE).
+    expect(doc!.pendingUploads).toHaveLength(1);
+    expect(doc!.pendingUploads[0]).toMatchObject({
+      photoId: 'p1',
+      publicId: s2.body.upload.publicId,
+      status: 'pending',
+    });
+    expect(doc!.pendingUploads[0]!.publicId).not.toBe(s1.body.upload.publicId);
 
     provider.upload(s2.body.upload.publicId);
     const r = await registerPhotoReq(auth, id, {
@@ -537,9 +558,8 @@ describe('★★★E4B.18 grant lifecycle', () => {
     });
     expect(r.status).toBe(201);
     doc = await Recipe.findById(id);
-    expect(doc!.pendingUploads.filter((g) => g.status === 'pending')).toHaveLength(0);
-    expect(doc!.pendingUploads).toHaveLength(1); // retired grant remains as history
-    expect(doc!.pendingUploads[0]!.status).toBe('retired');
+    // The consumed grant is pulled — the array is empty afterwards.
+    expect(doc!.pendingUploads).toHaveLength(0);
   });
 });
 
@@ -654,5 +674,290 @@ describe('★★★E4B.23 verify-finish vs retirement race', () => {
     expect(r.status).toBe(409);
     expect(r.body.error.code).toBe('PHOTO_GENERATION_RETIRED');
     expect((await Recipe.findById(id))!.photos).toHaveLength(0);
+  });
+});
+
+describe('★★★E4B.r1 grant exhaustion recovery (P1-01)', () => {
+  it('failed signs persist NO grant; provider recovery resumes signing', async () => {
+    const { userId, auth } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+
+    provider.failSigns = 8; // provider outage — 8 failed signing attempts
+    for (let i = 0; i < 8; i += 1) {
+      const s = await sign(auth, id, `p${i}`);
+      expect(s.status).toBe(503);
+    }
+    // Nothing was persisted — a recovered provider signs normally.
+    expect((await Recipe.findById(id))!.pendingUploads).toHaveLength(0);
+    const s = await sign(auth, id, 'p9');
+    expect(s.status).toBe(201);
+    expect((await Recipe.findById(id))!.pendingUploads).toHaveLength(1);
+  });
+
+  it('abandoned uploads bound at 8 ACTIVE grants; expired grants are reclaimed', async () => {
+    const { userId, auth } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+    for (let i = 0; i < 8; i += 1) {
+      expect((await sign(auth, id, `p${i}`)).status).toBe(201);
+    }
+    // 8 active pending → the 9th sign is bounded.
+    const blocked = await sign(auth, id, 'p9');
+    expect(blocked.status).toBe(429);
+    expect(blocked.body.error.code).toBe('PHOTO_PENDING_LIMIT');
+
+    // Expire every grant — the next sign reclaims them in the SAME
+    // atomic write that appends the fresh grant.
+    await Recipe.updateOne(
+      { _id: id },
+      { $set: { 'pendingUploads.$[].at': new Date(Date.now() - 2 * 60 * 60 * 1000) } },
+      { timestamps: false },
+    );
+    const s = await sign(auth, id, 'p9');
+    expect(s.status).toBe(201);
+    const doc = await Recipe.findById(id);
+    expect(doc!.pendingUploads).toHaveLength(1);
+    expect(doc!.pendingUploads[0]!.photoId).toBe('p9');
+
+    // An EXPIRED grant cannot be registered — treated as retired.
+    provider.upload(s.body.upload.publicId);
+    await Recipe.updateOne(
+      { _id: id },
+      { $set: { 'pendingUploads.$[].at': new Date(Date.now() - 2 * 60 * 60 * 1000) } },
+      { timestamps: false },
+    );
+    const r = await registerPhotoReq(auth, id, {
+      photoId: 'p9',
+      publicId: s.body.upload.publicId,
+      baseRev: 1,
+    });
+    expect(r.status).toBe(409);
+    expect(r.body.error.code).toBe('PHOTO_GENERATION_RETIRED');
+  });
+
+  it('concurrent signs (distinct + same photoId) stay atomically bounded', async () => {
+    const { userId, auth } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+    const [a, b, c] = await Promise.all([
+      sign(auth, id, 'a'),
+      sign(auth, id, 'b'),
+      sign(auth, id, 'c'),
+    ]);
+    expect([a.status, b.status, c.status]).toEqual([201, 201, 201]);
+    let doc = await Recipe.findById(id);
+    expect(doc!.pendingUploads.filter((g) => g.status === 'pending')).toHaveLength(3);
+
+    // Same photoId raced twice → retire+reclaim leaves exactly one.
+    const [x, y] = await Promise.all([sign(auth, id, 'a'), sign(auth, id, 'a')]);
+    expect([x.status, y.status]).toEqual([201, 201]);
+    doc = await Recipe.findById(id);
+    const forA = doc!.pendingUploads.filter((g) => g.photoId === 'a');
+    expect(forA).toHaveLength(1);
+    expect(forA[0]!.status).toBe('pending');
+  });
+});
+
+describe('★★★E4B.r2 local provider gating + capability (P1-02)', () => {
+  let dir: string;
+  let local: ReturnType<typeof createLocalPhotoProvider>;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'recipme-upl-'));
+    local = createLocalPhotoProvider({
+      dir,
+      baseUrl: 'http://local.test',
+      secret: 'receiver-test-secret',
+    });
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const receiverApp = () =>
+    express()
+      .use(
+        '/dev-photo-uploads',
+        express.raw({ type: () => true, limit: '15mb' }),
+        localUploadReceiver(local, hasEligibleGrant),
+      )
+      .use(express.json())
+      .use('/api/v1/recipes', createRecipesRouter(passThrough, local))
+      .use(createErrorHandler(silentLogger()));
+
+  const png = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0xaa, 0xbb,
+  ]);
+
+  it('production config hard-refuses the local provider', async () => {
+    const env = config.NODE_ENV;
+    const prov = config.PHOTO_PROVIDER;
+    const dirBak = config.UPLOADS_DIR;
+    const url = config.PHOTO_LOCAL_BASE_URL;
+    const sec = config.PHOTO_LOCAL_SECRET;
+    config.PHOTO_PROVIDER = 'local';
+    config.UPLOADS_DIR = dir;
+    config.PHOTO_LOCAL_BASE_URL = 'http://local.test';
+    config.PHOTO_LOCAL_SECRET = 'receiver-test-secret';
+    config.NODE_ENV = 'production';
+    try {
+      expect(getLocalPhotoProvider()).toBeNull();
+      await expect(
+        getPhotoProvider().signUpload({ publicId: 'recipme/o/r/p/g' }),
+      ).rejects.toMatchObject({ statusCode: 503, code: 'PHOTO_PROVIDER_UNAVAILABLE' });
+    } finally {
+      config.NODE_ENV = env;
+      config.PHOTO_PROVIDER = prov;
+      config.UPLOADS_DIR = dirBak;
+      config.PHOTO_LOCAL_BASE_URL = url;
+      config.PHOTO_LOCAL_SECRET = sec;
+    }
+  });
+
+  it('unauthorized uploads: missing/forged cap → 403, valid cap without grant → 409', async () => {
+    const { userId } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+    const app = receiverApp();
+
+    const pid = derivePhotoPublicId(userId, id, 'p1', 'gen-no-grant');
+    const target = await local.signUpload({ publicId: pid });
+    const u = new URL(target.url);
+    const rel = `${u.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads')}${u.search}`;
+    const badCap = `${u.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads')}?cap=upload.forged`;
+
+    // No capability → 403 (multipart parse never even runs).
+    const noCap = await request(app)
+      .post(u.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads'))
+      .attach('file', png, { filename: 'p.png', contentType: 'image/png' });
+    expect(noCap.status).toBe(403);
+
+    // Forged capability → 403.
+    const forged = await request(app)
+      .post(badCap)
+      .attach('file', png, { filename: 'p.png', contentType: 'image/png' });
+    expect(forged.status).toBe(403);
+
+    // Valid capability but NO server-side grant for that generation → 409.
+    const noGrant = await request(app)
+      .post(rel)
+      .attach('file', png, { filename: 'p.png', contentType: 'image/png' });
+    expect(noGrant.status).toBe(409);
+    expect(noGrant.body.error.code).toBe('PHOTO_GENERATION_RETIRED');
+    expect(await local.readAsset(pid)).toBeNull();
+  });
+});
+
+describe('★★★E4B.r3 local multipart round-trip (P2-01)', () => {
+  let dir: string;
+  let local: ReturnType<typeof createLocalPhotoProvider>;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'recipme-upl-'));
+    local = createLocalPhotoProvider({
+      dir,
+      baseUrl: 'http://local.test',
+      secret: 'receiver-test-secret',
+    });
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const receiverApp = () =>
+    express()
+      .use(
+        '/dev-photo-uploads',
+        express.raw({ type: () => true, limit: '15mb' }),
+        localUploadReceiver(local, hasEligibleGrant),
+      )
+      .use(express.json())
+      .use('/api/v1/recipes', createRecipesRouter(passThrough, local))
+      .use(createErrorHandler(silentLogger()));
+
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 7, 8]);
+
+  it('sign → multipart POST → register → GET returns the exact image bytes', async () => {
+    const { userId, auth } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+    const app = receiverApp();
+
+    const s = await request(app)
+      .post(`/api/v1/recipes/${id}/photos/sign`)
+      .set('Authorization', auth)
+      .send({ photoId: 'p1' });
+    expect(s.status).toBe(201);
+    const u = new URL(s.body.upload.url);
+    const rel = `${u.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads')}${u.search}`;
+
+    const up = await request(app)
+      .post(rel)
+      .attach('file', jpeg, { filename: 'p.jpg', contentType: 'image/jpeg' });
+    expect(up.status).toBe(201);
+
+    const publicId = decodeURIComponent(u.pathname.replace(/^.*\/dev-photo-uploads\//, ''));
+    const reg = await request(app)
+      .post(`/api/v1/recipes/${id}/photos`)
+      .set('Authorization', auth)
+      .send({ photoId: 'p1', publicId, baseRev: 1 });
+    expect(reg.status).toBe(201);
+    const photoUrl = new URL(reg.body.recipe.photos[0].url as string);
+    const photoRel = `${photoUrl.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads')}${photoUrl.search}`;
+
+    // The stored URL carries a read capability — exact bytes back.
+    const got = await request(app)
+      .get(photoRel)
+      .buffer(true)
+      .parse((_res, cb) => {
+        const chunks: Buffer[] = [];
+        _res.on('data', (d: Buffer) => chunks.push(d));
+        _res.on('end', () => cb(null, Buffer.concat(chunks)));
+      });
+    expect(got.status).toBe(200);
+    expect(got.headers['content-type']).toBe('image/jpeg');
+    expect(got.body).toEqual(jpeg);
+
+    // Without the read capability the same asset is forbidden.
+    const denied = await request(app).get(
+      photoUrl.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads'),
+    );
+    expect(denied.status).toBe(403);
+  });
+
+  it('non-image bytes, wrong field and raw bodies are rejected at 422', async () => {
+    const { userId, auth } = await makeUser();
+    const recipe = await createRecipe(userId, payload());
+    const id = recipe.recipe._id.toString();
+    const app = receiverApp();
+
+    const s = await request(app)
+      .post(`/api/v1/recipes/${id}/photos/sign`)
+      .set('Authorization', auth)
+      .send({ photoId: 'p1' });
+    const u = new URL(s.body.upload.url);
+    const rel = `${u.pathname.replace(/^.*\/dev-photo-uploads/, '/dev-photo-uploads')}${u.search}`;
+
+    const notImage = await request(app)
+      .post(rel)
+      .attach('file', Buffer.from('this is not an image'), {
+        filename: 'x.txt',
+        contentType: 'text/plain',
+      });
+    expect(notImage.status).toBe(422);
+
+    const wrongField = await request(app)
+      .post(rel)
+      .attach('other', jpeg, { filename: 'p.jpg', contentType: 'image/jpeg' });
+    expect(wrongField.status).toBe(422);
+
+    const raw = await request(app)
+      .post(rel)
+      .set('content-type', 'application/octet-stream')
+      .send(jpeg);
+    expect(raw.status).toBe(422);
+    expect(await local.readAsset(decodeURIComponent(u.pathname.split('/').pop()!))).toBeNull();
   });
 });
