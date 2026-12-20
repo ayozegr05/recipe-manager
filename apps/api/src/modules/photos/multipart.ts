@@ -35,28 +35,27 @@ export function parseMultipartFile(body: Buffer, contentType: string): Multipart
   // latin1 maps bytes 1:1 to code points — binary-safe scanning.
   const raw = body.toString('latin1');
 
-  // A delimiter is `--boundary` AT A LINE START followed by CRLF
-  // (more parts) or `--` (closing). Everything else — including the
-  // same byte sequence inside file content — is data, never split.
-  const delimKind = (pos: number): 'open' | 'close' | null => {
-    if (pos > 0 && raw[pos - 1] !== '\n') return null;
-    // Validate the COMPLETE delimiter line: `--boundary` [`--`]
-    // [transport padding] then CRLF (or EOF for the closing form).
+  // A delimiter is `--boundary` on a STRICT CRLF line (CRLF-framed
+  // requests only): preceded by `\r\n` (or at offset 0) and its line
+  // ends with `\r\n` (open) or `--` + padding + `\r\n`/EOF (close).
+  // LF-only sequences inside binary content are data, never split.
+  const delimAt = (pos: number): { kind: 'open' | 'close'; lineEnd: number } | null => {
+    if (pos > 0 && !(raw[pos - 2] === '\r' && raw[pos - 1] === '\n')) return null;
     const tail = raw.slice(pos + marker.length);
     let i = 0;
     const closing = tail.startsWith('--');
     if (closing) i = 2;
-    while (tail[i] === ' ' || tail[i] === '\t') i += 1;
-    if (tail[i] === '\n' || (tail[i] === '\r' && tail[i + 1] === '\n')) {
-      return closing ? 'close' : 'open';
+    while (tail[i] === ' ' || tail[i] === '\t') i += 1; // transport padding
+    if (tail[i] === '\r' && tail[i + 1] === '\n') {
+      return { kind: closing ? 'close' : 'open', lineEnd: pos + marker.length + i + 2 };
     }
-    if (closing && i >= tail.length) return 'close'; // EOF terminator
+    if (closing && i >= tail.length) return { kind: 'close', lineEnd: raw.length };
     return null;
   };
-  const delims: { pos: number; kind: 'open' | 'close' }[] = [];
+  const delims: { pos: number; kind: 'open' | 'close'; lineEnd: number }[] = [];
   for (let i = raw.indexOf(marker); i !== -1; i = raw.indexOf(marker, i + marker.length)) {
-    const kind = delimKind(i);
-    if (kind) delims.push({ pos: i, kind });
+    const delim = delimAt(i);
+    if (delim) delims.push({ pos: i, ...delim });
   }
 
   for (let d = 0; d < delims.length; d += 1) {
@@ -64,12 +63,11 @@ export function parseMultipartFile(body: Buffer, contentType: string): Multipart
     if (delim.kind !== 'open') continue;
     const next = delims[d + 1];
     if (!next) return null;
-    // Part content runs from the end of this delimiter's line break to
-    // the line break immediately preceding the next delimiter.
-    const eolLen = raw[delim.pos + marker.length] === '\r' ? 2 : 1;
-    const contentStart = delim.pos + marker.length + eolLen;
-    const prevEolLen = raw[next.pos - 2] === '\r' ? 2 : 1;
-    const contentEnd = next.pos - prevEolLen;
+    // Part content runs from the end of this delimiter line to the
+    // `\r\n` immediately preceding the next delimiter (strict framing
+    // guarantees that `\r\n` exists).
+    const contentStart = delim.lineEnd;
+    const contentEnd = next.pos - 2;
     if (contentEnd < contentStart) return null;
     const part = raw.slice(contentStart, contentEnd);
 
@@ -144,8 +142,11 @@ function parsePng(buf: Buffer): { width: number; height: number } | null {
     if (crc32(buf.subarray(off + 4, dataEnd)) !== buf.readUInt32BE(dataEnd)) {
       return null; // corrupt chunk
     }
-    if (!seenIhdr) {
-      if (type !== 'IHDR' || len !== 13) return null;
+    if (type === 'IHDR') {
+      // pngjs 3.4.0 decodes the LAST IHDR it sees — a duplicate would
+      // let a hostile second IHDR bypass the dimension bounds checked
+      // here. Reject on sight so the checked dims are the decoded dims.
+      if (seenIhdr || len !== 13) return null;
       width = buf.readUInt32BE(off + 8);
       height = buf.readUInt32BE(off + 12);
       const bitDepth = buf[off + 16]!;
@@ -156,6 +157,8 @@ function parsePng(buf: Buffer): { width: number; height: number } | null {
       }
       if (!PNG_BIT_DEPTHS[colorType]?.includes(bitDepth)) return null;
       seenIhdr = true;
+    } else if (!seenIhdr) {
+      return null; // IHDR must be the first chunk
     }
     if (type === 'IDAT') seenIdat = true;
     off = dataEnd + 4;

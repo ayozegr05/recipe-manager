@@ -1203,10 +1203,46 @@ describe('★★★E4B.r5 image structural validation (P2)', () => {
       Buffer.from([0, 0, 0, 0]),
     ]);
 
+    // Duplicate IHDR — pngjs 3.4.0 decodes the LAST IHDR it sees, so a
+    // benign first IHDR (1×1) + hostile second (9000×9000) would bypass
+    // the dimension bounds if duplicates were admitted. Confirmed
+    // empirically: pngjs decoded this at 9000×9000 / 324 MB.
+    const dupIhdrPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk(
+        'IHDR',
+        (() => {
+          const h = Buffer.alloc(13);
+          h.writeUInt32BE(1, 0);
+          h.writeUInt32BE(1, 4);
+          h[8] = 8;
+          h[9] = 2;
+          return h;
+        })(),
+      ),
+      pngChunk(
+        'IHDR',
+        (() => {
+          const h = Buffer.alloc(13);
+          h.writeUInt32BE(9000, 0);
+          h.writeUInt32BE(9000, 4);
+          h[8] = 8;
+          h[9] = 2;
+          return h;
+        })(),
+      ),
+      pngChunk(
+        'IDAT',
+        Buffer.from([0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0, 0, 0x03, 0x01, 0x01, 0]),
+      ),
+      pngChunk('IEND', Buffer.alloc(0)),
+    ]);
+
     const fixtures: Array<[string, Buffer]> = [
       ['jpeg-soi-eoi-only', Buffer.from([0xff, 0xd8, 0xff, 0xd9])],
       ['jpeg-decodable-but-unsupported', buildJpeg()], // PNG-only seam
       ['png-ihdr-iend-no-idat', ihdrOnlyPng],
+      ['png-duplicate-ihdr', dupIhdrPng],
       ['gif-header-trailer-only', Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00\x3b', 'latin1')],
       ['webp-empty-vp8x', webpVp8xOnly],
       ['heic-ftyp-only', heicFtypOnly],
@@ -1235,6 +1271,8 @@ describe('★★★E4B.r6 multipart binary preservation (P2)', () => {
     const marker = `--${boundary}`;
     const fileBytes = Buffer.from(
       `\x89PNG fake\r\n` +
+        `\n${marker}\r\nlf-only-open` + // LF-only line → data (strict CRLF)
+        `\n${marker}--\r\nlf-only-close` + // LF-only closing → data
         `\r\n${marker}EXTRA\r\nnot-a-delim` + // boundary + junk suffix → data
         `\r\n${marker}--junk` + // closing form + junk suffix → data (P2-02)
         `\r\n${marker}--\tjunk` + // closing + padding + junk → data
@@ -1291,11 +1329,14 @@ describe('★★★E4B.r6 multipart binary preservation (P2)', () => {
       const id = recipe.recipe._id.toString();
       const boundary = 'AuditBoundary';
 
-      // Decodable PNG whose tEXt chunk carries the exact collision:
-      // `\r\n--AuditBoundary--junk` — an invalid closing line that MUST
-      // be preserved as data (P2-02 exact regression).
+      // Decodable PNG whose tEXt chunk carries the exact collisions:
+      // `\r\n--AuditBoundary--junk` (invalid closing line) and LF-only
+      // `\n--AuditBoundary\r\n` / `\n--AuditBoundary--\r\n` sequences —
+      // ALL must be preserved as data under strict CRLF framing.
       const text = Buffer.from(
-        `comment\x00payload \r\n--${boundary}--junk \r\n--${boundary} trailing`,
+        `comment\x00payload \r\n--${boundary}--junk ` +
+          `\n--${boundary}\r\nlf-only \n--${boundary}--\r\n` +
+          `\r\n--${boundary} trailing`,
         'latin1',
       );
       const png = buildPng({ extraChunks: [pngChunk('tEXt', text)] });
