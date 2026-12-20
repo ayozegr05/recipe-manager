@@ -12,3 +12,4 @@ process.env.JWT_SECRET ||= randomBytes(48).toString('base64url');
 process.env.AUTH_RATE_LIMIT_MAX ||= '100000';
 process.env.REFRESH_RATE_LIMIT_MAX ||= '100000';
 process.env.SESSIONS_RATE_LIMIT_MAX ||= '100000';
+process.env.RECIPES_WRITE_RATE_LIMIT_MAX ||= '100000';

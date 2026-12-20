@@ -1,6 +1,9 @@
 import type { Server } from 'node:http';
 import { app } from '../app';
 import { Session } from '../modules/auth/session.model';
+import { RecipeSeqCounter } from '../modules/recipes/counter.model';
+import { Recipe } from '../modules/recipes/recipe.model';
+import { RecipeEvent } from '../modules/recipes/recipe-event.model';
 import { User } from '../modules/users/user.model';
 import { config } from './config';
 import { connectDatabase, ensureIndexes, sanitizeMongoError, type IndexableModel } from './db';
@@ -94,7 +97,7 @@ export async function bootstrap(deps: BootstrapDeps = {}): Promise<Server> {
   const {
     jwtSecret = config.JWT_SECRET,
     mongodbUri = config.MONGODB_URI,
-    models = [User, Session],
+    models = [User, Session, Recipe, RecipeEvent, RecipeSeqCounter],
     connect = connectDatabase,
     createIndexes = ensureIndexes,
     listen = (port: number) => {
