@@ -296,6 +296,90 @@ describe('E4A.7 tombstone', () => {
   });
 });
 
+describe('E4A.r1 optional-field removal on PATCH (audit P2)', () => {
+  it('omitted optionals are REMOVED — description/cookMinutes unset, source resets to manual', async () => {
+    const { auth } = await makeUser();
+    const created = await createAs(
+      auth,
+      payload({
+        description: 'La de la abuela',
+        cookMinutes: 20,
+        minutes: 30,
+        source: { type: 'instagram', url: 'https://instagram.com/p/abc' },
+      }),
+    );
+    expect(created.status).toBe(201);
+    const id = created.body.recipe.id;
+    expect(created.body.recipe.cookMinutes).toBe(20);
+    expect(created.body.recipe.source.url).toBeDefined();
+
+    // Full-update WITHOUT the optionals — they must not linger.
+    const { cookMinutes: _ck, description: _d, ...rest } = patchBody();
+    const patched = await request(testApp())
+      .patch(`/api/v1/recipes/${id}`)
+      .set('Authorization', auth)
+      .send({ ...rest, minutes: 10, baseRev: 1 }); // minutes = prep only
+    expect(patched.status).toBe(200);
+    expect(patched.body.recipe.description).toBeUndefined();
+    expect(patched.body.recipe.cookMinutes).toBeUndefined();
+    expect(patched.body.recipe.minutes).toBe(10);
+    expect(patched.body.recipe.source).toEqual({ type: 'manual' });
+
+    const doc = await Recipe.findById(id);
+    expect(doc!.description).toBeUndefined();
+    expect(doc!.cookMinutes).toBeUndefined();
+    expect(doc!.source.type).toBe('manual');
+  });
+});
+
+describe('E4A.r2 create replay after edits (audit P2)', () => {
+  it('replay of the ORIGINAL create after a PATCH → 200 replayed, current record, edits preserved', async () => {
+    const { auth } = await makeUser();
+    const original = payload({ clientId: `mr-${randomBytes(8).toString('hex')}` });
+    const created = await createAs(auth, original);
+    const id = created.body.recipe.id;
+
+    const edited = await request(testApp())
+      .patch(`/api/v1/recipes/${id}`)
+      .set('Authorization', auth)
+      .send({ ...patchBody(), baseRev: 1, title: 'Edited after create' });
+    expect(edited.status).toBe(200);
+    expect(edited.body.recipe.rev).toBe(2);
+
+    // Replay the ORIGINAL dispatched create — same clientId + original
+    // content. It must recognize the same operation (not 409) and
+    // return the CURRENT record without overwriting the edit.
+    const replay = await createAs(auth, original);
+    expect(replay.status).toBe(200);
+    expect(replay.body.meta).toEqual({ replayed: true });
+    expect(replay.body.recipe.id).toBe(id);
+    expect(replay.body.recipe.title).toBe('Edited after create');
+    expect(replay.body.recipe.rev).toBe(2);
+    expect(await Recipe.countDocuments()).toBe(1);
+
+    // A DIFFERENT original intent with the same clientId still conflicts.
+    const other = await createAs(auth, {
+      ...original,
+      title: 'A different original intent',
+      contentHash: randomBytes(32).toString('hex'),
+    });
+    expect(other.status).toBe(409);
+    expect(other.body.error.code).toBe('RECIPE_CLIENTID_CONFLICT');
+  });
+
+  it('create → delete → replay original → still 410 (tombstone never resurrected)', async () => {
+    const { auth } = await makeUser();
+    const original = payload({ clientId: `mr-${randomBytes(8).toString('hex')}` });
+    const created = await createAs(auth, original);
+    await request(testApp())
+      .delete(`/api/v1/recipes/${created.body.recipe.id}`)
+      .set('Authorization', auth)
+      .send({ baseRev: 1 });
+    const replay = await createAs(auth, original);
+    expect(replay.status).toBe(410);
+  });
+});
+
 describe('E4A.9 filters', () => {
   it('?favorite= ?category= ?q= are owner-scoped', async () => {
     const { auth } = await makeUser();

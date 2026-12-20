@@ -228,6 +228,41 @@ describe('E4A.24 failed write aborts the tx cleanly', () => {
   });
 });
 
+describe('E4A.r3 retention-race continuity (audit P1)', () => {
+  it('a mid-window hole → SYNC_WINDOW_EXPIRED, never a silently skipped page', async () => {
+    const { userId, auth } = await makeUser();
+    for (let n = 0; n < 3; n++) await createRecipe(userId, payload()); // seqs 1,2,3
+
+    // Retention removes an event in the middle of the retained window
+    // (models the TTL firing between two independent reads).
+    await RecipeEvent.deleteOne({ ownerId: userId, seq: 2 });
+
+    // Pull spanning the hole: the page must NOT silently deliver [1,3].
+    const res = await pull(auth, 0);
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('SYNC_WINDOW_EXPIRED');
+
+    // Pull anchored inside the hole is also caught.
+    const inside = await pull(auth, 1);
+    expect(inside.status).toBe(409);
+
+    // Pull anchored AFTER the hole still works — contiguous from there.
+    const after = await pull(auth, 2);
+    expect(after.status).toBe(200);
+    expect(after.body.items).toHaveLength(1);
+    expect(after.body.nextSince).toBe(3);
+  });
+
+  it('fully-expired window with a live counter → SYNC_WINDOW_EXPIRED', async () => {
+    const { userId, auth } = await makeUser();
+    await createRecipe(userId, payload());
+    await RecipeEvent.deleteMany({ ownerId: userId });
+    const res = await pull(auth, 0);
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('SYNC_WINDOW_EXPIRED');
+  });
+});
+
 describe('sync-head watermark', () => {
   it('captures the committed seq before a scan; uncommitted work never inflates it', async () => {
     const { userId, auth } = await makeUser();

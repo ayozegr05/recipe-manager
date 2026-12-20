@@ -76,7 +76,7 @@ describe('E4A.8 deterministic cursor pagination', () => {
       servings: 1,
       ingredients: [{ id: 'i1', customName: 'sal', quantity: 1, unit: 'pinch' as const }],
       steps: [{ id: 's1', text: 'paso' }],
-      contentHash: `h${n}`,
+      createHash: `h${n}`,
       rev: 1,
     }));
     await Recipe.insertMany(docs);
@@ -95,7 +95,7 @@ describe('E4A.8 deterministic cursor pagination', () => {
       // Mid-scroll insert: newest updatedAt → must land ahead of the
       // cursor and never duplicate a boundary item.
       if (pages === 0) {
-        await Recipe.create({ ...docs[0]!, clientId: 'mr-midscroll', contentHash: 'h-mid' });
+        await Recipe.create({ ...docs[0]!, clientId: 'mr-midscroll', createHash: 'h-mid' });
       }
       cursor = res.body.nextCursor;
       pages++;

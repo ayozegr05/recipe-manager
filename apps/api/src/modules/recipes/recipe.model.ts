@@ -95,11 +95,13 @@ const recipeSchema = new Schema(
     tags: { type: [String], default: [] },
     source: { type: sourceSubSchema, default: () => ({ type: 'manual' }) },
     /**
-     * Server-recomputed SHA-256 of the canonicalized user-authored
-     * content — replay comparison is semantic (client-provided hashes
-     * are never trusted).
+     * Server-recomputed SHA-256 of the canonicalized ORIGINAL create
+     * intent — the immutable replay identity of this document. Later
+     * PATCHes never touch it, so replaying a dispatched CREATE after
+     * edits still recognizes the same operation instead of conflicting
+     * (client-provided hashes are never trusted).
      */
-    contentHash: { type: String, required: true },
+    createHash: { type: String, required: true },
     rev: { type: Number, required: true, default: 1 },
     changeSeq: { type: Number },
     deletedAt: { type: Date, default: null },
@@ -108,7 +110,7 @@ const recipeSchema = new Schema(
     timestamps: true,
     toJSON: {
       transform: (_doc, ret: Record<string, unknown>) => {
-        delete ret.contentHash;
+        delete ret.createHash;
         delete ret.changeSeq;
         delete ret.pendingUploads;
         delete ret.__v;

@@ -202,7 +202,11 @@ export async function createRecipe(
   const existing = await Recipe.findOne({ ownerId, clientId: payload.clientId });
   if (existing) {
     if (existing.deletedAt != null) throw gone();
-    if (existing.contentHash === contentHash) return { recipe: existing, replayed: true };
+    // Replay compares the immutable create-intent hash — edits made
+    // since do NOT change the identity of the original operation, so
+    // a replayed CREATE returns the current record without clobbering
+    // them; a different original intent still conflicts.
+    if (existing.createHash === contentHash) return { recipe: existing, replayed: true };
     throw new AppError(
       409,
       'RECIPE_CLIENTID_CONFLICT',
@@ -229,7 +233,7 @@ export async function createRecipe(
     source: payload.source
       ? { type: payload.source.type, ...(payload.source.url ? { url: payload.source.url } : {}) }
       : { type: 'manual' as const },
-    contentHash,
+    createHash: contentHash,
     rev: 1,
   };
 
@@ -247,7 +251,7 @@ export async function createRecipe(
     const raced = await Recipe.findOne({ ownerId, clientId: payload.clientId });
     if (!raced) throw err;
     if (raced.deletedAt != null) throw gone();
-    if (raced.contentHash === contentHash) return { recipe: raced, replayed: true };
+    if (raced.createHash === contentHash) return { recipe: raced, replayed: true };
     throw new AppError(
       409,
       'RECIPE_CLIENTID_CONFLICT',
@@ -264,14 +268,40 @@ export async function updateRecipe(
   payload: UpdateRecipeRequest,
 ): Promise<RecipeDocument> {
   const { baseRev, ...content } = payload;
-  const contentHash = recipeContentHash(content);
+  // Full-record semantics: the submitted record REPLACES the stored
+  // one. Optional fields absent from the payload must not linger in
+  // the document (an omitted description/cookMinutes means "removed"),
+  // and `source` normalizes back to its default — the public shape
+  // always carries it. `createHash` is never touched: it pins the
+  // original create intent, not current content.
+  const $set: Record<string, unknown> = {
+    title: content.title,
+    categoryId: content.categoryId,
+    prepMinutes: content.prepMinutes,
+    minutes: content.minutes,
+    difficulty: content.difficulty,
+    servings: content.servings,
+    ingredients: content.ingredients,
+    steps: content.steps,
+    favorite: content.favorite,
+    tags: content.tags,
+    source: content.source
+      ? { type: content.source.type, ...(content.source.url ? { url: content.source.url } : {}) }
+      : { type: 'manual' },
+  };
+  if (content.description !== undefined) $set.description = content.description;
+  if (content.cookMinutes !== undefined) $set.cookMinutes = content.cookMinutes;
+  const $unset: Record<string, ''> = {
+    ...(content.description === undefined ? { description: '' } : {}),
+    ...(content.cookMinutes === undefined ? { cookMinutes: '' } : {}),
+  };
   const committed = await commitRecipeWrite({
     ownerId,
     kind: 'updated',
     write: (session) =>
       Recipe.findOneAndUpdate(
         { _id: id, ownerId, rev: baseRev, deletedAt: null },
-        { $set: { ...content, contentHash }, $inc: { rev: 1 } },
+        { $set, ...(Object.keys($unset).length ? { $unset } : {}), $inc: { rev: 1 } },
         { returnDocument: 'after', session },
       ),
   });
@@ -418,21 +448,25 @@ export async function getChanges(
   const head = counter?.seq ?? 0;
   if (since >= head) return { items: [], deleted: [], nextSince: head };
 
-  // Retention-window check: a gap between `since` and the oldest
-  // retained event means intermediate commits were already expired.
-  const first = await RecipeEvent.findOne({ ownerId }).sort({ seq: 1 }).select('seq').lean();
-  if (!first || first.seq > since + 1) {
+  const events = await RecipeEvent.find({ ownerId, seq: { $gt: since } })
+    .sort({ seq: 1 })
+    .limit(limit + 1)
+    .lean();
+
+  // Continuity, established on the RETURNED page itself — a separate
+  // "oldest retained" read first would race retention deletion
+  // (finding P1): TTL could expire events between the two reads and
+  // the page would silently skip them while nextSince advanced.
+  // Commit seqs are strictly contiguous (failed writes burn none), so
+  // the page must contain exactly since+1, since+2, … — anything else
+  // means events were lost to retention and the feed is unsafe.
+  if (events.length === 0 || events.some((e, i) => e.seq !== since + i + 1)) {
     throw new AppError(
       409,
       'SYNC_WINDOW_EXPIRED',
       'Sync window expired — a full re-sync is required',
     );
   }
-
-  const events = await RecipeEvent.find({ ownerId, seq: { $gt: since } })
-    .sort({ seq: 1 })
-    .limit(limit + 1)
-    .lean();
   const hasMore = events.length > limit;
   const page = events.slice(0, limit);
   const nextSince = hasMore ? page[page.length - 1]!.seq : head;
