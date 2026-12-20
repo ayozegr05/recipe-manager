@@ -117,7 +117,7 @@ interface CommitResult {
  * atomic update; a null result aborts the whole tx — no counter burned,
  * no event, no gap in the feed.
  */
-async function commitRecipeWrite(opts: {
+export async function commitRecipeWrite(opts: {
   ownerId: string;
   kind: RecipeEventKind;
   write: (session: ClientSession) => Promise<RecipeDocument | null>;
@@ -163,7 +163,7 @@ const isDuplicateKey = (err: unknown): boolean =>
 // ─── Miss classification ────────────────────────────────────────────
 
 /** Re-reads the record to turn a failed conditional write into 404/409/410. */
-async function classifyActiveMiss(ownerId: string, id: string): Promise<never> {
+export async function classifyActiveMiss(ownerId: string, id: string): Promise<never> {
   const doc = await Recipe.findOne({ _id: id, ownerId });
   if (!doc) throw new AppError(404, 'RECIPE_NOT_FOUND', 'Recipe not found');
   if (doc.deletedAt != null) throw gone();
