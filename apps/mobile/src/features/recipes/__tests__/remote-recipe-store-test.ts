@@ -1142,3 +1142,345 @@ describe('F1 — persisted pending-write intents + explicit recovery', () => {
     await s2.store.save({ ...saved, title: 'fresh edit' });
   });
 });
+
+describe('R5 — durable intents, stale generations, retry revalidation', () => {
+  it('process death after dispatch, before response — intent already durable; pull resolves', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe; // rev 1
+
+    // Dispatch commits server-side; the RESPONSE is then held —
+    // simulating the process dying between dispatch and settle.
+    const lane = gate<void>();
+    const api = backend.asApi({
+      update: async (b, id, body) => {
+        const res = await backend.update(b, id, body);
+        await lane.promise; // response never consumed by the "dead" process
+        return res;
+      },
+    });
+    const s1 = makeStore(backend, storage, OWNER_A, { api });
+    await s1.store.hydrate();
+    const inFlight = s1.store.save({ ...saved, title: 'edited mid-flight' });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    // BEFORE the response settles, the intent is already durable —
+    // persisted ahead of dispatch with the original baseRev + payload.
+    const midFile = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(midFile.pendingIntents).toHaveLength(1);
+    expect(midFile.pendingIntents[0]).toMatchObject({
+      kind: 'update',
+      serverId: saved.id,
+      baseRev: saved.rev,
+    });
+    expect(midFile.pendingIntents[0].fields.title).toBe('edited mid-flight');
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev + 1); // landed
+
+    // Process death: a fresh store hydrates over the same partition.
+    const s2 = makeStore(backend, storage, OWNER_A);
+    const r2 = await s2.store.hydrate();
+    const rec = r2.recipes[0]! as SyncedRecipe;
+    // The pull observed the landed rev — flag + intent resolved.
+    expect(rec.rev).toBe(saved.rev + 1);
+    expect(rec.pendingSync).toBeUndefined();
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+    const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(file.pendingIntents ?? []).toHaveLength(0);
+
+    lane.resolve();
+    await inFlight.catch(() => {}); // zombie generation settles harmlessly
+  });
+
+  it('process death mid-flight, write never landed — intent durable; retry replays it', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    // The dispatch hangs BEFORE reaching the server — the process dies
+    // waiting. The intent is already on disk.
+    const lane = gate<void>();
+    const api = backend.asApi({
+      update: async (b, id, body) => {
+        await lane.promise;
+        return backend.update(b, id, body);
+      },
+    });
+    const s1 = makeStore(backend, storage, OWNER_A, { api });
+    await s1.store.hydrate();
+    const inFlight = s1.store.save({ ...saved, title: 'never landed' });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    const midFile = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(midFile.pendingIntents[0].fields.title).toBe('never landed');
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev); // not landed
+
+    // Fresh store: the persisted intent re-flags the record — the block
+    // survives even though pendingSync itself was never persisted.
+    const s2 = makeStore(backend, storage, OWNER_A);
+    const r2 = await s2.store.hydrate();
+    expect((r2.recipes[0]! as SyncedRecipe).pendingSync).toBe(true);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(true);
+
+    // Retry replays the durable intent — landing the original write.
+    const retried = (await s2.store.retryPendingWrite(saved.id)) as SyncedRecipe;
+    expect(retried.title).toBe('never landed');
+    expect(retried.rev).toBe(saved.rev + 1);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+
+    lane.resolve();
+    await inFlight.then(
+      () => null,
+      () => null,
+    );
+  });
+
+  it('persist failure before dispatch — the write never reaches the network', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+    const updatesBefore = backend.calls.update;
+
+    let failWrites = false;
+    const seam = ownerSeam(OWNER_A);
+    const s2 = {
+      store: createRemoteRecipeStore({
+        api: backend,
+        authedRequest: (run) => seam.authedRequest(run),
+        isOwner: seam.isOwner,
+        owner: OWNER_A,
+        storage: {
+          getItem: storage.getItem,
+          setItem: async (k: string, v: string) => {
+            if (failWrites) throw new Error('disk full');
+            return storage.setItem(k, v);
+          },
+        },
+      }),
+    };
+    await s2.store.hydrate(); // succeeds — storage healthy so far
+    failWrites = true; // now durability breaks BEFORE the next dispatch
+    await expect(s2.store.save({ ...saved, title: 'x' })).rejects.toThrow('disk full');
+    // ZERO traffic — durable persistence precedes dispatch (F1 §1).
+    expect(backend.calls.update).toBe(updatesBefore);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+  });
+
+  it('a stale generation never overwrites the partition after same-user re-login', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const s1 = makeStore(backend, storage, OWNER_A);
+    await s1.store.hydrate();
+    const saved = (await s1.store.save(makeLocalRecipe('orig'))) as SyncedRecipe; // rev 1
+
+    // Same user re-login → a NEW generation claims the partition.
+    const s2 = makeStore(backend, storage, OWNER_A);
+    await s2.store.hydrate();
+
+    // The OLD generation still has a live seam in this scenario — but
+    // its storage ops must not reach the claimed partition.
+    await s1.store.save({ ...saved, title: 'stale gen write' });
+    // The server DID commit it (dispatch is the owner seam's domain)...
+    expect(backend.docs.get(saved.id)!.title).toBe('stale gen write');
+    // ...but the partition file keeps ONLY the claimant's last write —
+    // the stale generation's intent AND cache never clobbered it.
+    const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(file.recipes[0].title).toBe('orig');
+    expect(file.recipes[0].rev).toBe(saved.rev);
+    expect(file.pendingIntents ?? []).toHaveLength(0);
+  });
+
+  it('a stale in-flight persist queued behind the claim is skipped, not written', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const getLane = gate<void>();
+    let gateNextGet = false;
+    const gated = {
+      map: storage.map,
+      getKeys: storage.getKeys,
+      setKeys: storage.setKeys,
+      getItem: async (k: string) => {
+        if (gateNextGet) {
+          gateNextGet = false;
+          await getLane.promise;
+        }
+        return storage.getItem(k);
+      },
+      setItem: storage.setItem,
+    };
+    const s1 = makeStore(backend, gated, OWNER_A);
+    await s1.store.hydrate();
+    const saved = (await s1.store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    // s2's hydrate claims the partition INSIDE the lock, then blocks on
+    // the read — s1's in-flight save queues its persists BEHIND it.
+    gateNextGet = true;
+    const s2 = makeStore(backend, gated, OWNER_A);
+    const s2h = s2.store.hydrate();
+    await new Promise((r) => setImmediate(r));
+    const s1save = s1.store.save({ ...saved, title: 'in-flight stale' });
+    await new Promise((r) => setImmediate(r));
+    getLane.resolve();
+    await s2h;
+    await s1save;
+
+    // Whatever order the writes executed, the file carries NO trace of
+    // the stale generation's in-flight intent.
+    const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(file.pendingIntents ?? []).toHaveLength(0);
+    expect(file.recipes[0].pendingSync).toBeUndefined();
+  });
+
+  it('discard queued before the retry — zero PATCH/DELETE traffic, no-pending', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    const failRef = { fail: true };
+    const api = backend.asApi({
+      update: async (b, id, body) => {
+        if (failRef.fail) throw new ApiTimeoutError(5_000);
+        return backend.update(b, id, body);
+      },
+    });
+    const s2 = makeStore(backend, storage, OWNER_A, { api });
+    await s2.store.hydrate();
+    await s2.store.save({ ...saved, title: 'uncertain' }).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(true);
+
+    const trafficBefore = { update: backend.calls.update, remove: backend.calls.remove };
+    // Discard is enqueued FIRST — the retry behind it must find the
+    // intent gone at dispatch time and abort with no network traffic.
+    const d = s2.store.discardPendingWrite(saved.id);
+    const r = s2.store.retryPendingWrite(saved.id);
+    await d;
+    await expect(reasonOf(r)).resolves.toBe('no-pending');
+    expect(backend.calls.update).toBe(trafficBefore.update);
+    expect(backend.calls.remove).toBe(trafficBefore.remove);
+  });
+
+  it('a second retry queued behind the first — no-pending once the intent resolved', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    const failRef = { fail: true };
+    const api = backend.asApi({
+      update: async (b, id, body) => {
+        if (failRef.fail) throw new ApiTimeoutError(5_000);
+        return backend.update(b, id, body);
+      },
+    });
+    const s2 = makeStore(backend, storage, OWNER_A, { api });
+    await s2.store.hydrate();
+    await s2.store.save({ ...saved, title: 'uncertain' }).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    failRef.fail = false;
+
+    const first = s2.store.retryPendingWrite(saved.id);
+    const second = s2.store.retryPendingWrite(saved.id); // queued behind
+    const saved2 = await first;
+    expect((saved2 as SyncedRecipe).title).toBe('uncertain');
+    // The first retry consumed the intent — the second re-validates at
+    // dispatch and reports no-pending without touching the server.
+    const trafficBefore = backend.calls.update;
+    await expect(reasonOf(second)).resolves.toBe('no-pending');
+    expect(backend.calls.update).toBe(trafficBefore);
+  });
+
+  it('malformed pendingIntents fail closed — {}, [null], fields:[], unassociated', async () => {
+    const backend = new FakeRecipesBackend();
+    const doc = backend.serverCreate(wireOf(makeLocalRecipe('target')));
+    const baseFile = {
+      version: 1,
+      ownerId: OWNER_A.userId,
+      sinceSeq: backend.seq,
+      pendingWatermark: null,
+      recipes: [
+        {
+          id: doc.id,
+          clientId: doc.clientId,
+          rev: doc.rev,
+          title: doc.title,
+          categoryId: doc.categoryId,
+          prepMinutes: doc.prepMinutes,
+          minutes: doc.minutes,
+          difficulty: doc.difficulty,
+          servings: doc.servings,
+          photos: [],
+          favorite: false,
+          tags: [],
+          ingredients: doc.ingredients,
+          steps: doc.steps,
+          createdAt: doc.createdAt,
+          updatedAt: doc.updatedAt,
+        },
+      ],
+    };
+    const malformed: unknown[] = [
+      {}, // not an array
+      [null], // non-object entry
+      [{ kind: 'update', serverId: doc.id, baseRev: 1, fields: [] }], // fields not a record
+      [{ kind: 'update', serverId: 'nonexistent-id', baseRev: 0, fields: { title: 'x' } }], // unassociated
+      [{ kind: 'delete', serverId: doc.id, baseRev: 'one' }], // non-integer baseRev
+    ];
+    for (const pendingIntents of malformed) {
+      const storage = memoryStorage();
+      storage.map.set(
+        remoteCacheKey(OWNER_A.userId),
+        JSON.stringify({ ...baseFile, pendingIntents }),
+      );
+      const { store } = makeStore(backend, storage, OWNER_A);
+      const res = await store.hydrate();
+      expect(res.status).toBe('corrupt');
+      await expect(reasonOf(store.save(makeLocalRecipe('x')))).resolves.toBe('write-failed');
+      // No unhandled rejection, no partial write, file untouched.
+      expect(JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!).recipes).toHaveLength(1);
+    }
+  });
+
+  it('intents stay inside the owner partition — B hydrate sees none of A’s pending writes', async () => {
+    const storage = memoryStorage();
+    const backendA = new FakeRecipesBackend();
+    const backendB = new FakeRecipesBackend();
+    const a = makeStore(backendA, storage, OWNER_A);
+    await a.store.hydrate();
+    const saved = (await a.store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    const api = backendA.asApi({
+      update: async () => {
+        throw new ApiTimeoutError(5_000);
+      },
+    });
+    const a2 = makeStore(backendA, storage, OWNER_A, { api });
+    await a2.store.hydrate();
+    await a2.store.save({ ...saved, title: 'uncertain' }).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(a2.store.hasPendingWrite(saved.id)).toBe(true);
+
+    const b = makeStore(backendB, storage, OWNER_B);
+    const rb = await b.store.hydrate();
+    expect(rb.status).toBe('empty');
+    expect(b.store.hasPendingWrite(saved.id)).toBe(false);
+    // B's partition file — fresh, no bleed of A's intents.
+    const bFile = JSON.parse(storage.map.get(remoteCacheKey(OWNER_B.userId))!);
+    expect(bFile.pendingIntents ?? []).toHaveLength(0);
+  });
+});

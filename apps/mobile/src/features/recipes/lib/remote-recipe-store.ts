@@ -135,6 +135,21 @@ export interface RemoteRecipeStoreDeps {
 
 const LOAD_TIMEOUT = Symbol('load-timeout');
 
+/**
+ * Cross-instance partition coordination (P1 storage): re-login under
+ * the SAME user creates a new store generation while the old one may
+ * still hold storage ops in flight — a stale setItem landing last would
+ * clobber the new generation's cache. Every getItem/setItem on a
+ * partition key serializes through `partitionLocks`; a persist executes
+ * only while its store remains the latest claimed generation.
+ */
+const partitionLocks = new Map<string, Promise<unknown>>();
+const partitionClaimants = new Map<string, symbol>();
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
 function parseCacheFile(raw: string, userId: string): RemoteCacheFile | null {
   try {
     const parsed = JSON.parse(raw) as RemoteCacheFile;
@@ -150,7 +165,27 @@ function parseCacheFile(raw: string, userId: string): RemoteCacheFile | null {
       ) ||
       !Array.isArray(parsed.recipes) ||
       !parsed.recipes.every((r) => validateSyncedRecipe(r) !== null) ||
-      new Set(parsed.recipes.map((r) => (r as SyncedRecipe).id)).size !== parsed.recipes.length
+      new Set(parsed.recipes.map((r) => (r as SyncedRecipe).id)).size !== parsed.recipes.length ||
+      // pendingIntents validated in FULL: must be an array of
+      // well-formed intents — each replayable (valid kind/baseRev, an
+      // update carrying a record-shaped payload) and ASSOCIATED with a
+      // cached record. Any malformed entry corrupts the whole file —
+      // fail closed rather than drop or replay unsafe data (F1 §4).
+      (parsed.pendingIntents != null &&
+        (!Array.isArray(parsed.pendingIntents) ||
+          !parsed.pendingIntents.every(
+            (p) =>
+              isPlainObject(p) &&
+              (p.kind === 'update' || p.kind === 'delete') &&
+              typeof p.serverId === 'string' &&
+              p.serverId.length > 0 &&
+              Number.isInteger(p.baseRev) &&
+              (p.baseRev as number) >= 0 &&
+              (p.contentHash == null || typeof p.contentHash === 'string') &&
+              (p.markedAt == null || typeof p.markedAt === 'number') &&
+              (p.kind !== 'update' || isPlainObject(p.fields)) &&
+              parsed.recipes.some((r) => (r as SyncedRecipe).id === p.serverId),
+          )))
     ) {
       return null;
     }
@@ -223,6 +258,15 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
   let pendingIntents: PendingWriteIntent[] = [];
   let pullSeq = 0;
   let queue: Promise<void> = Promise.resolve();
+  /** This generation's claim on the partition — set at hydrate. */
+  const writerToken = Symbol('remote-store-writer');
+
+  const withPartitionLock = <T>(run: () => Promise<T>): Promise<T> => {
+    const prev = partitionLocks.get(key) ?? Promise.resolve();
+    const next = prev.then(run, run);
+    partitionLocks.set(key, next);
+    return next;
+  };
 
   const assertOwner = () => {
     if (!isOwner()) throw staleOwnerError();
@@ -237,17 +281,23 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
   };
 
   const persist = async (): Promise<void> => {
-    await storage.setItem(
-      key,
-      JSON.stringify({
-        version: REMOTE_CACHE_VERSION,
-        ownerId: deps.owner.userId,
-        sinceSeq,
-        pendingWatermark,
-        recipes: cache,
-        pendingIntents,
-      } satisfies RemoteCacheFile),
-    );
+    await withPartitionLock(async () => {
+      // A stale generation NEVER writes — its in-flight persist may
+      // complete after a same-user re-login claimed the partition, but
+      // it is skipped here, preserving the freshest persisted intents.
+      if (partitionClaimants.get(key) !== writerToken) return;
+      await storage.setItem(
+        key,
+        JSON.stringify({
+          version: REMOTE_CACHE_VERSION,
+          ownerId: deps.owner.userId,
+          sinceSeq,
+          pendingWatermark,
+          recipes: cache,
+          pendingIntents,
+        } satisfies RemoteCacheFile),
+      );
+    });
   };
 
   /**
@@ -282,6 +332,30 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       ]);
   };
 
+  /**
+   * Durable intent BEFORE dispatch (F1 §1): a process death between
+   * dispatch and settle leaves a replayable record of exactly what was
+   * sent. A persistence failure aborts the caller BEFORE any network
+   * traffic — never dispatch a write that could not be recovered.
+   */
+  const persistIntent = async (intent: SaveIntent): Promise<void> => {
+    const entry: PendingWriteIntent = {
+      kind: intent.kind as 'update' | 'delete',
+      serverId: intent.serverId!,
+      baseRev: intent.baseRev!,
+      ...(intent.fields ? { fields: intent.fields } : {}),
+      ...(intent.contentHash ? { contentHash: intent.contentHash } : {}),
+      markedAt: Date.now(),
+    };
+    pendingIntents = pendingIntents.filter((p) => p.serverId !== entry.serverId).concat([entry]);
+    try {
+      await persist();
+    } catch (e) {
+      pendingIntents = pendingIntents.filter((p) => p !== entry);
+      throw e;
+    }
+  };
+
   /** Intent resolved — pull proved a newer state, tombstone, or discard. */
   const clearPending = (serverId: string): void => {
     pendingIntents = pendingIntents.filter((p) => p.serverId !== serverId);
@@ -293,10 +367,12 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     const i = cache.findIndex((r) => r.id === synced.id);
     const cur = i >= 0 ? cache[i]! : null;
     if (cur && cur.rev >= synced.rev) return; // equal = identical; older = stale pull
-    // A strictly-newer pulled state resolves the pending intent — the
+    // A strictly-newer applied state resolves the pending intent — the
     // uncertain write either landed or lost authoritatively (§4 F1:
-    // observed newer state, never a proof the prior op finished).
-    if (cur?.pendingSync === true) clearPending(synced.id);
+    // observed newer state, never a proof the prior op finished). The
+    // intent clears even without the flag: a pre-dispatch persisted
+    // intent (crash mid-flight) is resolved by the same observation.
+    clearPending(synced.id);
     if (i >= 0) cache[i] = synced;
     else cache.push(synced);
   };
@@ -372,21 +448,26 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     }
   };
 
-  const loadCache = async (): Promise<RemoteCacheFile | null | 'corrupt' | 'timeout' | 'error'> => {
-    let raw: string | null | typeof LOAD_TIMEOUT;
-    try {
-      raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
-        storage.getItem(key),
-        LOAD_TIMEOUT_MS,
-        LOAD_TIMEOUT,
-      );
-    } catch {
-      return 'error'; // adapter threw — no cache state observable
-    }
-    if (raw === LOAD_TIMEOUT) return 'timeout';
-    if (raw == null) return null;
-    return parseCacheFile(raw, deps.owner.userId) ?? 'corrupt';
-  };
+  const loadCache = async (): Promise<RemoteCacheFile | null | 'corrupt' | 'timeout' | 'error'> =>
+    withPartitionLock(async () => {
+      // Hydrate claims the partition inside the lock: a stale
+      // generation's in-flight write can only queue BEFORE this claim
+      // (and land, consistent) or AFTER it (and be skipped in persist).
+      partitionClaimants.set(key, writerToken);
+      let raw: string | null | typeof LOAD_TIMEOUT;
+      try {
+        raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
+          storage.getItem(key),
+          LOAD_TIMEOUT_MS,
+          LOAD_TIMEOUT,
+        );
+      } catch {
+        return 'error'; // adapter threw — no cache state observable
+      }
+      if (raw === LOAD_TIMEOUT) return 'timeout';
+      if (raw == null) return null;
+      return parseCacheFile(raw, deps.owner.userId) ?? 'corrupt';
+    });
 
   const guardWrites = (): RemoteRecipeStoreError | null => {
     if (!hydrated) {
@@ -419,6 +500,13 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
   const settleCache = async (mutate: () => void): Promise<void> => {
     mutate();
     await persist();
+  };
+
+  /** The write was definitively rejected — resolve the persisted intent. */
+  const dropIntent = async (serverId?: string): Promise<void> => {
+    if (serverId && pendingIntents.some((p) => p.serverId === serverId)) {
+      await settleCache(() => clearPending(serverId));
+    }
   };
 
   /**
@@ -525,6 +613,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       if (err.status === 409) {
         // RECIPE_CLIENTID_CONFLICT (or a 409 without a record) — apply
         // whatever the server carried; still a conflict, never an overwrite.
+        await dropIntent(intent.serverId);
         throw new RemoteRecipeStoreError(
           'conflict',
           'conflicting state on the server — local intent did not apply',
@@ -537,10 +626,15 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         throw new RemoteRecipeStoreError('gone', 'recipe was deleted on the server', [...cache]);
       }
       if (err.status === 422) {
+        await dropIntent(intent.serverId);
         throw new RemoteRecipeStoreError('invalid', `server rejected the record: ${err.code}`);
       }
-      if (!isUncertain(err)) throw err;
+      if (!isUncertain(err)) {
+        await dropIntent(intent.serverId);
+        throw err;
+      }
     } else if (!isUncertain(err)) {
+      await dropIntent(intent.serverId);
       throw err;
     }
 
@@ -609,18 +703,18 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         cache = file.recipes;
         sinceSeq = file.sinceSeq;
         pendingWatermark = file.pendingWatermark;
-        // Legacy files carry no field (§6: flag-only records still show
-        // the pendingSync block and can be discarded). Malformed entries
-        // are dropped — a retry must never fence on a missing baseRev
-        // or replay an update without its wire body.
-        pendingIntents = (file.pendingIntents ?? []).filter(
-          (p) =>
-            (p.kind === 'update' || p.kind === 'delete') &&
-            typeof p.serverId === 'string' &&
-            Number.isInteger(p.baseRev) &&
-            p.baseRev >= 0 &&
-            (p.kind !== 'update' || (p.fields != null && typeof p.fields === 'object')),
-        );
+        // Fully validated at parse (§4) — legacy files carry no field.
+        pendingIntents = file.pendingIntents ?? [];
+        // Conservative recovery: a persisted intent means a write may
+        // have dispatched before the process died — re-flag the record
+        // so the block + UI survive until a pull or the user resolves
+        // it. A pull observing newer state clears flag + intent.
+        if (pendingIntents.length > 0) {
+          const intentIds = new Set(pendingIntents.map((p) => p.serverId));
+          cache = cache.map((r) =>
+            intentIds.has(r.id) && r.pendingSync !== true ? { ...r, pendingSync: true } : r,
+          );
+        }
       }
       try {
         if (sinceSeq == null) await fullSync(live);
@@ -681,6 +775,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         const fields = mutableWireFields(recipe as OwnedRecipe);
         intent.contentHash = await recipeContentHash(fields);
         if (intent.kind === 'update') intent.fields = fields as Record<string, unknown>;
+        // Durable intent BEFORE dispatch — a crash mid-flight leaves it
+        // replayable; a persistence failure aborts before any traffic.
+        if (intent.kind === 'update') await persistIntent(intent);
         try {
           if (intent.kind === 'update') {
             const { recipe: doc } = await call((b) =>
@@ -733,6 +830,8 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
           serverId: id,
           baseRev: snapshotRev ?? existing.rev,
         };
+        // Durable intent BEFORE dispatch — same crash guarantee.
+        await persistIntent(intent);
         try {
           await call((b) => api.remove(b, id, intent.baseRev!));
           assertOwner();
@@ -771,6 +870,16 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       const run = queue.then(async () => {
         const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
         if (queueGuard) throw queueGuard;
+        // Re-validate the EXACT intent at dispatch: a discard or a
+        // superseding mark queued between enqueue and here removed or
+        // replaced it — abort with no-pending, ZERO network traffic.
+        const current = pendingIntents.find((p) => p.serverId === id);
+        if (current !== persisted) {
+          throw new RemoteRecipeStoreError(
+            'no-pending',
+            'the persisted intent was discarded or superseded',
+          );
+        }
         if (persisted.kind === 'delete') {
           const intent: SaveIntent = { kind: 'delete', serverId: id, baseRev: persisted.baseRev };
           try {
@@ -854,6 +963,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
             marked,
           );
         }
+        await dropIntent(intent.serverId);
         throw new RemoteRecipeStoreError(
           'conflict',
           'conflicting state on the server — delete did not apply',
@@ -864,8 +974,12 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         await settleCache(() => applyDeleted([intent.serverId!]));
         return; // desired state satisfied — tombstone is truth
       }
-      if (!isUncertain(err)) throw err;
+      if (!isUncertain(err)) {
+        await dropIntent(intent.serverId);
+        throw err;
+      }
     } else if (!isUncertain(err)) {
+      await dropIntent(intent.serverId);
       throw err;
     }
     // Uncertain — ONE bounded GET probe.
