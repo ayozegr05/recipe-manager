@@ -95,6 +95,20 @@ interface RecipesContextValue {
    * files not referenced by any remaining recipe are deleted.
    */
   removeLocalRecipe(id: string, baseRev?: number): Promise<void>;
+  /** True while a persisted unconfirmed write intent exists for the record. */
+  hasPendingWrite(id: string): boolean;
+  /**
+   * Re-dispatch the persisted uncertain write, fenced with its ORIGINAL
+   * baseRev — never rebased; a record that moved since conflicts honestly.
+   * Same binding guarantees as `saveLocalRecipe`/`removeLocalRecipe`.
+   */
+  retryPendingWrite(id: string): Promise<StoredRecipe | void>;
+  /**
+   * Drop the persisted intent and unblock the record — LOCAL only.
+   * Does NOT cancel anything server-side: a late commit may still land
+   * and surface on the next pull. The caller warns the user of this.
+   */
+  discardPendingWrite(id: string): Promise<void>;
 }
 
 const RecipesContext = createContext<RecipesContextValue | null>(null);
@@ -320,6 +334,69 @@ export function RecipesProvider({
     [commitBound, settleRejection],
   );
 
+  const hasPendingWrite = useCallback((id: string) => storeRef.current.hasPendingWrite(id), []);
+
+  const retryPendingWrite = useCallback(
+    async (id: string) => {
+      // Same binding rule as save/remove: capture the store first, then
+      // re-validate before ANY state or file mutation after the await —
+      // a retry settling under a dead owner commits nothing local.
+      const store = storeRef.current;
+      const before = boundRef.current.recipes.find((r) => r.id === id);
+      let saved: StoredRecipe | void;
+      try {
+        saved = await store.retryPendingWrite(id);
+      } catch (e) {
+        settleRejection(store, e);
+        throw e;
+      }
+      if (storeRef.current !== store) {
+        throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+      }
+      if (saved != null) {
+        const current = boundRef.current.recipes;
+        const exists = current.some((r) => r.id === saved!.id);
+        const next = exists
+          ? current.map((r) => (r.id === saved!.id ? saved! : r))
+          : [...current, saved!];
+        commitBound(ownerKeyRef.current, 'ready', next);
+      } else {
+        // The persisted intent was a delete — the commit just landed.
+        const next = boundRef.current.recipes.filter((r) => r.id !== id);
+        commitBound(ownerKeyRef.current, next.length > 0 ? 'ready' : 'empty', next);
+        const stillUsed = new Set(next.flatMap((r) => localPhotoFileNames(r)));
+        (before ? localPhotoFileNames(before) : []).forEach((fileName) => {
+          if (!stillUsed.has(fileName)) deletePhotoFile(fileName);
+        });
+      }
+      return saved;
+    },
+    [commitBound, settleRejection],
+  );
+
+  const discardPendingWrite = useCallback(
+    async (id: string) => {
+      const store = storeRef.current;
+      try {
+        await store.discardPendingWrite(id);
+      } catch (e) {
+        settleRejection(store, e);
+        throw e;
+      }
+      if (storeRef.current !== store) {
+        throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+      }
+      // LOCAL unblock only — the bound record stays exactly as last
+      // confirmed; a late server commit will surface on the next pull.
+      const current = boundRef.current.recipes;
+      if (current.some((r) => r.id === id && isSyncedRecipe(r) && r.pendingSync === true)) {
+        const next = current.map((r) => (r.id === id ? { ...r, pendingSync: undefined } : r));
+        commitBound(ownerKeyRef.current, 'ready', next);
+      }
+    },
+    [commitBound, settleRejection],
+  );
+
   const getRecipe = useCallback(
     (id: string | undefined): Recipe | undefined => {
       if (id == null) return undefined;
@@ -338,8 +415,22 @@ export function RecipesProvider({
       getRecipe,
       saveLocalRecipe,
       removeLocalRecipe,
+      hasPendingWrite,
+      retryPendingWrite,
+      discardPendingWrite,
     }),
-    [status, localRecipes, syncState, pendingCount, getRecipe, saveLocalRecipe, removeLocalRecipe],
+    [
+      status,
+      localRecipes,
+      syncState,
+      pendingCount,
+      getRecipe,
+      saveLocalRecipe,
+      removeLocalRecipe,
+      hasPendingWrite,
+      retryPendingWrite,
+      discardPendingWrite,
+    ],
   );
   return <RecipesContext.Provider value={value}>{children}</RecipesContext.Provider>;
 }

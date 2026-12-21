@@ -67,12 +67,32 @@ export interface RecipeStore {
    * then keep the recipe's photo files.
    */
   remove(id: string, baseRev?: number): Promise<void>;
+  /** True while a persisted unconfirmed write intent exists for the record. */
+  hasPendingWrite(id: string): boolean;
+  /**
+   * Re-dispatch the persisted uncertain write with its ORIGINAL baseRev —
+   * never rebased; a moved record conflicts honestly. Resolves on commit,
+   * rejects with the same guarantees as `save`/`remove` (or 'no-pending'
+   * when nothing is persisted for the record).
+   */
+  retryPendingWrite(id: string): Promise<StoredRecipe | void>;
+  /**
+   * Drop the persisted intent and unblock the record — LOCAL only.
+   * Does NOT cancel anything server-side: a late commit may still land
+   * and surface on the next pull.
+   */
+  discardPendingWrite(id: string): Promise<void>;
 }
 
 export class LocalRecipeStoreError extends Error {
   constructor(
     public readonly reason:
-      'not-hydrated' | 'write-failed' | 'write-uncertain' | 'writes-blocked' | 'invalid',
+      | 'not-hydrated'
+      | 'write-failed'
+      | 'write-uncertain'
+      | 'writes-blocked'
+      | 'no-pending'
+      | 'invalid',
     message: string,
   ) {
     super(message);
@@ -346,5 +366,11 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       );
       return run;
     },
+
+    // Local drafts never have uncertain remote writes — no recovery.
+    hasPendingWrite: () => false,
+    retryPendingWrite: () =>
+      Promise.reject(new LocalRecipeStoreError('no-pending', 'local store has no pending writes')),
+    discardPendingWrite: () => Promise.resolve(),
   };
 }

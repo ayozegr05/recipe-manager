@@ -796,3 +796,349 @@ describe('P1 — stale deletion fences on the CONFIRMED rev', () => {
     expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev + 1);
   });
 });
+
+describe('F1 — persisted pending-write intents + explicit recovery', () => {
+  /** A store whose updates fail with an unproven timeout. */
+  async function markUncertainPatch(
+    backend: FakeRecipesBackend,
+    storage: ReturnType<typeof memoryStorage>,
+    saved: SyncedRecipe,
+    failRef: { fail: boolean },
+    title = 'uncertain edit',
+  ) {
+    const api = backend.asApi({
+      update: async (b, id, body) => {
+        if (failRef.fail) throw new ApiTimeoutError(5_000);
+        return backend.update(b, id, body);
+      },
+    });
+    const s = makeStore(backend, storage, OWNER_A, { api });
+    await s.store.hydrate();
+    const err = await s.store.save({ ...saved, title }).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('write-uncertain');
+    return s;
+  }
+
+  it('PATCH that never landed — intent persisted; retry replays the ORIGINAL baseRev', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe; // rev 1
+
+    const failRef = { fail: true };
+    const s2 = await markUncertainPatch(backend, storage, saved, failRef);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(true);
+
+    // The intent (kind/id/baseRev/payload) and the flag hit the disk.
+    const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(file.pendingIntents).toHaveLength(1);
+    expect(file.pendingIntents[0]).toMatchObject({
+      kind: 'update',
+      serverId: saved.id,
+      baseRev: saved.rev,
+    });
+    expect(file.pendingIntents[0].fields.title).toBe('uncertain edit');
+    expect(file.recipes[0].pendingSync).toBe(true);
+
+    // The server never saw it — and the record stays write-blocked.
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev);
+    await expect(reasonOf(s2.store.save({ ...saved, title: 'x' }))).resolves.toBe('writes-blocked');
+
+    // Retry — the persisted payload lands at exactly baseRev+1.
+    failRef.fail = false;
+    const retried = (await s2.store.retryPendingWrite(saved.id)) as SyncedRecipe;
+    expect(retried.id).toBe(saved.id);
+    expect(retried.rev).toBe(saved.rev + 1);
+    expect(retried.title).toBe('uncertain edit');
+    expect(retried.pendingSync).toBeUndefined();
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+
+    const after = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(after.recipes[0].pendingSync).toBeUndefined();
+    expect(after.pendingIntents ?? []).toHaveLength(0);
+    // And the record accepts writes again.
+    await s2.store.save({ ...retried, title: 'after recovery' });
+  });
+
+  it('PATCH landing late before the retry — conflict applies the observed desired state', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    const failRef = { fail: true };
+    const s2 = await markUncertainPatch(backend, storage, saved, failRef);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(true);
+
+    // The write commits AFTER the probe marked it unconfirmed —
+    // "not landed yet" was true, "never landed" was not.
+    await backend.update('', saved.id, updateBody(saved, { title: 'uncertain edit' }));
+
+    // Retrying with the ORIGINAL baseRev now fences against the landed
+    // rev → honest conflict carrying the observed server record.
+    const err = await s2.store.retryPendingWrite(saved.id).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('conflict');
+    expect(err!.recipe?.title).toBe('uncertain edit');
+    expect(err!.recipe?.rev).toBe(saved.rev + 1);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+  });
+
+  it('a remote change before the retry — retry fences the original baseRev, never rebases', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    const failRef = { fail: true };
+    const s2 = await markUncertainPatch(backend, storage, saved, failRef);
+
+    // Another device moves the record before the user retries.
+    await backend.update('', saved.id, updateBody(saved, { title: 'moved elsewhere' }));
+
+    const err = await s2.store.retryPendingWrite(saved.id).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('conflict');
+    expect(err!.recipe?.title).toBe('moved elsewhere');
+    // The newer server rev was NOT overwritten by the replayed write.
+    expect(backend.docs.get(saved.id)!.title).toBe('moved elsewhere');
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev + 1);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+  });
+
+  it('app restart with a persisted intent — the intent survives hydrate; retry still works', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    const failRef = { fail: true };
+    await markUncertainPatch(backend, storage, saved, failRef);
+
+    // Fresh store over the same partition — a delta pull at equal rev
+    // keeps the flag, and the persisted intent loads with it.
+    const s3 = makeStore(backend, storage, OWNER_A);
+    const r = await s3.store.hydrate();
+    expect((r.recipes[0]! as SyncedRecipe).pendingSync).toBe(true);
+    expect(s3.store.hasPendingWrite(saved.id)).toBe(true);
+    await expect(reasonOf(s3.store.save({ ...saved, title: 'x' }))).resolves.toBe('writes-blocked');
+
+    const retried = (await s3.store.retryPendingWrite(saved.id)) as SyncedRecipe;
+    expect(retried.title).toBe('uncertain edit');
+    expect(retried.rev).toBe(saved.rev + 1);
+    expect(s3.store.hasPendingWrite(saved.id)).toBe(false);
+  });
+
+  it('owner switch mid-retry — stale-owner; the intent survives for the rightful owner', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    const failRef = { fail: true };
+    await markUncertainPatch(backend, storage, saved, failRef);
+
+    // Gate the replayed PATCH; flip the owner while it is in flight.
+    const lane = gate<void>();
+    const gated = backend.asApi({
+      update: async (b, id, body) => {
+        await lane.promise;
+        return backend.update(b, id, body);
+      },
+    });
+    const seam = ownerSeam(OWNER_A);
+    const s3 = createRemoteRecipeStore({
+      api: gated,
+      authedRequest: (run) => seam.authedRequest(run),
+      isOwner: seam.isOwner,
+      owner: OWNER_A,
+      storage,
+    });
+    await s3.hydrate();
+    expect(s3.hasPendingWrite(saved.id)).toBe(true);
+
+    const retry = s3.retryPendingWrite(saved.id);
+    await new Promise((r) => setImmediate(r)); // retry reached the gated PATCH
+    seam.flip(); // logout / account switch while it is in flight
+    lane.resolve(); // the PATCH DOES land server-side (late commit)
+
+    await expect(reasonOf(retry)).resolves.toBe('stale-owner');
+    // The intent was NOT cleared for a dead owner.
+    expect(
+      JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!).pendingIntents,
+    ).toHaveLength(1);
+
+    // Re-login as the SAME owner: the pull observes the landed rev,
+    // clears flag + intent — the write resolved itself.
+    const s4 = makeStore(backend, storage, OWNER_A);
+
+    const r4 = await s4.store.hydrate();
+    const rec = r4.recipes.find((x) => x.id === saved.id)! as SyncedRecipe;
+    expect(rec.rev).toBe(saved.rev + 1);
+    expect(rec.title).toBe('uncertain edit');
+    expect(rec.pendingSync).toBeUndefined();
+    expect(s4.store.hasPendingWrite(saved.id)).toBe(false);
+  });
+
+  it('uncertain DELETE retried after a later rev — conflict; the newer rev is NOT deleted', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('doomed'))) as SyncedRecipe;
+
+    const api = backend.asApi({
+      remove: async () => {
+        throw new ApiTimeoutError(5_000);
+      },
+    });
+    const s2 = makeStore(backend, storage, OWNER_A, { api });
+    await s2.store.hydrate();
+    const err = await s2.store.remove(saved.id, saved.rev).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(err!.reason).toBe('write-uncertain');
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(true);
+    const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(file.pendingIntents[0]).toMatchObject({ kind: 'delete', baseRev: saved.rev });
+
+    // Another device edits the record BEFORE the user retries the delete.
+    await backend.update('', saved.id, updateBody(saved, { title: 'keep me' }));
+
+    // The retried delete fences on the ORIGINAL confirmed rev — a rev-1
+    // delete must never destroy rev-2 state.
+    const derr = await s2.store.retryPendingWrite(saved.id).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(derr!.reason).toBe('conflict');
+    expect(backend.docs.get(saved.id)!.title).toBe('keep me');
+    expect(backend.docs.get(saved.id)!.rev).toBe(saved.rev + 1);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+  });
+
+  it('uncertain DELETE retried on an unchanged record — the tombstone lands', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('doomed'))) as SyncedRecipe;
+    const keep = (await store.save(makeLocalRecipe('keep'))) as SyncedRecipe;
+
+    let fail = true;
+    const api = backend.asApi({
+      remove: async (b, id, rev) => {
+        if (fail) throw new ApiTimeoutError(5_000);
+        return backend.remove(b, id, rev);
+      },
+    });
+    const s2 = makeStore(backend, storage, OWNER_A, { api });
+    await s2.store.hydrate();
+    await s2.store.remove(saved.id, saved.rev).then(
+      () => null,
+      (e) => e as RemoteRecipeStoreError,
+    );
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(true);
+
+    fail = false;
+    await s2.store.retryPendingWrite(saved.id); // resolves void — delete intent
+    await expect(backend.get('', saved.id)).rejects.toMatchObject({ status: 410 });
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+    // The tombstone did NOT take unrelated records with it.
+    expect(backend.docs.get(keep.id)).toBeDefined();
+  });
+
+  it('legacy flag-only record — no intent: retry reports no-pending; discard unblocks locally', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const doc = backend.serverCreate(wireOf(makeLocalRecipe('legacy')));
+    storage.map.set(
+      remoteCacheKey(OWNER_A.userId),
+      JSON.stringify({
+        version: 1,
+        ownerId: OWNER_A.userId,
+        sinceSeq: backend.seq,
+        pendingWatermark: null,
+        recipes: [
+          {
+            id: doc.id,
+            clientId: doc.clientId,
+            rev: doc.rev,
+            title: doc.title,
+            categoryId: doc.categoryId,
+            prepMinutes: doc.prepMinutes,
+            minutes: doc.minutes,
+            difficulty: doc.difficulty,
+            servings: doc.servings,
+            photos: [],
+            favorite: false,
+            tags: [],
+            ingredients: doc.ingredients,
+            steps: doc.steps,
+            createdAt: doc.createdAt,
+            updatedAt: doc.updatedAt,
+            pendingSync: true, // pre-fix flag — no persisted intent
+          },
+        ],
+      }),
+    );
+
+    const { store } = makeStore(backend, storage, OWNER_A);
+    const r = await store.hydrate();
+    const rec = r.recipes[0]! as SyncedRecipe;
+    expect(rec.pendingSync).toBe(true); // flag survives at equal rev
+    expect(store.hasPendingWrite(rec.id)).toBe(false); // nothing persisted to replay
+
+    // Retry is impossible — there is no payload; the store says so.
+    await expect(reasonOf(store.retryPendingWrite(rec.id))).resolves.toBe('no-pending');
+    // The record stays write-blocked until discarded (or a pull moves it).
+    await expect(reasonOf(store.save({ ...rec, title: 'x' }))).resolves.toBe('writes-blocked');
+
+    const callsBefore = { ...backend.calls };
+    await store.discardPendingWrite(rec.id);
+    // LOCAL unblock only — zero remote requests were issued.
+    expect(backend.calls.update).toBe(callsBefore.update);
+    expect(backend.calls.remove).toBe(callsBefore.remove);
+
+    const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(file.recipes[0].pendingSync).toBeUndefined();
+    await store.save({ ...rec, title: 'unblocked' }); // writable again
+  });
+
+  it('discard drops the intent without cancelling anything server-side', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const { store } = makeStore(backend, storage, OWNER_A);
+    await store.hydrate();
+    const saved = (await store.save(makeLocalRecipe('orig'))) as SyncedRecipe;
+
+    const failRef = { fail: true };
+    const s2 = await markUncertainPatch(backend, storage, saved, failRef);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(true);
+
+    failRef.fail = false;
+    await s2.store.discardPendingWrite(saved.id);
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+    // Nothing was sent — discard never touches the server.
+    expect(backend.docs.get(saved.id)!.title).toBe('orig');
+    const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
+    expect(file.pendingIntents ?? []).toHaveLength(0);
+    expect(file.recipes[0].pendingSync).toBeUndefined();
+    // The record is writable again — and if the dropped write DID land
+    // late, the next pull would surface it (documented risk).
+    await s2.store.save({ ...saved, title: 'fresh edit' });
+  });
+});

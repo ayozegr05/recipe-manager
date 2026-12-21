@@ -9,6 +9,12 @@ import { createRemoteRecipeStore } from '@/features/recipes/lib/remote-recipe-st
 import { FakeRecipesBackend, memoryStorage } from '@/test-utils/fake-recipes-backend';
 import RecipeDetailScreen from '../[id]';
 
+const noPendingWrites = {
+  hasPendingWrite: () => false,
+  retryPendingWrite: () => Promise.reject(new Error('no pending write')),
+  discardPendingWrite: () => Promise.resolve(),
+};
+
 // expo-router — navigation is asserted through mocks.
 const mockPush = jest.fn();
 const mockReplace = jest.fn();
@@ -175,6 +181,7 @@ describe('RecipeDetailScreen — delete flow', () => {
     // jest.spyOn + restore on the AsyncStorage mock is broken in Jest 30
     // (leaves setItem without an impl) — inject a fake store instead.
     const flaky = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'ready' as const, recipes: [storedRecipe()] }),
       save: jest.fn(async (r: LocalRecipe) => r),
       remove: jest.fn().mockRejectedValueOnce(new Error('io')).mockResolvedValue(undefined),
@@ -197,6 +204,7 @@ describe('RecipeDetailScreen — delete flow', () => {
     await seed([storedRecipe()]);
     let resolveRemove!: () => void;
     const hanging = {
+      ...noPendingWrites,
       hydrate: async () => ({
         status: 'ready' as const,
         recipes: [storedRecipe()],

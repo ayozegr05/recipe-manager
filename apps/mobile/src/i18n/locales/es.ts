@@ -95,6 +95,17 @@ export const es: Messages = {
   'recipeDetail.deleteTitle': '¿Eliminar esta receta?',
   'recipeDetail.deleteBody': 'La receta se eliminará de forma permanente. No se puede deshacer.',
   'recipeDetail.deleteError': 'No se pudo eliminar la receta — inténtalo de nuevo.',
+  'recipeDetail.pending.title': 'Un cambio anterior no se pudo confirmar',
+  'recipeDetail.pending.body':
+    'La última edición o eliminación de esta receta quedó sin verificar. Puedes reintentarla con la revisión original o descartarla.',
+  'recipeDetail.pending.noIntent':
+    'El cambio pendiente no quedó guardado en este dispositivo, así que no puede reintentarse. Puedes descartar el bloqueo o esperar a la próxima sincronización.',
+  'recipeDetail.pending.retry': 'Reintentar',
+  'recipeDetail.pending.retrying': 'Reintentando…',
+  'recipeDetail.pending.discard': 'Descartar',
+  'recipeDetail.pending.discardWarning':
+    'Descartar solo desbloquea esta receta en este dispositivo — no cancela nada en el servidor. Si el cambio llegó a aplicarse, aparecerá en la próxima sincronización.',
+  'recipeDetail.pending.discardConfirm': 'Descartar de todos modos',
 
   'add.create': 'Crear manualmente',
   'add.importLink': 'Importar desde un enlace',
@@ -110,7 +121,7 @@ export const es: Messages = {
   'recipeEditor.saving': 'Guardando…',
   'recipeEditor.saved': 'Receta guardada',
   'recipeEditor.saveBlocked':
-    'No se pudo verificar el guardado anterior. Reinicia la app para recuperar el estado — tu receta y tus fotos están a salvo.',
+    'No se pudo verificar el guardado anterior. Tus cambios siguen en este formulario mientras la app siga abierta — si la cierras o la reinicias, podrían perderse.',
   'recipeEditor.saveError':
     'No se pudo guardar la receta. Tus cambios se conservan — inténtalo de nuevo.',
   'recipeEditor.stepCount': 'Paso %{current} de %{total}',

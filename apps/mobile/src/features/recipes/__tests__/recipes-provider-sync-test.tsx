@@ -24,6 +24,12 @@ import type { FavoritesRecipesSeam } from '../lib/FavoritesProvider';
 import type { RecipesApi } from '../lib/sync-client';
 import { FakeRecipesBackend, memoryStorage } from '@/test-utils/fake-recipes-backend';
 
+const noPendingWrites = {
+  hasPendingWrite: () => false,
+  retryPendingWrite: () => Promise.reject(new Error('no pending write')),
+  discardPendingWrite: () => Promise.resolve(),
+};
+
 // In-memory photo dir — recipeCoverSource builds real File URIs and
 // deletePhotoFile/cleanupOrphanPhotos mutate `mockFiles` observably.
 const mockFiles = new Map<string, string>();
@@ -284,6 +290,7 @@ describe('E4C.10 — store resolution seam proves per-owner binding', () => {
     const factory = (owner: RemoteOwner | null): RecipeStore => {
       seen.push(owner);
       return {
+        ...noPendingWrites,
         hydrate: async () => ({ status: 'ready' as const, recipes: [] }),
         save: async (r: StoredRecipe) => r,
         remove: async () => {},
@@ -306,6 +313,7 @@ describe('E4C.11 — gen rotation rebuilds the store (same user re-login)', () =
       const rec = { owner, hydrations: 0 };
       built.push(rec);
       return {
+        ...noPendingWrites,
         hydrate: async () => {
           rec.hydrations += 1;
           return { status: 'ready' as const, recipes: [] };
@@ -358,6 +366,7 @@ describe('P1 — owner switch while a write is in flight', () => {
     ops: Partial<Pick<RecipeStore, 'save' | 'remove'>> = {},
   ): RecipeStore {
     return {
+      ...noPendingWrites,
       hydrate: async () => ({
         status: (recipes.length > 0 ? 'ready' : 'empty') as 'ready' | 'empty',
         recipes,
@@ -434,6 +443,7 @@ describe('P1 — render-time owner isolation (before effects run)', () => {
 
   function fakeStore(recipes: StoredRecipe[]): RecipeStore {
     return {
+      ...noPendingWrites,
       hydrate: async () => ({
         status: (recipes.length > 0 ? 'ready' : 'empty') as 'ready' | 'empty',
         recipes,
@@ -529,6 +539,7 @@ describe('P2 — store-applied error state reaches consumers', () => {
       moved,
     );
     const storeA: RecipeStore = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'ready' as const, recipes: [recA] }),
       save: async () => {
         throw conflict;
@@ -566,11 +577,13 @@ describe('P2 — store-applied error state reaches consumers', () => {
     );
     const saveGate = gateFor<StoredRecipe>();
     const storeA: RecipeStore = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'ready' as const, recipes: [recA] }),
       save: () => saveGate.promise,
       remove: async () => {},
     };
     const storeB: RecipeStore = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: async (r) => r,
       remove: async () => {},
@@ -605,6 +618,7 @@ describe('P2 — store-applied error state reaches consumers', () => {
       pending,
     );
     const storeA: RecipeStore = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'ready' as const, recipes: [recA] }),
       save: async () => {
         throw uncertain;
