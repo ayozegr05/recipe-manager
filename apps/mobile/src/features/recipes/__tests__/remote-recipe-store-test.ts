@@ -1272,7 +1272,7 @@ describe('R5 — durable intents, stale generations, retry revalidation', () => 
     expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
   });
 
-  it('a stale generation never overwrites the partition after same-user re-login', async () => {
+  it('a skipped intent-persist is NOT durable — stale generation aborts before dispatch', async () => {
     const storage = memoryStorage();
     const backend = new FakeRecipesBackend();
     const s1 = makeStore(backend, storage, OWNER_A);
@@ -1283,13 +1283,16 @@ describe('R5 — durable intents, stale generations, retry revalidation', () => 
     const s2 = makeStore(backend, storage, OWNER_A);
     await s2.store.hydrate();
 
-    // The OLD generation still has a live seam in this scenario — but
-    // its storage ops must not reach the claimed partition.
-    await s1.store.save({ ...saved, title: 'stale gen write' });
-    // The server DID commit it (dispatch is the owner seam's domain)...
-    expect(backend.docs.get(saved.id)!.title).toBe('stale gen write');
-    // ...but the partition file keeps ONLY the claimant's last write —
-    // the stale generation's intent AND cache never clobbered it.
+    // The OLD generation still has a live seam — but its intent cannot
+    // be made durable, so the write aborts BEFORE any network traffic.
+    const updatesBefore = backend.calls.update;
+    await expect(reasonOf(s1.store.save({ ...saved, title: 'stale gen write' }))).resolves.toBe(
+      'stale-owner',
+    );
+    expect(backend.calls.update).toBe(updatesBefore); // ZERO dispatch
+    // Rolled back in memory AND never written — the claimant's file
+    // carries no trace of the stale generation.
+    expect(s1.store.hasPendingWrite(saved.id)).toBe(false);
     const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
     expect(file.recipes[0].title).toBe('orig');
     expect(file.recipes[0].rev).toBe(saved.rev);
@@ -1328,13 +1331,16 @@ describe('R5 — durable intents, stale generations, retry revalidation', () => 
     await new Promise((r) => setImmediate(r));
     getLane.resolve();
     await s2h;
-    await s1save;
+    // s1's intent-persist ran AFTER the claim → skipped → the write
+    // aborted as stale-owner instead of dispatching unrecoverably.
+    await expect(reasonOf(s1save)).resolves.toBe('stale-owner');
 
     // Whatever order the writes executed, the file carries NO trace of
     // the stale generation's in-flight intent.
     const file = JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!);
     expect(file.pendingIntents ?? []).toHaveLength(0);
     expect(file.recipes[0].pendingSync).toBeUndefined();
+    expect(file.recipes[0].title).toBe('orig');
   });
 
   it('discard queued before the retry — zero PATCH/DELETE traffic, no-pending', async () => {
@@ -1482,5 +1488,37 @@ describe('R5 — durable intents, stale generations, retry revalidation', () => 
     // B's partition file — fresh, no bleed of A's intents.
     const bFile = JSON.parse(storage.map.get(remoteCacheKey(OWNER_B.userId))!);
     expect(bFile.pendingIntents ?? []).toHaveLength(0);
+  });
+  it('stale synced draft after the id left the cache — rejected before an orphan intent persists', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const s1 = makeStore(backend, storage, OWNER_A);
+    await s1.store.hydrate();
+    const saved = (await s1.store.save(makeLocalRecipe('victim'))) as SyncedRecipe;
+
+    // The record is tombstoned server-side and a fresh hydrate applies
+    // it — the id is now GONE from the confirmed cache and the file.
+    await backend.remove('', saved.id, saved.rev);
+    const s2 = makeStore(backend, storage, OWNER_A);
+    const r2 = await s2.store.hydrate();
+    expect(r2.recipes.find((r) => r.id === saved.id)).toBeUndefined();
+
+    // A stale draft built from the old synced snapshot must be refused
+    // BEFORE persistIntent: an intent for a record absent from the file
+    // would fail the association check on the next hydrate and corrupt
+    // the entire cache.
+    const updatesBefore = backend.calls.update;
+    await expect(reasonOf(s2.store.save({ ...saved, title: 'stale draft' }))).resolves.toBe('gone');
+    expect(backend.calls.update).toBe(updatesBefore); // no dispatch either
+    expect(s2.store.hasPendingWrite(saved.id)).toBe(false);
+    expect(
+      JSON.parse(storage.map.get(remoteCacheKey(OWNER_A.userId))!).pendingIntents ?? [],
+    ).toHaveLength(0);
+
+    // The file stays valid — a fresh store hydrates cleanly.
+    const s3 = makeStore(backend, storage, OWNER_A);
+    const r3 = await s3.store.hydrate();
+    expect(r3.status).toBe('empty');
+    await s3.store.save(makeLocalRecipe('fresh')); // writes work
   });
 });

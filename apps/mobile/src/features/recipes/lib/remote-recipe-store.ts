@@ -280,12 +280,16 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     return r;
   };
 
-  const persist = async (): Promise<void> => {
-    await withPartitionLock(async () => {
-      // A stale generation NEVER writes — its in-flight persist may
-      // complete after a same-user re-login claimed the partition, but
-      // it is skipped here, preserving the freshest persisted intents.
-      if (partitionClaimants.get(key) !== writerToken) return;
+  /**
+   * Returns whether the write actually reached storage. A stale
+   * generation NEVER writes — its in-flight persist may complete after
+   * a same-user re-login claimed the partition, but it is skipped here,
+   * preserving the freshest persisted intents. `persistIntent` relies
+   * on the result: a skipped persist must never count as durable.
+   */
+  const persist = async (): Promise<boolean> =>
+    withPartitionLock(async () => {
+      if (partitionClaimants.get(key) !== writerToken) return false;
       await storage.setItem(
         key,
         JSON.stringify({
@@ -297,8 +301,8 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
           pendingIntents,
         } satisfies RemoteCacheFile),
       );
+      return true;
     });
-  };
 
   /**
    * Flag + persist an uncertain intent — the record stays write-blocked
@@ -348,11 +352,19 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       markedAt: Date.now(),
     };
     pendingIntents = pendingIntents.filter((p) => p.serverId !== entry.serverId).concat([entry]);
+    let written: boolean;
     try {
-      await persist();
+      written = await persist();
     } catch (e) {
       pendingIntents = pendingIntents.filter((p) => p !== entry);
       throw e;
+    }
+    if (!written) {
+      // A newer generation claimed the partition — a skipped persist
+      // means the intent is NOT durable, so the dispatch must not run:
+      // there would be nothing to recover it from on a crash.
+      pendingIntents = pendingIntents.filter((p) => p !== entry);
+      throw staleOwnerError();
     }
   };
 
@@ -752,6 +764,17 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         if (existing) {
           const blocked = recordBlocked(existing);
           if (blocked) throw blocked;
+        }
+        if (isSyncedRecipe(recipe) && !existing) {
+          // A stale synced draft whose id left the confirmed cache
+          // (tombstoned/foreign) — refuse BEFORE persisting an intent:
+          // an intent for a record absent from the file would fail the
+          // association check on next hydrate and corrupt the cache.
+          throw new RemoteRecipeStoreError(
+            'gone',
+            'recipe is no longer in the confirmed collection',
+            [...cache],
+          );
         }
         const intent: SaveIntent = { kind: 'create' };
         if (isSyncedRecipe(recipe)) {
