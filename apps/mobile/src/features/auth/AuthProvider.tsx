@@ -125,3 +125,12 @@ export function useAuth(): AuthContextValue {
   if (!ctx) throw new Error('useAuth must be used within <AuthProvider>');
   return ctx;
 }
+
+/**
+ * Non-throwing variant — returns null when no AuthProvider is mounted.
+ * Used by downstream providers that must degrade to guest semantics in
+ * test trees without a full auth stack.
+ */
+export function useAuthOptional(): AuthContextValue | null {
+  return useContext(AuthContext);
+}

@@ -1,6 +1,11 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { withTimeout } from '@/lib/withTimeout';
-import { explainStoredRecipe, validateStoredRecipe, type LocalRecipe } from '../data/local-recipe';
+import {
+  explainStoredRecipe,
+  validateStoredRecipe,
+  type LocalRecipe,
+  type OwnedRecipe,
+} from '../data/local-recipe';
 
 /**
  * PROVISIONAL local recipe storage — Phase 2D's offline stand-in for the
@@ -36,29 +41,58 @@ export const LOCAL_RECIPES_STORAGE_KEY = '@recipe-manager/local-recipes/v1';
 export const STORAGE_VERSION = 1;
 const LOAD_TIMEOUT_MS = 2_000;
 
+/** A record any RecipeStore may hold — local drafts or synced server records. */
+export type StoredRecipe = OwnedRecipe;
+
 /** What hydrate() found — callers decide whether writes are allowed. */
 export type HydrationResult =
-  | { status: 'empty'; recipes: LocalRecipe[] }
-  | { status: 'ready'; recipes: LocalRecipe[] }
-  | { status: 'timeout' | 'corrupt' | 'error'; recipes: [] };
+  | { status: 'empty'; recipes: StoredRecipe[] }
+  | { status: 'ready'; recipes: StoredRecipe[] }
+  /** 'error' may serve the last confirmed cache (remote sync failure). */
+  | { status: 'error'; recipes: StoredRecipe[] }
+  | { status: 'timeout' | 'corrupt'; recipes: [] };
 
 export interface RecipeStore {
   hydrate(): Promise<HydrationResult>;
   /** Create or update one recipe. Returns the persisted record. */
-  save(recipe: LocalRecipe): Promise<LocalRecipe>;
+  save(recipe: StoredRecipe): Promise<StoredRecipe>;
   /**
-   * Delete one recipe. Resolves once the write is confirmed (a missing
-   * id is a no-op); rejects with the same guarantees as `save`,
-   * including 'write-uncertain' when the outcome cannot be proven —
-   * callers must then keep the recipe's photo files.
+   * Delete one recipe. `baseRev` is the revision the caller CONFIRMED
+   * deleting — a synced store fences the DELETE with exactly that rev
+   * (a queued write landing first must conflict, never silently rebase
+   * onto a newer rev). Ignored by the local store, which has no revs.
+   * Resolves once the write is confirmed (a missing id is a no-op);
+   * rejects with the same guarantees as `save`, including
+   * 'write-uncertain' when the outcome cannot be proven — callers must
+   * then keep the recipe's photo files.
    */
-  remove(id: string): Promise<void>;
+  remove(id: string, baseRev?: number): Promise<void>;
+  /** True while a persisted unconfirmed write intent exists for the record. */
+  hasPendingWrite(id: string): boolean;
+  /**
+   * Re-dispatch the persisted uncertain write with its ORIGINAL baseRev —
+   * never rebased; a moved record conflicts honestly. Resolves on commit,
+   * rejects with the same guarantees as `save`/`remove` (or 'no-pending'
+   * when nothing is persisted for the record).
+   */
+  retryPendingWrite(id: string): Promise<StoredRecipe | void>;
+  /**
+   * Drop the persisted intent and unblock the record — LOCAL only.
+   * Does NOT cancel anything server-side: a late commit may still land
+   * and surface on the next pull.
+   */
+  discardPendingWrite(id: string): Promise<void>;
 }
 
 export class LocalRecipeStoreError extends Error {
   constructor(
     public readonly reason:
-      'not-hydrated' | 'write-failed' | 'write-uncertain' | 'writes-blocked' | 'invalid',
+      | 'not-hydrated'
+      | 'write-failed'
+      | 'write-uncertain'
+      | 'writes-blocked'
+      | 'no-pending'
+      | 'invalid',
     message: string,
   ) {
     super(message);
@@ -289,13 +323,21 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         const queueGuard = guardWrites();
         if (queueGuard) throw queueGuard;
         const index = cache.findIndex((r) => r.id === recipe.id);
+        // localRev is the store-managed local fencing token (Phase 4D
+        // compare-and-delete): bumped on EVERY persisted save, seeded at
+        // 1 on first write; the form never sets it.
+        const saved: LocalRecipe = {
+          ...(recipe as LocalRecipe),
+          localRev: (index >= 0 ? (cache[index]!.localRev ?? 0) : 0) + 1,
+        };
         // Candidate snapshot: the committed cache is replaced only AFTER
         // persistence succeeds, so a failed write can never contaminate
         // the base of later saves.
         const candidate =
-          index === -1 ? [...cache, recipe] : cache.map((r) => (r.id === recipe.id ? recipe : r));
+          index === -1 ? [...cache, saved] : cache.map((r) => (r.id === saved.id ? saved : r));
         await persistCandidate(candidate);
         cache = candidate;
+        return saved;
       });
       // Keep the queue alive after failures: swallow for the chain,
       // surface the real error to this caller only.
@@ -303,7 +345,7 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         () => undefined,
         () => undefined,
       );
-      return run.then(() => recipe);
+      return run;
     },
 
     remove(id) {
@@ -324,5 +366,11 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       );
       return run;
     },
+
+    // Local drafts never have uncertain remote writes — no recovery.
+    hasPendingWrite: () => false,
+    retryPendingWrite: () =>
+      Promise.reject(new LocalRecipeStoreError('no-pending', 'local store has no pending writes')),
+    discardPendingWrite: () => Promise.resolve(),
   };
 }

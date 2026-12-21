@@ -13,6 +13,12 @@ import {
 import { RecipesProvider, isLocalRecipe, useRecipes } from '../lib/RecipesProvider';
 import { draftToRecipe, emptyDraft } from '../lib/recipe-draft';
 
+const noPendingWrites = {
+  hasPendingWrite: () => false,
+  retryPendingWrite: () => Promise.reject(new Error('no pending write')),
+  discardPendingWrite: () => Promise.resolve(),
+};
+
 // In-memory photo dir — exercises the real cleanupOrphanPhotos flow.
 const mockFiles = new Map<string, string>();
 jest.mock('expo-file-system', () => {
@@ -215,6 +221,7 @@ describe('RecipesProvider', () => {
     // jest.spyOn + restore on the AsyncStorage mock is broken in Jest 30
     // (leaves setItem without an impl) — inject a fake store instead.
     const store: RecipeStore = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'ready', recipes: [one] }),
       save: jest.fn(async (r: LocalRecipe) => r),
       remove: jest.fn(async () => {
@@ -251,6 +258,7 @@ describe('RecipesProvider', () => {
     // jest.spyOn + mockRestore on the AsyncStorage mock leaks — inject a
     // fake store instead; the provider's photo cleanup runs for real.
     const store: RecipeStore = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'ready', recipes: [a, b] }),
       save: jest.fn(async (r: LocalRecipe) => r),
       remove: jest.fn(async () => {}),
@@ -311,6 +319,7 @@ describe('RecipesProvider', () => {
       coverPhotoId: 'p3',
     };
     const store: RecipeStore = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'ready', recipes: [a, b] }),
       save: jest.fn(async (r: LocalRecipe) => r),
       remove: jest.fn(async () => {}),
@@ -339,6 +348,7 @@ describe('RecipesProvider', () => {
       coverPhotoId: 'p',
     };
     const store: RecipeStore = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'ready', recipes: [a] }),
       save: jest.fn(async (r: LocalRecipe) => r),
       remove: jest.fn(async () => {

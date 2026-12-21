@@ -24,6 +24,8 @@ export class ApiError extends Error {
     readonly code: string,
     /** Parsed `Retry-After` seconds when the server sent one (429/503). */
     readonly retryAfterSec?: number,
+    /** The COMPLETE envelope's `details` object — e.g. the current record a 409 carries. */
+    readonly details?: Record<string, unknown>,
   ) {
     super(`HTTP ${status} ${code}`);
   }
@@ -118,11 +120,13 @@ export interface ResponseSchema<T> {
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
-/** Returns the envelope code ONLY for the COMPLETE `{error:{code,message,details}}` shape. */
-function strictEnvelopeCode(json: unknown): string | null {
+/** Returns `{code, details}` ONLY for the COMPLETE `{error:{code,message,details}}` shape. */
+function strictEnvelope(json: unknown): { code: string; details: Record<string, unknown> } | null {
   if (!isRecord(json) || !isRecord(json.error)) return null;
   const { code, message, details } = json.error;
-  return typeof code === 'string' && typeof message === 'string' && isRecord(details) ? code : null;
+  return typeof code === 'string' && typeof message === 'string' && isRecord(details)
+    ? { code, details }
+    : null;
 }
 
 export interface SendRequest<T> {
@@ -220,8 +224,13 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
         }
 
         let code = 'UNPARSEABLE_ERROR';
+        let details: Record<string, unknown> | undefined;
         try {
-          code = strictEnvelopeCode(JSON.parse(text)) ?? code;
+          const env = strictEnvelope(JSON.parse(text));
+          if (env) {
+            code = env.code;
+            details = env.details;
+          }
         } catch {
           /* keep UNPARSEABLE_ERROR */
         }
@@ -230,6 +239,7 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
           res.status,
           code,
           Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined,
+          details,
         );
       } finally {
         clearTimeout(timer);

@@ -99,6 +99,17 @@ export const en = {
   'recipeDetail.deleteBody':
     'The recipe will be permanently removed. This action cannot be undone.',
   'recipeDetail.deleteError': 'The recipe could not be deleted — try again.',
+  'recipeDetail.pending.title': 'A previous change could not be confirmed',
+  'recipeDetail.pending.body':
+    'The last edit or delete of this recipe was left unverified. You can retry it with the original revision or discard it.',
+  'recipeDetail.pending.noIntent':
+    'The pending change was not persisted on this device, so it cannot be retried. You can discard the block or wait for the next sync.',
+  'recipeDetail.pending.retry': 'Retry',
+  'recipeDetail.pending.retrying': 'Retrying…',
+  'recipeDetail.pending.discard': 'Discard',
+  'recipeDetail.pending.discardWarning':
+    'Discarding only unblocks this recipe on this device — it cancels nothing on the server. If the change did land, it will appear on the next sync.',
+  'recipeDetail.pending.discardConfirm': 'Discard anyway',
 
   'add.create': 'Create manually',
   'add.importLink': 'Import from a link',
@@ -115,7 +126,7 @@ export const en = {
   'recipeEditor.saved': 'Recipe saved',
   'recipeEditor.saveError': 'The recipe could not be saved. Your changes are kept — try again.',
   'recipeEditor.saveBlocked':
-    'The previous save could not be verified. Restart the app to recover safely — your recipe and photos are kept.',
+    'The previous save could not be verified. Your changes stay in this form while the app remains open — closing or restarting it may lose them.',
   'recipeEditor.stepCount': 'Step %{current} of %{total}',
   'recipeEditor.step.general': 'General',
   'recipeEditor.step.ingredients': 'Ingredients',

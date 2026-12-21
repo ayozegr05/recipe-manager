@@ -7,7 +7,7 @@ import {
   useState,
   type PropsWithChildren,
 } from 'react';
-import type { LocalRecipe } from '../data/local-recipe';
+import type { OwnedRecipe } from '../data/local-recipe';
 import { draftFromRecipe, emptyDraft, type RecipeDraft } from './recipe-draft';
 
 /**
@@ -20,9 +20,9 @@ import { draftFromRecipe, emptyDraft, type RecipeDraft } from './recipe-draft';
 interface DraftContextValue {
   draft: RecipeDraft | null;
   /** The persisted recipe being edited — for dirty-check + file refs. */
-  sourceRecipe: LocalRecipe | null;
+  sourceRecipe: OwnedRecipe | null;
   startNewDraft(): void;
-  startEditDraft(recipe: LocalRecipe): void;
+  startEditDraft(recipe: OwnedRecipe): void;
   updateDraft(patch: Partial<RecipeDraft>): void;
   clearDraft(): void;
   /**
@@ -38,7 +38,7 @@ const DraftContext = createContext<DraftContextValue | null>(null);
 
 export function RecipeDraftProvider({ children }: PropsWithChildren) {
   const [draft, setDraft] = useState<RecipeDraft | null>(null);
-  const [sourceRecipe, setSourceRecipe] = useState<LocalRecipe | null>(null);
+  const [sourceRecipe, setSourceRecipe] = useState<OwnedRecipe | null>(null);
   const sessionRef = useRef(0);
   const getDraftSession = useCallback(() => sessionRef.current, []);
 
@@ -48,7 +48,7 @@ export function RecipeDraftProvider({ children }: PropsWithChildren) {
     setDraft(emptyDraft());
   }, []);
 
-  const startEditDraft = useCallback((recipe: LocalRecipe) => {
+  const startEditDraft = useCallback((recipe: OwnedRecipe) => {
     sessionRef.current += 1;
     setSourceRecipe(recipe);
     setDraft(draftFromRecipe(recipe));

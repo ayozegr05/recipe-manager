@@ -35,6 +35,8 @@ jest.mock('@/features/auth/AuthProvider', () => {
   return {
     AuthProvider: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
     useAuth: () => state,
+    // Guest state ⇒ ownerContext(): null — recipes resolve the local store.
+    useAuthOptional: () => ({ ...state, ownerContext: () => null }),
     __mock: state,
   };
 });

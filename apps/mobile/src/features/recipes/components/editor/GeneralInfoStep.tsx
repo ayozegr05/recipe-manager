@@ -24,6 +24,8 @@ export interface GeneralInfoStepProps {
     onReorder: (from: number, to: number) => void;
     notice?: string;
     busy?: boolean;
+    /** View-only strip — synced records keep server-managed photos. */
+    readOnly?: boolean;
   };
   testID?: string;
 }
@@ -73,6 +75,7 @@ export function GeneralInfoStep({
         onReorder={photoHandlers.onReorder}
         notice={photoHandlers.notice}
         busy={photoHandlers.busy}
+        readOnly={photoHandlers.readOnly}
         error={err('photos', { max: 3 })}
       />
 

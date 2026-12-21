@@ -10,6 +10,12 @@ import type { LocalRecipe } from '@/features/recipes/data/local-recipe';
 import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
 import RecipeFormScreen from '../form';
 
+const noPendingWrites = {
+  hasPendingWrite: () => false,
+  retryPendingWrite: () => Promise.reject(new Error('no pending write')),
+  discardPendingWrite: () => Promise.resolve(),
+};
+
 // expo-router — screens exercise real navigation via mocks.
 const mockPush = jest.fn();
 const mockReplace = jest.fn();
@@ -248,6 +254,7 @@ describe('RecipeFormScreen — save flow', () => {
 
   it('keeps the draft and surfaces an error when persistence fails', async () => {
     const failing = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: jest.fn(async () => {
         throw new Error('disk full');
@@ -644,6 +651,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
   it('refuses the discard while a save write is in flight (Android back)', async () => {
     let finishSave!: () => void;
     const hanging = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: jest.fn(
         (r: LocalRecipe) => new Promise<LocalRecipe>((resolve) => (finishSave = () => resolve(r))),
@@ -679,6 +687,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
   it('freezes mutations, navigation and photo ops while a save is pending', async () => {
     let finishSave!: () => void;
     const hanging = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: jest.fn(
         (r: LocalRecipe) => new Promise<LocalRecipe>((resolve) => (finishSave = () => resolve(r))),
@@ -713,6 +722,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
 
   it('restores interaction after a failed save — retry succeeds', async () => {
     const flaky = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: jest
         .fn()
@@ -769,6 +779,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
 
   it('keeps new photo files on discard after an uncertain write', async () => {
     const uncertain = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: jest.fn(() =>
         Promise.reject(new LocalRecipeStoreError('write-uncertain', 'outcome unknown')),
@@ -801,6 +812,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
 
   it('keeps staged photo files on remove/replace after an uncertain write', async () => {
     const uncertain = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: jest.fn(() =>
         Promise.reject(new LocalRecipeStoreError('write-uncertain', 'outcome unknown')),
@@ -833,6 +845,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
 
   it('shows a restart hint when writes stay blocked after an uncertain save', async () => {
     const blocked = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: jest
         .fn()
@@ -864,6 +877,7 @@ describe('RecipeFormScreen — audit concurrency & photo failure', () => {
 
   it('reuses the recipe id across save retries of a failed creation', async () => {
     const flaky = {
+      ...noPendingWrites,
       hydrate: async () => ({ status: 'empty' as const, recipes: [] }),
       save: jest
         .fn()

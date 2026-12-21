@@ -9,19 +9,46 @@ import {
   type PropsWithChildren,
 } from 'react';
 import { DEMO_RECIPES } from '../data/demo-recipes';
-import { isLocalRecipe, type LocalRecipe, type Recipe } from '../data/local-recipe';
+import {
+  isLocalRecipe,
+  isSyncedRecipe,
+  localPhotoFileNames,
+  type LocalRecipe,
+  type OwnedRecipe,
+  type Recipe,
+} from '../data/local-recipe';
 import {
   createLocalRecipeStore,
   type HydrationResult,
   type RecipeStore,
+  type StoredRecipe,
 } from './local-recipe-store';
+import {
+  createRemoteRecipeStore,
+  RemoteRecipeStoreError,
+  type RemoteOwner,
+  type RemoteRecipeStoreDeps,
+} from './remote-recipe-store';
+import type { RecipesApi } from './sync-client';
+import type { AuthStatus, OwnerContext, RequestOptions } from '@/features/auth/auth-controller';
+import { useAuthOptional } from '@/features/auth/AuthProvider';
 import { cleanupOrphanPhotos, deletePhotoFile } from './recipe-photos';
 
 /**
  * Unified recipe collection — bundled demo recipes (read-only) plus the
- * user's locally stored recipes. Screens read `recipes` and never care
- * where a recipe came from; Phase 4 will swap LocalRecipeStore for an
- * API-backed implementation without touching consumers.
+ * user's OWNED recipes, resolved by owner (Phase 4C, design §6.2):
+ *
+ *  - guest            → LocalRecipeStore (AsyncStorage)
+ *  - authenticated    → RemoteRecipeStore bound to {gen,sid,userId}
+ *  - owner transition → NEW store instance (E4C.11): the collection is
+ *                       reset to DEMO-only until the fresh hydrate
+ *                       resolves — another owner's data is never shown
+ *                       (never-merged collections).
+ *
+ * The store is memoized per {gen,sid,userId}: logout → re-login as the
+ * same user still rebuilds it (gen rotated). Every async boundary inside
+ * the store re-verifies the originating binding — a late settle can
+ * never touch the new owner's state.
  *
  * On hydration failure the provider still serves demo content and marks
  * `status: 'error'` — writes are refused so persisted data can't be
@@ -30,95 +57,345 @@ import { cleanupOrphanPhotos, deletePhotoFile } from './recipe-photos';
 
 export type RecipesStatus = 'loading' | HydrationResult['status'];
 
+/** Sync posture surfaced to consumers — 'guest' covers the local store. */
+export type SyncState = 'guest' | 'syncing' | 'synced' | 'offline-pending' | 'error';
+
+/**
+ * The slice of the auth stack the provider binds to — injectable so
+ * tests can drive owner transitions without a full AuthController.
+ */
+export interface RecipesAuthSeam {
+  status: AuthStatus;
+  user: { id: string } | null;
+  ownerContext(): OwnerContext | null;
+  authedRequest<T>(run: (bearer: string) => Promise<T>, options?: RequestOptions): Promise<T>;
+}
+
 interface RecipesContextValue {
   status: RecipesStatus;
-  /** Demo first, then local — stable merge order. */
+  /** Demo first, then owned — stable merge order. */
   recipes: Recipe[];
-  localRecipes: LocalRecipe[];
+  /** Owned records (local drafts or synced records) in confirmed order. */
+  localRecipes: OwnedRecipe[];
+  /** Sync posture — 'guest' for the local store, else the remote pipeline. */
+  syncState: SyncState;
+  /** Records with an unresolved write — 0 for guests. */
+  pendingCount: number;
   getRecipe(id: string | undefined): Recipe | undefined;
-  /** Persist a local recipe (create or update). Rejects on failure. */
-  saveLocalRecipe(recipe: LocalRecipe): Promise<LocalRecipe>;
+  /** Persist an owned recipe (create or update). Rejects on failure. */
+  saveLocalRecipe(recipe: OwnedRecipe): Promise<StoredRecipe>;
   /**
-   * Delete a local recipe. The collection updates only after the store
-   * confirms the write — a failed or ambiguous removal leaves state and
-   * the recipe's photo files untouched. On success, photo files not
-   * referenced by any remaining recipe are deleted.
+   * Delete an owned recipe. `baseRev` is the revision the caller
+   * confirmed deleting (captured when the confirmation UI opened) —
+   * fenced end-to-end so a record that moved mid-confirmation conflicts
+   * instead of deleting a newer rev. When omitted, the rev is resolved
+   * from the bound collection at call time. The collection updates only
+   * after the store confirms the write — a failed or ambiguous removal
+   * leaves state and any local photo files untouched. On success, photo
+   * files not referenced by any remaining recipe are deleted.
    */
-  removeLocalRecipe(id: string): Promise<void>;
+  removeLocalRecipe(id: string, baseRev?: number): Promise<void>;
+  /** True while a persisted unconfirmed write intent exists for the record. */
+  hasPendingWrite(id: string): boolean;
+  /**
+   * Re-dispatch the persisted uncertain write, fenced with its ORIGINAL
+   * baseRev — never rebased; a record that moved since conflicts honestly.
+   * Same binding guarantees as `saveLocalRecipe`/`removeLocalRecipe`.
+   */
+  retryPendingWrite(id: string): Promise<StoredRecipe | void>;
+  /**
+   * Drop the persisted intent and unblock the record — LOCAL only.
+   * Does NOT cancel anything server-side: a late commit may still land
+   * and surface on the next pull. The caller warns the user of this.
+   */
+  discardPendingWrite(id: string): Promise<void>;
 }
 
 const RecipesContext = createContext<RecipesContextValue | null>(null);
 
+/** Confirmed collection bound to the ownerKey that produced it. */
+interface BoundCollection {
+  key: string;
+  status: RecipesStatus;
+  recipes: OwnedRecipe[];
+}
+
+export interface RecipesProviderProps extends PropsWithChildren {
+  /** Test seam — bypasses owner resolution entirely. */
+  store?: RecipeStore;
+  /** Test seam — the bound auth slice (defaults to useAuthOptional). */
+  auth?: RecipesAuthSeam | null;
+  /** Test seam — spy-able factory (E4C.10). Called per owner binding. */
+  storeFactory?: (owner: RemoteOwner | null) => RecipeStore;
+  api?: RecipesApi;
+  storage?: RemoteRecipeStoreDeps['storage'];
+}
+
 export function RecipesProvider({
   children,
-  store = createLocalRecipeStore(),
-}: PropsWithChildren<{ store?: RecipeStore }>) {
-  const [status, setStatus] = useState<RecipesStatus>('loading');
-  const [localRecipes, setLocalRecipes] = useState<LocalRecipe[]>([]);
+  store: injectedStore,
+  auth: injectedAuth,
+  api,
+  storage,
+  storeFactory,
+}: RecipesProviderProps) {
+  const contextAuth = useAuthOptional();
+  const auth = injectedAuth !== undefined ? injectedAuth : contextAuth;
+
+  // Originating {gen,sid,userId} — read EVERY render: a same-user
+  // session rotation changes gen/sid while status and userId stay
+  // identical, so no dependency list can be trusted to catch it (P1:
+  // render-time owner isolation). ownerContext() mints a monotonic
+  // opSeq per call — burning numbers per render is harmless.
+  const ownerCtx = auth?.ownerContext() ?? null;
+  const ownerBinding: RemoteOwner | null =
+    ownerCtx != null ? { gen: ownerCtx.gen, sid: ownerCtx.sid, userId: ownerCtx.userId } : null;
+  // Primitive key — the memo below must NOT depend on object identity.
+  const ownerKey = ownerBinding
+    ? `${ownerBinding.gen}|${ownerBinding.sid}|${ownerBinding.userId}`
+    : 'guest';
+
+  // One store instance per owner binding — rebuilt on gen rotation.
+  const store = useMemo<RecipeStore>(() => {
+    if (injectedStore) return injectedStore;
+    if (storeFactory) return storeFactory(ownerBinding);
+    if (!ownerBinding || !auth) return createLocalRecipeStore(storage);
+    const origin = ownerBinding;
+    const seam = auth;
+    return createRemoteRecipeStore({
+      api,
+      authedRequest: (run) => seam.authedRequest(run),
+      isOwner: () => {
+        const cur = seam.ownerContext();
+        return (
+          cur != null &&
+          cur.gen === origin.gen &&
+          cur.sid === origin.sid &&
+          cur.userId === origin.userId
+        );
+      },
+      owner: origin,
+      storage,
+    });
+  }, [injectedStore, storeFactory, ownerKey]);
+
   const storeRef = useRef(store);
-  // The confirmed collection — the single source of truth. Mutated
-  // ONLY at points where the store confirmed a write (hydration,
-  // save, remove), never during render: a discarded concurrent render
-  // can never roll it back, and concurrent mutations see each other
-  // because the store serializes them in order.
-  const confirmedRef = useRef<LocalRecipe[]>([]);
+  storeRef.current = store;
+  const ownerKeyRef = useRef(ownerKey);
+  ownerKeyRef.current = ownerKey;
+  // The confirmed collection — tagged with the ownerKey it belongs to.
+  // State is mutated ONLY at points where the store confirmed a write
+  // (hydration, save, remove, store-applied error state), never during
+  // render: a discarded concurrent render can never roll it back.
+  const [bound, setBound] = useState<BoundCollection>({
+    key: ownerKey,
+    status: 'loading',
+    recipes: [],
+  });
+  const boundRef = useRef<BoundCollection>(bound);
+  const commitBound = useCallback((key: string, status: RecipesStatus, recipes: OwnedRecipe[]) => {
+    const next: BoundCollection = { key, status, recipes };
+    boundRef.current = next;
+    setBound(next);
+  }, []);
+
+  // What the CURRENT owner may see — the previous owner's collection is
+  // never exposed, even for the render(s) before the hydrate effect
+  // commits (P1: a key mismatch renders loading + demo-only).
+  const status: RecipesStatus = bound.key === ownerKey ? bound.status : 'loading';
+  const localRecipes: OwnedRecipe[] = bound.key === ownerKey ? bound.recipes : [];
 
   useEffect(() => {
     let cancelled = false;
-    storeRef.current.hydrate().then((result) => {
+    // Owner switch: the committed view resets under THIS owner's key —
+    // render already hid the stale collection via the key tag.
+    commitBound(ownerKey, 'loading', []);
+    store.hydrate().then((result) => {
       if (cancelled) return;
-      confirmedRef.current = result.recipes;
-      setStatus(result.status);
-      setLocalRecipes(result.recipes);
-      // Orphan cleanup runs only on a CLEAN hydration — never after
-      // error/corrupt/timeout, where the keep-set cannot reflect
-      // committed data. Safe against drafts: the form waits for
-      // status !== 'loading' before starting one, so no draft (and its
-      // staged photo files) can exist while this runs.
-      if (result.status === 'ready' || result.status === 'empty') {
-        const keep = new Set(result.recipes.flatMap((r) => r.photos.map((p) => p.fileName)));
+      commitBound(ownerKey, result.status, result.recipes);
+      // Orphan cleanup runs ONLY for the local (guest) store on a clean
+      // hydration — a remote hydrate must never reap guest photo files,
+      // and error/corrupt/timeout can never prove committed data. Safe
+      // against drafts: the form waits for status !== 'loading' before
+      // starting one.
+      if (ownerBinding == null && (result.status === 'ready' || result.status === 'empty')) {
+        const keep = new Set(result.recipes.flatMap((r) => localPhotoFileNames(r)));
         cleanupOrphanPhotos(keep);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [store]);
 
-  const saveLocalRecipe = useCallback(async (recipe: LocalRecipe) => {
-    // The confirmed record this save replaces — its dropped photo
-    // files leave only after the write commits.
-    const before = confirmedRef.current.find((r) => r.id === recipe.id);
-    const saved = await storeRef.current.save(recipe);
-    const current = confirmedRef.current;
-    const exists = current.some((r) => r.id === saved.id);
-    const next = exists ? current.map((r) => (r.id === saved.id ? saved : r)) : [...current, saved];
-    confirmedRef.current = next;
-    setLocalRecipes(next);
-    // Photo files dropped by this edit are deleted only when NO
-    // confirmed recipe still references them — another recipe may
-    // share the file (over-keeping is safe: orphan cleanup reaps
-    // unreferenced files on hydration).
-    const stillUsed = new Set(next.flatMap((r) => r.photos.map((p) => p.fileName)));
-    before?.photos.forEach((p) => {
-      if (!stillUsed.has(p.fileName)) deletePhotoFile(p.fileName);
-    });
-    return saved;
-  }, []);
+  const pendingCount = useMemo(
+    () => localRecipes.filter((r) => isSyncedRecipe(r) && r.pendingSync === true).length,
+    [localRecipes],
+  );
 
-  const removeLocalRecipe = useCallback(async (id: string) => {
-    await storeRef.current.remove(id);
-    // The write is confirmed — files the removed recipe owned can leave
-    // once no remaining confirmed recipe still references them.
-    const removed = confirmedRef.current.find((r) => r.id === id);
-    const next = confirmedRef.current.filter((r) => r.id !== id);
-    const stillUsed = new Set(next.flatMap((r) => r.photos.map((p) => p.fileName)));
-    confirmedRef.current = next;
-    setLocalRecipes(next);
-    removed?.photos.forEach((p) => {
-      if (!stillUsed.has(p.fileName)) deletePhotoFile(p.fileName);
-    });
-  }, []);
+  const syncState: SyncState =
+    ownerBinding == null
+      ? 'guest'
+      : status === 'loading'
+        ? 'syncing'
+        : status === 'error' || status === 'corrupt' || status === 'timeout'
+          ? 'error'
+          : pendingCount > 0
+            ? 'offline-pending'
+            : 'synced';
+
+  // A rejection may still carry store-applied server state (409-carried
+  // record, pendingSync marking): when the originating store still owns
+  // the binding, publish it so conflicted/pendingSync flags reach
+  // consumers — the rejection itself is preserved for UI messaging. A
+  // dead owner gets nothing but the rejection.
+  const settleRejection = useCallback(
+    (store: RecipeStore, e: unknown) => {
+      if (storeRef.current === store && e instanceof RemoteRecipeStoreError && e.collection) {
+        commitBound(ownerKeyRef.current, e.collection.length > 0 ? 'ready' : 'empty', e.collection);
+      }
+    },
+    [commitBound],
+  );
+
+  const saveLocalRecipe = useCallback(
+    async (recipe: OwnedRecipe) => {
+      // The originating store is captured BEFORE the await — a late
+      // resolution can only land if it still owns state (P1: an owner
+      // switch mid-write must see no state merge and no file cleanup).
+      const store = storeRef.current;
+      // The confirmed record this save replaces — its dropped photo
+      // files leave only after the write commits.
+      const before = boundRef.current.recipes.find((r) => r.id === recipe.id);
+      let saved: StoredRecipe;
+      try {
+        saved = await store.save(recipe);
+      } catch (e) {
+        settleRejection(store, e);
+        throw e;
+      }
+      if (storeRef.current !== store) {
+        // Another owner took over while the write settled — the result
+        // belongs to the dead binding; provider state and local photo
+        // files stay exactly as the NEW owner found them.
+        throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+      }
+      const current = boundRef.current.recipes;
+      const exists = current.some((r) => r.id === saved.id);
+      const next = exists
+        ? current.map((r) => (r.id === saved.id ? saved : r))
+        : [...current, saved];
+      commitBound(ownerKeyRef.current, 'ready', next);
+      // Photo files dropped by this edit are deleted only when NO
+      // confirmed recipe still references them — another recipe may
+      // share the file (over-keeping is safe: orphan cleanup reaps
+      // unreferenced files on hydration).
+      const stillUsed = new Set(next.flatMap((r) => localPhotoFileNames(r)));
+      (before ? localPhotoFileNames(before) : []).forEach((fileName) => {
+        if (!stillUsed.has(fileName)) deletePhotoFile(fileName);
+      });
+      return saved;
+    },
+    [commitBound, settleRejection],
+  );
+
+  const removeLocalRecipe = useCallback(
+    async (id: string, confirmedRev?: number) => {
+      // Same binding rule as save: capture the store, re-validate before
+      // ANY state or file mutation after the await.
+      const store = storeRef.current;
+      // The rev the user CONFIRMED deleting — passed explicitly by the
+      // confirmation UI (captured at dialog open); when absent, resolved
+      // from the bound collection at call time. Either way it is fenced
+      // end-to-end through the store queue and the API (P1: a queued
+      // write landing first conflicts, never silently rebases).
+      const target = boundRef.current.recipes.find((r) => r.id === id);
+      const baseRev =
+        confirmedRev ?? (target != null && isSyncedRecipe(target) ? target.rev : undefined);
+      try {
+        await store.remove(id, baseRev);
+      } catch (e) {
+        settleRejection(store, e);
+        throw e;
+      }
+      if (storeRef.current !== store) {
+        throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+      }
+      // The write is confirmed — files the removed recipe owned can
+      // leave once no remaining confirmed recipe still references them.
+      const removed = boundRef.current.recipes.find((r) => r.id === id);
+      const next = boundRef.current.recipes.filter((r) => r.id !== id);
+      commitBound(ownerKeyRef.current, next.length > 0 ? 'ready' : 'empty', next);
+      const stillUsed = new Set(next.flatMap((r) => localPhotoFileNames(r)));
+      (removed ? localPhotoFileNames(removed) : []).forEach((fileName) => {
+        if (!stillUsed.has(fileName)) deletePhotoFile(fileName);
+      });
+    },
+    [commitBound, settleRejection],
+  );
+
+  const hasPendingWrite = useCallback((id: string) => storeRef.current.hasPendingWrite(id), []);
+
+  const retryPendingWrite = useCallback(
+    async (id: string) => {
+      // Same binding rule as save/remove: capture the store first, then
+      // re-validate before ANY state or file mutation after the await —
+      // a retry settling under a dead owner commits nothing local.
+      const store = storeRef.current;
+      const before = boundRef.current.recipes.find((r) => r.id === id);
+      let saved: StoredRecipe | void;
+      try {
+        saved = await store.retryPendingWrite(id);
+      } catch (e) {
+        settleRejection(store, e);
+        throw e;
+      }
+      if (storeRef.current !== store) {
+        throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+      }
+      if (saved != null) {
+        const current = boundRef.current.recipes;
+        const exists = current.some((r) => r.id === saved!.id);
+        const next = exists
+          ? current.map((r) => (r.id === saved!.id ? saved! : r))
+          : [...current, saved!];
+        commitBound(ownerKeyRef.current, 'ready', next);
+      } else {
+        // The persisted intent was a delete — the commit just landed.
+        const next = boundRef.current.recipes.filter((r) => r.id !== id);
+        commitBound(ownerKeyRef.current, next.length > 0 ? 'ready' : 'empty', next);
+        const stillUsed = new Set(next.flatMap((r) => localPhotoFileNames(r)));
+        (before ? localPhotoFileNames(before) : []).forEach((fileName) => {
+          if (!stillUsed.has(fileName)) deletePhotoFile(fileName);
+        });
+      }
+      return saved;
+    },
+    [commitBound, settleRejection],
+  );
+
+  const discardPendingWrite = useCallback(
+    async (id: string) => {
+      const store = storeRef.current;
+      try {
+        await store.discardPendingWrite(id);
+      } catch (e) {
+        settleRejection(store, e);
+        throw e;
+      }
+      if (storeRef.current !== store) {
+        throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+      }
+      // LOCAL unblock only — the bound record stays exactly as last
+      // confirmed; a late server commit will surface on the next pull.
+      const current = boundRef.current.recipes;
+      if (current.some((r) => r.id === id && isSyncedRecipe(r) && r.pendingSync === true)) {
+        const next = current.map((r) => (r.id === id ? { ...r, pendingSync: undefined } : r));
+        commitBound(ownerKeyRef.current, 'ready', next);
+      }
+    },
+    [commitBound, settleRejection],
+  );
 
   const getRecipe = useCallback(
     (id: string | undefined): Recipe | undefined => {
@@ -133,11 +410,27 @@ export function RecipesProvider({
       status,
       recipes: [...DEMO_RECIPES, ...localRecipes],
       localRecipes,
+      syncState,
+      pendingCount,
       getRecipe,
       saveLocalRecipe,
       removeLocalRecipe,
+      hasPendingWrite,
+      retryPendingWrite,
+      discardPendingWrite,
     }),
-    [status, localRecipes, getRecipe, saveLocalRecipe, removeLocalRecipe],
+    [
+      status,
+      localRecipes,
+      syncState,
+      pendingCount,
+      getRecipe,
+      saveLocalRecipe,
+      removeLocalRecipe,
+      hasPendingWrite,
+      retryPendingWrite,
+      discardPendingWrite,
+    ],
   );
   return <RecipesContext.Provider value={value}>{children}</RecipesContext.Provider>;
 }
@@ -148,4 +441,17 @@ export function useRecipes(): RecipesContextValue {
   return ctx;
 }
 
+/**
+ * Non-throwing variant — returns null outside a RecipesProvider so
+ * downstream providers (favorites) can degrade to demo-only semantics.
+ */
+export function useRecipesOptional(): Pick<
+  RecipesContextValue,
+  'getRecipe' | 'saveLocalRecipe'
+> | null {
+  const ctx = useContext(RecipesContext);
+  return ctx;
+}
+
 export { isLocalRecipe };
+export type { LocalRecipe };

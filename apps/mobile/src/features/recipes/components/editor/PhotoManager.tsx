@@ -21,8 +21,8 @@ import {
   states,
 } from '@/design-system/tokens';
 import { AppText, IconButton, useKeyboardAvoidance } from '@/design-system/components';
-import { photoFileUri, MAX_RECIPE_PHOTOS } from '../../data/local-recipe';
-import type { DraftPhoto } from '../../lib/recipe-draft';
+import { MAX_RECIPE_PHOTOS } from '../../data/local-recipe';
+import { draftPhotoSource, type DraftPhoto } from '../../lib/recipe-draft';
 import { DRAG_LONG_PRESS_MS, reorderAccessibility } from './DragHandle';
 import { PhotoSourceDialog } from './PhotoSourceDialog';
 
@@ -42,6 +42,11 @@ export interface PhotoManagerProps {
   notice?: string;
   error?: string;
   busy?: boolean;
+  /**
+   * View-only strip — server-managed remote photos (synced records).
+   * No add affordances, no selection, no drag, no action bar.
+   */
+  readOnly?: boolean;
   testID?: string;
 }
 
@@ -148,7 +153,7 @@ function PhotoThumb({
       testID={testID}
     >
       <Image
-        source={{ uri: photoFileUri(photo.fileName) }}
+        source={draftPhotoSource(photo)}
         style={styles.slotImage}
         accessible={false}
         testID={testID.replace('-item-', '-image-')}
@@ -200,6 +205,7 @@ export function PhotoManager({
   notice,
   error,
   busy = false,
+  readOnly = false,
   testID = 'photo-manager',
 }: PhotoManagerProps) {
   const { t } = useI18n();
@@ -212,7 +218,7 @@ export function PhotoManager({
   // page gutters until the first layout), so three slots always fit.
   const [rowWidth, setRowWidth] = useState(windowWidth - 2 * pageGutter);
   const slotWidth = Math.floor((rowWidth - SLOT_GAP * (MAX_RECIPE_PHOTOS - 1)) / MAX_RECIPE_PHOTOS);
-  const emptySlots = Array.from({ length: MAX_RECIPE_PHOTOS - photos.length });
+  const emptySlots = readOnly ? [] : Array.from({ length: MAX_RECIPE_PHOTOS - photos.length });
   const coverId = coverPhotoId ?? photos[0]?.id;
 
   // ── Bounded drag-and-drop ──────────────────────────────────────────
@@ -331,35 +337,37 @@ export function PhotoManager({
       </View>
 
       {photos.length === 0 ? (
-        <Pressable
-          onPress={openSource}
-          accessibilityRole="button"
-          accessibilityLabel={`${t('recipeEditor.addPhotos')}. ${t('recipeEditor.addPhotosHint', { max: MAX_RECIPE_PHOTOS })}`}
-          disabled={busy}
-          style={({ pressed }) => [
-            styles.emptyArea,
-            { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderStrong },
-            pressed && { opacity: states.pressedOpacity },
-          ]}
-          testID={`${testID}-empty`}
-        >
-          <ImagePlus size={iconSizes.xl} strokeWidth={iconStrokeWidth} color={colors.primary} />
-          <AppText
-            variant="body"
-            style={[styles.emptyTitle, fontsLoaded && { fontFamily: fontFamily.interSemiBold }]}
+        readOnly ? null : (
+          <Pressable
+            onPress={openSource}
+            accessibilityRole="button"
+            accessibilityLabel={`${t('recipeEditor.addPhotos')}. ${t('recipeEditor.addPhotosHint', { max: MAX_RECIPE_PHOTOS })}`}
+            disabled={busy}
+            style={({ pressed }) => [
+              styles.emptyArea,
+              { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderStrong },
+              pressed && { opacity: states.pressedOpacity },
+            ]}
+            testID={`${testID}-empty`}
           >
-            {t('recipeEditor.addPhotos')}
-          </AppText>
-          <AppText variant="caption" color="textSecondary">
-            {t('recipeEditor.addPhotosHint', { max: MAX_RECIPE_PHOTOS })}
-          </AppText>
-        </Pressable>
+            <ImagePlus size={iconSizes.xl} strokeWidth={iconStrokeWidth} color={colors.primary} />
+            <AppText
+              variant="body"
+              style={[styles.emptyTitle, fontsLoaded && { fontFamily: fontFamily.interSemiBold }]}
+            >
+              {t('recipeEditor.addPhotos')}
+            </AppText>
+            <AppText variant="caption" color="textSecondary">
+              {t('recipeEditor.addPhotosHint', { max: MAX_RECIPE_PHOTOS })}
+            </AppText>
+          </Pressable>
+        )
       ) : (
         <>
           <View testID={`${testID}-cover`}>
             {coverPhoto ? (
               <Image
-                source={{ uri: photoFileUri(coverPhoto.fileName) }}
+                source={draftPhotoSource(coverPhoto)}
                 style={styles.cover}
                 accessibilityLabel={t('recipeEditor.isCover')}
               />
@@ -412,9 +420,13 @@ export function PhotoManager({
                     isCover={photo.id === coverId}
                     isSelected={photo.id === selectedId}
                     isActive={isDragging}
-                    onSelect={() => setSelectedId(photo.id)}
+                    onSelect={() => {
+                      if (!readOnly) setSelectedId(photo.id);
+                    }}
                     onMove={(direction) => onMove(photo.id, direction)}
-                    onLongPress={() => beginDrag(index)}
+                    onLongPress={() => {
+                      if (!readOnly) beginDrag(index);
+                    }}
                     // When the pan responder stole the move this release
                     // is only a cancel — the real end comes from release.
                     onPressOut={() => {
@@ -457,7 +469,7 @@ export function PhotoManager({
             })}
           </View>
 
-          {selectedPhoto ? (
+          {!readOnly && selectedPhoto ? (
             <View style={styles.actionBar} testID={`${testID}-actions`}>
               {/* Cover state is filled-vs-outline, not color alone:
                   selected → warm gold fill + contrasted outline,
