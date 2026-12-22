@@ -177,9 +177,9 @@ describe('local-recipe-store', () => {
     await store.hydrate();
     await store.save(validRecipe('local-a'));
     storage.setItem.mockRejectedValueOnce(new Error('io'));
-    await expect(store.save({ ...validRecipe('local-a'), title: 'Edit rota' })).rejects.toThrow(
-      'io',
-    );
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'Edit rota', localRev: 1 }),
+    ).rejects.toThrow('io');
     const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
     expect(file.recipes[0].title).toBe('Mi receta'); // committed version
   });
@@ -197,8 +197,9 @@ describe('local-recipe-store', () => {
     await expect(store.save(validRecipe('local-x'))).resolves.toMatchObject({ id: 'local-x' });
     const raw = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
     expect(raw.recipes).toHaveLength(1);
-    // A retry of the same recipe upserts — never duplicates.
-    await store.save(validRecipe('local-x'));
+    // A retry of the same recipe is an edit fenced at the confirmed
+    // rev — it upserts, never duplicates.
+    await store.save({ ...validRecipe('local-x'), localRev: 1 });
     expect(JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!).recipes).toHaveLength(1);
   });
 
@@ -238,7 +239,7 @@ describe('local-recipe-store', () => {
     });
     storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
     await expect(
-      store.save({ ...validRecipe('local-a'), title: 'Editada incierta' }),
+      store.save({ ...validRecipe('local-a'), title: 'Editada incierta', localRev: 1 }),
     ).rejects.toMatchObject({ reason: 'write-uncertain' });
     // The next mutation must NOT overwrite the file from the stale
     // cache — it is refused outright.
@@ -286,7 +287,7 @@ describe('local-recipe-store', () => {
       throw new Error('bridge error after flush');
     });
     storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
-    const first = store.save({ ...validRecipe('local-a'), title: 'Incierta' });
+    const first = store.save({ ...validRecipe('local-a'), title: 'Incierta', localRev: 1 });
     const second = store.save(validRecipe('local-b'));
     await expect(first).rejects.toMatchObject({ reason: 'write-uncertain' });
     await expect(second).rejects.toMatchObject({ reason: 'writes-blocked' });
@@ -322,7 +323,9 @@ describe('local-recipe-store', () => {
     // foreign version — that does NOT prove the write failed.
     storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
     storage.getItem.mockResolvedValueOnce(JSON.stringify({ version: 99, recipes: [] }));
-    await expect(store.save({ ...validRecipe('local-a'), title: 'X' })).rejects.toMatchObject({
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'X', localRev: 1 }),
+    ).rejects.toMatchObject({
       reason: 'write-uncertain',
     });
     // Same for recognizable-but-corrupt record content.
@@ -348,7 +351,9 @@ describe('local-recipe-store', () => {
     storage.getItem.mockResolvedValueOnce(
       JSON.stringify({ version: STORAGE_VERSION, recipes: [validRecipe('local-other')] }),
     );
-    await expect(store.save({ ...validRecipe('local-a'), title: 'X' })).rejects.toMatchObject({
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'X', localRev: 1 }),
+    ).rejects.toMatchObject({
       reason: 'write-uncertain',
     });
     await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
@@ -363,7 +368,9 @@ describe('local-recipe-store', () => {
     await store.save(validRecipe('local-a')); // a file provably exists now
     storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
     storage.getItem.mockResolvedValueOnce(null); // ...yet it is gone?!
-    await expect(store.save({ ...validRecipe('local-a'), title: 'X' })).rejects.toMatchObject({
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'X', localRev: 1 }),
+    ).rejects.toMatchObject({
       reason: 'write-uncertain',
     });
     await expect(store.save(validRecipe('local-b'))).rejects.toMatchObject({
@@ -392,8 +399,12 @@ describe('local-recipe-store', () => {
     storage.setItem.mockRejectedValueOnce(new Error('quota'));
     // The read-back returns the previous confirmed file byte-for-byte —
     // the write provably did not land: ordinary error, writes continue.
-    await expect(store.save({ ...validRecipe('local-a'), title: 'X' })).rejects.toThrow('quota');
-    await expect(store.save({ ...validRecipe('local-a'), title: 'Y' })).resolves.toBeTruthy();
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'X', localRev: 1 }),
+    ).rejects.toThrow('quota');
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'Y', localRev: 1 }),
+    ).resolves.toBeTruthy();
     const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
     expect(file.recipes[0].title).toBe('Y');
   });
@@ -477,7 +488,9 @@ describe('local-recipe-store', () => {
     await store.hydrate();
     const a = validRecipe('local-a');
     const b = { ...validRecipe('local-b'), title: 'Segunda' };
-    const a2 = { ...a, title: 'Primera editada' };
+    // a2 is an edit queued behind a's create — it fences at the rev a
+    // will commit (1).
+    const a2 = { ...a, title: 'Primera editada', localRev: 1 };
     await Promise.all([store.save(a), store.save(b), store.save(a2)]);
     const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
     expect(file.recipes).toHaveLength(2);
@@ -489,7 +502,7 @@ describe('local-recipe-store', () => {
     const store = createLocalRecipeStore(storage);
     await store.hydrate();
     await store.save(validRecipe());
-    await store.save({ ...validRecipe(), title: 'Editada' });
+    await store.save({ ...validRecipe(), title: 'Editada', localRev: 1 });
     const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
     expect(file.recipes).toHaveLength(1);
     expect(file.recipes[0].title).toBe('Editada');
@@ -577,5 +590,157 @@ describe('local-recipe-store', () => {
     await Promise.all([store.save(validRecipe('local-b')), store.remove('local-b')]);
     const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
     expect(file.recipes.map((r: LocalRecipe) => r.id)).toEqual(['local-a']);
+  });
+});
+
+describe('Phase 4D.1 — guest-store create/edit split + migration release', () => {
+  it('E4D.51a — editor save enqueued BEFORE the release: edit lands, release mismatches', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a')); // committed at localRev 1
+    // The editor opened at localRev 1 — its save is enqueued first, so
+    // the release only ever sees the BUMPED revision (deterministic
+    // queue ordering: save runs, then release compares).
+    const save = store.save({ ...validRecipe('local-a'), title: 'Edit', localRev: 1 });
+    const release = store.migrationRelease('local-a', { expectedLocalRev: 1 });
+    await expect(save).resolves.toMatchObject({ id: 'local-a', localRev: 2 });
+    await expect(release).resolves.toEqual({ released: 'edited' });
+    // Nothing newer was destroyed: the record survives at rev 2.
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(1);
+    expect(file.recipes[0].localRev).toBe(2);
+    expect(file.recipes[0].title).toBe('Edit');
+  });
+
+  it('E4D.51b — release lands first: the queued editor save rejects released', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    await expect(store.migrationRelease('local-a', { expectedLocalRev: 1 })).resolves.toEqual({
+      released: 'released',
+    });
+    // The stale editor's save arrives after the release — the record
+    // must NOT resurrect as a zombie duplicate.
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'Edit', localRev: 1 }),
+    ).rejects.toMatchObject({ name: 'LocalRecipeStoreError', reason: 'released' });
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(0);
+  });
+
+  it('E4D.52 — edit requires the ORIGINAL localRev; create stays strict', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a')); // rev 1
+    await store.save({ ...validRecipe('local-a'), localRev: 1 }); // → rev 2
+    // A draft carrying the STALE base (1 < current 2) — fence fires.
+    await expect(
+      store.save({ ...validRecipe('local-a'), title: 'stale', localRev: 1 }),
+    ).rejects.toMatchObject({ reason: 'stale-revision' });
+    // localRev absent on a NEW draft → create OK (seeded at rev 1).
+    await expect(store.save(validRecipe('local-new'))).resolves.toMatchObject({
+      id: 'local-new',
+      localRev: 1,
+    });
+    // An edit fence on an absent id → 'released' (normalized 0 counts).
+    await expect(store.save({ ...validRecipe('local-ghost'), localRev: 0 })).rejects.toMatchObject({
+      reason: 'released',
+    });
+    // A create-path save colliding with a present id fails closed.
+    await expect(store.save(validRecipe('local-a'))).rejects.toMatchObject({
+      reason: 'stale-revision',
+    });
+  });
+
+  it('E4D.63a — legacy editor: save before release lands (0==0 → bump 1), release mismatches', async () => {
+    // A pre-localRev record — the editor opened it at base 0.
+    const storage = fakeStorage(
+      JSON.stringify({ version: STORAGE_VERSION, recipes: [validRecipe('local-legacy')] }),
+    );
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    const save = store.save({ ...validRecipe('local-legacy'), title: 'Edit', localRev: 0 });
+    const release = store.migrationRelease('local-legacy', { expectedLocalRev: 0 });
+    await expect(save).resolves.toMatchObject({ id: 'local-legacy', localRev: 1 });
+    await expect(release).resolves.toEqual({ released: 'edited' });
+  });
+
+  it('E4D.63b — legacy editor: release first → save rejects released', async () => {
+    const storage = fakeStorage(
+      JSON.stringify({ version: STORAGE_VERSION, recipes: [validRecipe('local-legacy')] }),
+    );
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await expect(store.migrationRelease('local-legacy', { expectedLocalRev: 0 })).resolves.toEqual({
+      released: 'released',
+    });
+    await expect(
+      store.save({ ...validRecipe('local-legacy'), title: 'Edit', localRev: 0 }),
+    ).rejects.toMatchObject({ reason: 'released' });
+  });
+
+  it('E4D.64 — legacy fence precision: stale base vetoes; "guardar como copia" creates', async () => {
+    const storage = fakeStorage(
+      JSON.stringify({ version: STORAGE_VERSION, recipes: [validRecipe('local-legacy')] }),
+    );
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    // Editor opened at base 0; the record is re-saved meanwhile → rev 1.
+    await store.save({ ...validRecipe('local-legacy'), localRev: 0 });
+    // The stale editor save carries base 0 vs current 1 → rejected,
+    // draft preserved (the record is untouched).
+    await expect(
+      store.save({ ...validRecipe('local-legacy'), title: 'Stale edit', localRev: 0 }),
+    ).rejects.toMatchObject({ reason: 'stale-revision' });
+    // "Guardar como copia" mints a NEW local- id — a clean create.
+    await expect(
+      store.save({ ...validRecipe('local-copy'), title: 'Stale edit' }),
+    ).resolves.toMatchObject({ id: 'local-copy', localRev: 1 });
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes.map((r: LocalRecipe) => r.id)).toEqual(['local-legacy', 'local-copy']);
+  });
+
+  it('E4D-release — authorization veto and absent record both leave data untouched', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    // authorize('release') throws → 'held': zero deletion.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => {
+          throw new Error('aborted');
+        },
+      }),
+    ).resolves.toEqual({ released: 'held' });
+    // Absent record → 'absent', never an ownership claim.
+    await expect(store.migrationRelease('local-ghost', { expectedLocalRev: 1 })).resolves.toEqual({
+      released: 'absent',
+    });
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(1);
+  });
+
+  it('a superseded generation never writes — partition claim skips its persist', async () => {
+    const storage = fakeStorage();
+    const genA = createLocalRecipeStore(storage);
+    await genA.hydrate();
+    // A newer guest generation hydrates and claims the partition.
+    const genB = createLocalRecipeStore(storage);
+    await genB.hydrate();
+    // A's in-flight persist is skipped inside the lock — its caller
+    // gets a typed rejection and storage keeps B's claimed state.
+    await expect(genA.save(validRecipe('local-stale'))).rejects.toMatchObject({
+      reason: 'stale-owner',
+    });
+    expect(storage.setItem).not.toHaveBeenCalled();
+    // B writes normally.
+    await expect(genB.save(validRecipe('local-live'))).resolves.toMatchObject({
+      id: 'local-live',
+    });
   });
 });
