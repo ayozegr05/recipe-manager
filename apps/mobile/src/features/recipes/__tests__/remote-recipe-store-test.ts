@@ -880,7 +880,9 @@ describe('F1 — persisted pending-write intents + explicit recovery', () => {
     await backend.update('', saved.id, updateBody(saved, { title: 'uncertain edit' }));
 
     // Retrying with the ORIGINAL baseRev now fences against the landed
-    // rev → honest conflict carrying the observed server record.
+    // rev → honest conflict carrying the observed server record. The
+    // transport is reachable again — the retry must hit the fence.
+    failRef.fail = false;
     const err = await s2.store.retryPendingWrite(saved.id).then(
       () => null,
       (e) => e as RemoteRecipeStoreError,

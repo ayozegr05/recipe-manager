@@ -32,7 +32,7 @@ jest.mock('lucide-react-native', () => {
 // the preset's behavior.
 jest.mock('expo-crypto', () => {
   const actual = jest.requireActual('expo-crypto');
-  const { randomFillSync } = require('crypto');
+  const { createHash, randomFillSync } = require('crypto');
   const fill = (n) => {
     const b = new Uint8Array(n);
     randomFillSync(b);
@@ -42,6 +42,14 @@ jest.mock('expo-crypto', () => {
     ...actual,
     getRandomBytes: (n) => fill(n),
     getRandomBytesAsync: async (n) => fill(n),
+    // Real digests (the preset leaves digestStringAsync unbacked →
+    // undefined): content hashes must be real strings so persisted
+    // create intents validate exactly as on device. Algorithm names
+    // follow CryptoDigestAlgorithm ('SHA-256' → 'sha256'); HEX default.
+    digestStringAsync: async (algorithm, data, options) =>
+      createHash(String(algorithm).replace('-', '').toLowerCase())
+        .update(data)
+        .digest(options?.encoding === 'base64' ? 'base64' : 'hex'),
   };
 });
 
