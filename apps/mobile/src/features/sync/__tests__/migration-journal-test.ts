@@ -6,10 +6,12 @@ jest.mock('expo-crypto', () => ({ randomUUID: () => `uuid-${++mockUuidCounter}` 
 import {
   createMigrationJournal,
   migrationJournalKey,
+  readProtectedPhotoNames,
   MIGRATION_JOURNAL_VERSION,
   type MigrationJournalFile,
 } from '../migration-journal';
 import type { LocalRecipe } from '../../recipes/data/local-recipe';
+import { memoryStorage } from '@/test-utils/fake-recipes-backend';
 
 /** In-memory storage adapter — exercises real journal semantics. */
 function fakeStorage() {
@@ -783,3 +785,194 @@ describe('migration-journal', () => {
 function map2set(map: Map<string, string>, key: string, value: string) {
   map.set(key, value);
 }
+
+describe('readProtectedPhotoNames — obligation protection seam (4D.4: E4D.89–91, 94, 99)', () => {
+  function docWithEntries(
+    ownerId: string,
+    entries: {
+      seq: number;
+      status: string;
+      fileNames: string[];
+    }[],
+    runExtra: Record<string, unknown> = {},
+  ): string {
+    return JSON.stringify({
+      version: MIGRATION_JOURNAL_VERSION,
+      ownerId,
+      runtimeId: 'rt-1',
+      writeSeq: 1,
+      consent: 'accepted',
+      consentAt: '2026-01-01T00:00:00.000Z',
+      run: {
+        id: 'mr-run-1',
+        runtimeId: 'rt-1',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        entries: entries.map((e) => ({
+          seq: e.seq,
+          localId: `local-e${e.seq}`,
+          clientId: `local-e${e.seq}`,
+          status: e.status,
+          photos: e.fileNames.map((f, i) => ({
+            photoId: `p${e.seq}-${i}`,
+            fileName: f,
+            state: 'pending',
+          })),
+        })),
+        ...runExtra,
+      },
+    } satisfies Record<string, unknown>);
+  }
+
+  function journalKeyOf(ownerId: string): string {
+    return migrationJournalKey(ownerId);
+  }
+
+  it('non-terminal entry photos are protected; terminal entries are not', async () => {
+    const storage = memoryStorage();
+    storage.map.set(
+      journalKeyOf(OWNER),
+      docWithEntries(OWNER, [
+        { seq: 0, status: 'snapshotted', fileNames: ['a.jpg'] },
+        { seq: 1, status: 'dispatched', fileNames: ['b.jpg'] },
+        { seq: 2, status: 'uncertain', fileNames: ['c.jpg'] },
+        { seq: 3, status: 'photos', fileNames: ['d.jpg'] },
+        { seq: 4, status: 'cleanup', fileNames: ['e.jpg'] },
+        { seq: 5, status: 'created', fileNames: ['f.jpg'] },
+        { seq: 6, status: 'done', fileNames: ['gone-terminal.jpg'] },
+        { seq: 7, status: 'review', fileNames: ['review-terminal.jpg'] },
+        { seq: 8, status: 'conflicted', fileNames: ['conflicted-terminal.jpg'] },
+        { seq: 9, status: 'deferred', fileNames: ['deferred-terminal.jpg'] },
+      ]),
+    );
+    const result = await readProtectedPhotoNames(storage);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') throw new Error('unreachable');
+    // Every non-terminal obligation contributes its photos.
+    for (const kept of ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg', 'f.jpg']) {
+      expect(result.names.has(kept)).toBe(true);
+    }
+    // Terminal statuses resolve the obligation — the files are covered
+    // by the record's own references instead, never by the journal.
+    for (const free of [
+      'gone-terminal.jpg',
+      'review-terminal.jpg',
+      'conflicted-terminal.jpg',
+      'deferred-terminal.jpg',
+    ]) {
+      expect(result.names.has(free)).toBe(false);
+    }
+  });
+
+  it('E4D.89 — an aborted run keeps protecting non-terminal entry photos', async () => {
+    const storage = memoryStorage();
+    storage.map.set(
+      journalKeyOf(OWNER),
+      docWithEntries(OWNER, [{ seq: 0, status: 'cleanup', fileNames: ['held.jpg'] }], {
+        abortedAt: '2026-01-02T00:00:00.000Z',
+      }),
+    );
+    const result = await readProtectedPhotoNames(storage);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') throw new Error('unreachable');
+    // A committed deletion authorizes nothing further — the obligation
+    // holds across restart until explicitly resolved.
+    expect(result.names.has('held.jpg')).toBe(true);
+  });
+
+  it('E4D.94/99 — obligations across owners union; one terminal does not lift the other', async () => {
+    const storage = memoryStorage();
+    // Owner A's obligation for the shared file resolved (done).
+    storage.map.set(
+      journalKeyOf(OWNER),
+      docWithEntries(OWNER, [{ seq: 0, status: 'done', fileNames: ['shared.jpg'] }]),
+    );
+    // Owner B's obligation for the SAME file is still non-terminal.
+    storage.map.set(
+      journalKeyOf(OTHER_OWNER),
+      docWithEntries(OTHER_OWNER, [{ seq: 0, status: 'cleanup', fileNames: ['shared.jpg'] }]),
+    );
+    const result = await readProtectedPhotoNames(storage);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') throw new Error('unreachable');
+    // Protection is per-obligation, never global: B's open obligation
+    // keeps the file protected even though A's resolved.
+    expect(result.names.has('shared.jpg')).toBe(true);
+  });
+
+  it('E4D.90/97 — corrupt, vanished or foreign journals make the scan unresolvable (fail closed)', async () => {
+    // Unparsable journal bytes.
+    const corrupt = memoryStorage();
+    corrupt.map.set(journalKeyOf(OWNER), '{not json!!');
+    expect(await readProtectedPhotoNames(corrupt)).toEqual({ status: 'unresolvable' });
+
+    // Valid JSON but ownerId mismatch — foreign data under this key.
+    const foreign = memoryStorage();
+    foreign.map.set(
+      journalKeyOf(OWNER),
+      docWithEntries(OTHER_OWNER, [{ seq: 0, status: 'cleanup', fileNames: ['x.jpg'] }]),
+    );
+    expect(await readProtectedPhotoNames(foreign)).toEqual({ status: 'unresolvable' });
+
+    // Invalid run shape (entries not strictly increasing) — fails closed.
+    const malformed = memoryStorage();
+    malformed.map.set(
+      journalKeyOf(OWNER),
+      docWithEntries(OWNER, [
+        { seq: 0, status: 'cleanup', fileNames: ['x.jpg'] },
+        { seq: 0, status: 'cleanup', fileNames: ['y.jpg'] },
+      ]),
+    );
+    expect(await readProtectedPhotoNames(malformed)).toEqual({ status: 'unresolvable' });
+
+    // getAllKeys itself failing — state unknown.
+    const broken = {
+      ...memoryStorage(),
+      getAllKeys: async () => {
+        throw new Error('io');
+      },
+    };
+    expect(await readProtectedPhotoNames(broken)).toEqual({ status: 'unresolvable' });
+
+    // A key that enumerates but reads back null — vanished mid-scan.
+    const vanishing = memoryStorage();
+    vanishing.map.set(journalKeyOf(OWNER), docWithEntries(OWNER, []));
+    const originalGet = vanishing.getItem;
+    vanishing.getItem = async (key: string) => {
+      void originalGet;
+      void key;
+      return null;
+    };
+    expect(await readProtectedPhotoNames(vanishing)).toEqual({ status: 'unresolvable' });
+  });
+
+  it('healthy journals with no run or no photo obligations scan clean', async () => {
+    const storage = memoryStorage();
+    // No journal files at all — a pristine install scans clean.
+    const empty = await readProtectedPhotoNames(storage);
+    expect(empty).toEqual({ status: 'ok', names: new Set() });
+
+    // Journal present but run null — no obligations.
+    storage.map.set(
+      journalKeyOf(OWNER),
+      JSON.stringify({
+        version: MIGRATION_JOURNAL_VERSION,
+        ownerId: OWNER,
+        runtimeId: 'rt-1',
+        writeSeq: 1,
+        consent: 'pending',
+        consentAt: '2026-01-01T00:00:00.000Z',
+        run: null,
+      } satisfies Partial<MigrationJournalFile>),
+    );
+    const noRun = await readProtectedPhotoNames(storage);
+    expect(noRun.status).toBe('ok');
+    if (noRun.status !== 'ok') throw new Error('unreachable');
+    expect(noRun.names.size).toBe(0);
+
+    // Unrelated keys never interfere with the scan.
+    storage.map.set('@recipme/demo-favorites', '["x"]');
+    storage.map.set('@recipe-manager/local-recipes/user-c/v1', '{}');
+    const withNoise = await readProtectedPhotoNames(storage);
+    expect(withNoise.status).toBe('ok');
+  });
+});

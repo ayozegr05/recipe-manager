@@ -284,6 +284,7 @@ export class FakeRecipesBackend implements RecipesApi {
 export function memoryStorage(): {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
+  getAllKeys(): Promise<readonly string[]>;
   map: Map<string, string>;
   getKeys: string[];
   setKeys: string[];
@@ -303,6 +304,7 @@ export function memoryStorage(): {
       setKeys.push(key);
       map.set(key, value);
     },
+    getAllKeys: async () => [...map.keys()],
   };
 }
 

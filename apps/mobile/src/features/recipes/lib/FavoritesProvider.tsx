@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { withTimeout } from '@/lib/withTimeout';
 import { isSyncedRecipe, type OwnedRecipe, type Recipe } from '../data/local-recipe';
+import { favoritesStore, type FavoritesStore } from './favorites-store';
 import type { StoredRecipe } from './local-recipe-store';
 import { useRecipesOptional } from './RecipesProvider';
 
@@ -67,9 +68,13 @@ async function loadFavoriteIds(): Promise<FavoritesLoad> {
 export function FavoritesProvider({
   children,
   recipes: injectedRecipes,
-}: PropsWithChildren<{ recipes?: FavoritesRecipesSeam | null }>) {
+  favorites: injectedStore,
+}: PropsWithChildren<{ recipes?: FavoritesRecipesSeam | null; favorites?: FavoritesStore }>) {
   const contextRecipes = useRecipesOptional();
   const recipes = injectedRecipes !== undefined ? injectedRecipes : contextRecipes;
+  // The serialized storage seam (§7.3) — injectable for deterministic
+  // interleaving tests; production binds the AsyncStorage singleton.
+  const store = injectedStore ?? favoritesStore();
   const [ids, setIds] = useState<ReadonlySet<string>>(new Set());
   const [isReady, setIsReady] = useState(false);
   // A failed startup load must NEVER clobber the persisted ids — writes
@@ -92,17 +97,12 @@ export function FavoritesProvider({
     };
   }, []);
 
-  // Persistence lives in an effect, not inside the state updater (which
-  // React may re-run and must stay pure). Gated on hydration AND a clean
-  // load so an empty session state can never clobber stored favorites,
-  // and keyed to `ids` so rapid toggles settle into one write.
-  useEffect(() => {
-    if (!isReady || loadFailed) return;
-    AsyncStorage.setItem(FAVORITES_KEY, JSON.stringify([...ids])).catch(() => {
-      // Non-fatal: the session state still applies.
-    });
-  }, [ids, isReady, loadFailed]);
-
+  // Persistence lives INSIDE the serialized favorites lock (§7.3,
+  // P2-02) — never in an effect: every mutation re-reads fresh state
+  // at its lock position and persists before releasing, so a delayed
+  // or queued write can never overwrite newer membership. There is no
+  // effect-persist — the in-memory set is a VIEW of durable state,
+  // never its writer.
   const isFavorite = useCallback(
     (id: string) => {
       const recipe = recipes?.getRecipe(id);
@@ -125,17 +125,18 @@ export function FavoritesProvider({
         void seam.saveLocalRecipe({ ...recipe, favorite: !recipe.favorite }).catch(() => {});
         return;
       }
-      setIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(id)) {
-          next.delete(id);
-        } else {
-          next.add(id);
-        }
-        return next;
-      });
+      // A failed startup load must never mutate the persisted set —
+      // fail-closed, same rule as before.
+      if (!isReady || loadFailed) return;
+      // Serialized through the store lock: fresh read → mutate →
+      // persist, all inside. State commits ONLY from the persisted
+      // result — a failed write applies nothing.
+      void store
+        .toggleFavorite(id)
+        .then((fresh) => setIds(new Set(fresh)))
+        .catch(() => {});
     },
-    [recipes],
+    [recipes, isReady, loadFailed, store],
   );
 
   const value = useMemo(

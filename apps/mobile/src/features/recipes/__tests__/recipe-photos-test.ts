@@ -1,10 +1,13 @@
 import {
   PHOTO_MAX_EDGE_PX,
   capturePhotoFromCamera,
-  cleanupOrphanPhotos,
+  computePhotoKeepSet,
   deletePhotoFile,
   persistPickedPhoto,
+  photoProtectionRegistries,
   pickPhotosFromGallery,
+  registerDraftPhoto,
+  releaseDraftPhoto,
 } from '../lib/recipe-photos';
 
 // --- Mocked native surface ---------------------------------------------------
@@ -198,22 +201,135 @@ describe('persistPickedPhoto', () => {
   });
 });
 
-describe('deletePhotoFile / cleanupOrphanPhotos', () => {
-  it('deletes the named file only', () => {
+describe('deletePhotoFile — pure reference-removal (Rev 4D.5 retention-first)', () => {
+  it('NEVER deletes the physical file — bytes are retained as ordinary orphans', () => {
     mockFiles.set('doc/recipe-photos/a.jpg', 'x');
     mockFiles.set('doc/recipe-photos/b.jpg', 'x');
     deletePhotoFile('a.jpg');
-    expect(mockFiles.has('doc/recipe-photos/a.jpg')).toBe(false);
+    expect(mockFiles.has('doc/recipe-photos/a.jpg')).toBe(true);
     expect(mockFiles.has('doc/recipe-photos/b.jpg')).toBe(true);
   });
 
-  it('keeps referenced files and removes the rest', () => {
-    mockFiles.set('doc/recipe-photos/keep.jpg', 'x');
-    mockFiles.set('doc/recipe-photos/orphan.jpg', 'x');
-    mockFiles.set('doc/recipe-photos/notes.txt', 'x'); // not a photo — untouched
-    cleanupOrphanPhotos(new Set(['keep.jpg']));
-    expect(mockFiles.has('doc/recipe-photos/keep.jpg')).toBe(true);
-    expect(mockFiles.has('doc/recipe-photos/orphan.jpg')).toBe(false);
-    expect(mockFiles.has('doc/recipe-photos/notes.txt')).toBe(true);
+  it('releases draft-level protection for the abandoned name', () => {
+    registerDraftPhoto('draft-held.jpg');
+    expect(photoProtectionRegistries().draft.has('draft-held.jpg')).toBe(true);
+    deletePhotoFile('draft-held.jpg');
+    expect(photoProtectionRegistries().draft.has('draft-held.jpg')).toBe(false);
+  });
+});
+
+describe('persistPickedPhoto — writer ordering (4D.4r1)', () => {
+  it('registers inflight while bytes are written, then moves to draft protection', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    mockManipulate.mockImplementation(async () => {
+      await gate;
+      return { uri: 'tmp://normalized' };
+    });
+    mockFiles.set('tmp://normalized', 'pixels');
+    const pending = persistPickedPhoto(asset());
+    await new Promise((r) => setImmediate(r));
+    // Mid-write: the file is inflight — protected before bytes exist.
+    const during = photoProtectionRegistries();
+    expect(during.inflight.size).toBeGreaterThan(0);
+    release();
+    const name = await pending;
+    const after = photoProtectionRegistries();
+    expect(after.inflight.has(name)).toBe(false);
+    expect(after.draft.has(name)).toBe(true); // the draft owns it now
+  });
+
+  it('drops every registration on a confirmed write failure', async () => {
+    mockManipulate.mockRejectedValue(new Error('decode failed'));
+    await expect(persistPickedPhoto(asset())).rejects.toThrow('decode failed');
+    const reg = photoProtectionRegistries();
+    expect(reg.inflight.size).toBe(0);
+  });
+
+  it('marks the file uncertain when the partial artifact cannot be removed', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    const FS = jest.requireMock<{
+      File: { prototype: { copy(t: unknown): void; delete(): void } };
+    }>('expo-file-system');
+    const copySpy = jest.spyOn(FS.File.prototype, 'copy').mockImplementation((target: unknown) => {
+      mockFiles.set((target as { uri: string }).uri, 'partial');
+      throw new Error('io mid-copy');
+    });
+    const deleteSpy = jest.spyOn(FS.File.prototype, 'delete').mockImplementation(() => {
+      throw new Error('io delete denied');
+    });
+    // Which uuid will be minted next — deterministic per-suite mock.
+    const nextName = `uuid-${mockUuidCounter + 1}.jpg`;
+    await expect(persistPickedPhoto(asset())).rejects.toThrow('io mid-copy');
+    const reg = photoProtectionRegistries();
+    expect(reg.uncertain.has(nextName)).toBe(true); // retained, never assumed disposable
+    expect(reg.inflight.has(nextName)).toBe(false);
+    copySpy.mockRestore();
+    deleteSpy.mockRestore();
+  });
+});
+
+describe('computePhotoKeepSet — references ∪ protected ∪ registries (E4D.92/96/98)', () => {
+  it('E4D.92 — a file referenced by a live record is kept, with and without obligations', () => {
+    const withObligations = computePhotoKeepSet({
+      references: ['shared.jpg'],
+      protectedNames: new Set(['other.jpg']),
+    });
+    expect(withObligations).toEqual({
+      status: 'ok',
+      keep: expect.any(Set),
+    });
+    if (withObligations.status !== 'ok') throw new Error('unreachable');
+    expect(withObligations.keep.has('shared.jpg')).toBe(true);
+    expect(withObligations.keep.has('other.jpg')).toBe(true);
+
+    const bare = computePhotoKeepSet({ references: ['shared.jpg'], protectedNames: new Set() });
+    if (bare.status !== 'ok') throw new Error('unreachable');
+    expect(bare.keep.has('shared.jpg')).toBe(true); // referenced — never swept
+  });
+
+  it('E4D.96 — an inflight file is kept while unreferenced; a committed one is referenced anyway', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    mockManipulate.mockImplementation(async () => {
+      await gate;
+      return { uri: 'tmp://normalized' };
+    });
+    mockFiles.set('tmp://normalized', 'pixels');
+    const pending = persistPickedPhoto(asset());
+    await new Promise((r) => setImmediate(r));
+    // The file's record commit is pending — it is registered inflight,
+    // so the keep-set covers it even though NOTHING references it yet.
+    const midWrite = computePhotoKeepSet({ references: [], protectedNames: new Set() });
+    if (midWrite.status !== 'ok') throw new Error('unreachable');
+    expect(midWrite.keep.size).toBeGreaterThan(0); // inflight coverage present
+    release();
+    const name = await pending;
+    const after = computePhotoKeepSet({ references: [name], protectedNames: new Set() });
+    if (after.status !== 'ok') throw new Error('unreachable');
+    expect(after.keep.has(name)).toBe(true); // referenced now — either way retained
+  });
+
+  it('draft-held and uncertain files are always covered', () => {
+    registerDraftPhoto('in-draft.jpg');
+    const result = computePhotoKeepSet({ references: [], protectedNames: new Set() });
+    if (result.status !== 'ok') throw new Error('unreachable');
+    expect(result.keep.has('in-draft.jpg')).toBe(true);
+    releaseDraftPhoto('in-draft.jpg');
+  });
+
+  it('E4D.97/98 — unresolvable protection fails closed; clean state leaves ordinary orphans outside the keep-set', () => {
+    // Unknown journal/protection state → unresolvable, NEVER a partial set.
+    expect(computePhotoKeepSet({ references: ['a.jpg'], protectedNames: 'unresolvable' })).toEqual({
+      status: 'unresolvable',
+    });
+
+    // Clean authorized state: no references, no obligations — the file
+    // is an ordinary orphan, OUTSIDE the keep-set (its deletion belongs
+    // to the user-initiated flow — never automatic).
+    const clean = computePhotoKeepSet({ references: [], protectedNames: new Set() });
+    if (clean.status !== 'ok') throw new Error('unreachable');
+    expect(clean.keep.has('never-protected.jpg')).toBe(false);
   });
 });

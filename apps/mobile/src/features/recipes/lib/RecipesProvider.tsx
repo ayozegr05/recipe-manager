@@ -32,7 +32,7 @@ import {
 import type { RecipesApi } from './sync-client';
 import type { AuthStatus, OwnerContext, RequestOptions } from '@/features/auth/auth-controller';
 import { useAuthOptional } from '@/features/auth/AuthProvider';
-import { cleanupOrphanPhotos, deletePhotoFile } from './recipe-photos';
+import { deletePhotoFile } from './recipe-photos';
 
 /**
  * Unified recipe collection — bundled demo recipes (read-only) plus the
@@ -213,15 +213,10 @@ export function RecipesProvider({
     store.hydrate().then((result) => {
       if (cancelled) return;
       commitBound(ownerKey, result.status, result.recipes);
-      // Orphan cleanup runs ONLY for the local (guest) store on a clean
-      // hydration — a remote hydrate must never reap guest photo files,
-      // and error/corrupt/timeout can never prove committed data. Safe
-      // against drafts: the form waits for status !== 'loading' before
-      // starting one.
-      if (ownerBinding == null && (result.status === 'ready' || result.status === 'empty')) {
-        const keep = new Set(result.recipes.flatMap((r) => localPhotoFileNames(r)));
-        cleanupOrphanPhotos(keep);
-      }
+      // Retention-first (Rev 4D.5): the hydrate-time orphan sweep is
+      // RETIRED — no automatic physical deletion exists anywhere. The
+      // only deleter is the user-initiated "Manage local photos" flow
+      // (4D.8), gated by the full verified-eligibility predicate.
     });
     return () => {
       cancelled = true;
@@ -286,10 +281,10 @@ export function RecipesProvider({
         ? current.map((r) => (r.id === saved.id ? saved : r))
         : [...current, saved];
       commitBound(ownerKeyRef.current, 'ready', next);
-      // Photo files dropped by this edit are deleted only when NO
-      // confirmed recipe still references them — another recipe may
-      // share the file (over-keeping is safe: orphan cleanup reaps
-      // unreferenced files on hydration).
+      // References dropped by this edit are released only when NO
+      // confirmed recipe still references the file — another recipe may
+      // share it. Retention-first: the physical file is never deleted
+      // here (reference-removal only, §7.2).
       const stillUsed = new Set(next.flatMap((r) => localPhotoFileNames(r)));
       (before ? localPhotoFileNames(before) : []).forEach((fileName) => {
         if (!stillUsed.has(fileName)) deletePhotoFile(fileName);
@@ -321,8 +316,9 @@ export function RecipesProvider({
       if (storeRef.current !== store) {
         throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
       }
-      // The write is confirmed — files the removed recipe owned can
-      // leave once no remaining confirmed recipe still references them.
+      // The write is confirmed — references the removed recipe owned
+      // are released once no remaining confirmed recipe still uses them
+      // (the physical file is retained — reference-removal only, §7.2).
       const removed = boundRef.current.recipes.find((r) => r.id === id);
       const next = boundRef.current.recipes.filter((r) => r.id !== id);
       commitBound(ownerKeyRef.current, next.length > 0 ? 'ready' : 'empty', next);
