@@ -1,6 +1,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { withTimeout } from '@/lib/withTimeout';
 import {
+  claimPartition,
+  createPartitionClaim,
+  holdsPartitionClaim,
+  withPartitionLock,
+} from '../../sync/storage-partitions';
+import {
   explainStoredRecipe,
   validateStoredRecipe,
   type LocalRecipe,
@@ -38,6 +44,8 @@ import {
  */
 
 export const LOCAL_RECIPES_STORAGE_KEY = '@recipe-manager/local-recipes/v1';
+/** The guest partition key — the local store's storage key IS the partition. */
+export const GUEST_PARTITION_KEY = LOCAL_RECIPES_STORAGE_KEY;
 export const STORAGE_VERSION = 1;
 const LOAD_TIMEOUT_MS = 2_000;
 
@@ -82,6 +90,47 @@ export interface RecipeStore {
    * and surface on the next pull.
    */
   discardPendingWrite(id: string): Promise<void>;
+  /**
+   * Migration-owned compare-and-delete (Phase 4D): removes the record
+   * ONLY when its `localRev` still equals `expectedLocalRev` — the
+   * revision the migration entry snapshotted. Runs inside the same
+   * serialized queue as saves, so no write can interleave between the
+   * compare and the delete. The remote implementation rejects
+   * `'invalid'` — `local-` ids never live there.
+   */
+  migrationRelease(id: string, expected: MigrationReleaseExpected): Promise<MigrationReleaseResult>;
+}
+
+/** The fence a migration release checks before deleting (4D.1 subset). */
+export interface MigrationReleaseExpected {
+  /**
+   * The `localRev` the migration entry captured at snapshot time —
+   * `?? 0` normalization applies to the CACHED record (legacy = 0).
+   */
+  expectedLocalRev: number;
+  /**
+   * Authorization predicate supplied by the migration engine —
+   * REQUIRED and synchronous: invoked at the compare boundary AND
+   * re-invoked inside the partition lock immediately before the
+   * `setItem` dispatch. The release proceeds ONLY when it returns
+   * exactly `true` — absent, `false`, a throw or a non-`true` result
+   * (a Promise from an incorrect async callback included) → `'held'`,
+   * zero writes.
+   */
+  authorize: (op: 'release') => boolean;
+}
+
+export interface MigrationReleaseResult {
+  /**
+   * `'released'` — the record was deleted and persisted.
+   * `'absent'`   — the record is gone already (no ownership claim —
+   *                receipts land in 4D.2).
+   * `'edited'`   — `localRev` moved since the snapshot: nothing
+   *                deleted (the engine maps this to `review`).
+   * `'held'`     — `authorize('release')` vetoed at the commit
+   *                boundary: record, photos and favorites untouched.
+   */
+  released: 'released' | 'absent' | 'edited' | 'held';
 }
 
 export class LocalRecipeStoreError extends Error {
@@ -92,7 +141,13 @@ export class LocalRecipeStoreError extends Error {
       | 'write-uncertain'
       | 'writes-blocked'
       | 'no-pending'
-      | 'invalid',
+      | 'invalid'
+      /** Edit fence on a record that no longer exists (released/deleted). */
+      | 'released'
+      /** Edit fence mismatch — or a create colliding with a present id. */
+      | 'stale-revision'
+      /** A newer store generation claimed the partition mid-write. */
+      | 'stale-owner',
     message: string,
   ) {
     super(message);
@@ -115,6 +170,40 @@ interface StoredFile {
  * AsyncStorage call can never masquerade as "nothing stored".
  */
 const LOAD_TIMEOUT = Symbol('load-timeout');
+
+/**
+ * Internal signal: the release's `authorize` predicate was revoked at
+ * the storage-dispatch boundary (inside the partition lock). Never
+ * surfaces to callers — `migrationRelease` maps it to `'held'`.
+ */
+class ReleaseHeldError extends Error {
+  constructor() {
+    super('release vetoed at the storage-dispatch boundary');
+    this.name = 'ReleaseHeldError';
+  }
+}
+
+/**
+ * Evaluates the release authorization — ONLY `=== true` authorizes.
+ * An absent/non-function predicate, a `false`, a throw or any other
+ * value fails closed. A thenable result (an incorrect async callback)
+ * is never authorized AND its rejection is swallowed — nothing may
+ * reject unhandled because a caller violated the sync contract.
+ */
+function isReleaseAuthorized(expected: MigrationReleaseExpected): boolean {
+  if (typeof expected.authorize !== 'function') return false;
+  let verdict: unknown;
+  try {
+    verdict = expected.authorize('release');
+  } catch {
+    return false;
+  }
+  if (verdict === true) return true;
+  if (verdict != null && typeof (verdict as Promise<unknown>).then === 'function') {
+    (verdict as Promise<unknown>).then(undefined, () => {});
+  }
+  return false;
+}
 
 /**
  * Recognizes ONLY a well-formed file of this storage version: correct
@@ -144,6 +233,8 @@ function parseStoredRecipes(raw: string): LocalRecipe[] | null {
 }
 
 export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): RecipeStore {
+  /** This generation's claim on the guest partition — set at hydrate. */
+  const writerToken = createPartitionClaim('local-store-writer');
   let hydrated = false;
   let writeAllowed = false;
   // Set once a write's landing can neither be confirmed nor disproven:
@@ -183,50 +274,77 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
    *                                             writes blocked until
    *                                             a reliable hydrate().
    */
-  async function persistCandidate(candidate: LocalRecipe[]): Promise<void> {
+  async function persistCandidate(
+    candidate: LocalRecipe[],
+    /** Optional release authorization — re-validated inside the lock. */
+    authorize?: () => void,
+  ): Promise<void> {
     const expectedRaw = serialize(candidate);
-    try {
-      await storage.setItem(LOCAL_RECIPES_STORAGE_KEY, expectedRaw);
-      lastConfirmedRaw = expectedRaw;
-    } catch (writeError) {
-      // Ambiguous failure: the adapter may have raised AFTER the
-      // bytes were already flushed. Read the storage back before
-      // reporting — bounded by the same timeout as hydration.
-      let raw: string | null | typeof LOAD_TIMEOUT | undefined;
-      try {
-        raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
-          storage.getItem(LOCAL_RECIPES_STORAGE_KEY),
-          LOAD_TIMEOUT_MS,
-          LOAD_TIMEOUT,
+    await withPartitionLock(GUEST_PARTITION_KEY, async () => {
+      // A newer store generation claimed the partition — this persist
+      // is skipped entirely: a stale generation's write may never
+      // clobber the freshest claimed state (never silently durable).
+      if (!holdsPartitionClaim(GUEST_PARTITION_KEY, writerToken)) {
+        throw new LocalRecipeStoreError(
+          'stale-owner',
+          'guest partition superseded by a newer store generation',
         );
-      } catch {
-        raw = undefined;
       }
-      if (raw === expectedRaw) {
-        // The candidate snapshot landed despite the reported failure.
+      // Authorization is RE-validated at the real dispatch boundary:
+      // a revocation landing while this op waited on the partition
+      // lock must veto the write before any bytes move. Once setItem
+      // IS dispatched its outcome is real or uncertain — never
+      // assumed cancelled.
+      if (authorize) {
+        try {
+          authorize();
+        } catch {
+          throw new ReleaseHeldError();
+        }
+      }
+      try {
+        await storage.setItem(LOCAL_RECIPES_STORAGE_KEY, expectedRaw);
         lastConfirmedRaw = expectedRaw;
-        return;
+      } catch (writeError) {
+        // Ambiguous failure: the adapter may have raised AFTER the
+        // bytes were already flushed. Read the storage back before
+        // reporting — bounded by the same timeout as hydration.
+        let raw: string | null | typeof LOAD_TIMEOUT | undefined;
+        try {
+          raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
+            storage.getItem(LOCAL_RECIPES_STORAGE_KEY),
+            LOAD_TIMEOUT_MS,
+            LOAD_TIMEOUT,
+          );
+        } catch {
+          raw = undefined;
+        }
+        if (raw === expectedRaw) {
+          // The candidate snapshot landed despite the reported failure.
+          lastConfirmedRaw = expectedRaw;
+          return;
+        }
+        if (raw === lastConfirmedRaw) {
+          // Byte-equal to the last confirmed persisted state — the
+          // write provably did not land: ordinary failure, previous
+          // content intact, the real error surfaces. (null === null:
+          // absence confirmed only because absence was the known state.)
+          throw writeError;
+        }
+        // Any other outcome — a different snapshot, unrecognizable or
+        // vanished content, a read error or a read timeout — proves
+        // nothing: the cache can no longer be trusted to match the
+        // persisted file. It may already reference this recipe's photo
+        // files (callers keep them — the orphan sweeper reaps them
+        // later) AND any further candidate would be built on a stale
+        // base. Writes stay blocked until hydrate() confirms a state.
+        writesBlocked = true;
+        throw new LocalRecipeStoreError(
+          'write-uncertain',
+          'write outcome unknown — stored state may already contain it',
+        );
       }
-      if (raw === lastConfirmedRaw) {
-        // Byte-equal to the last confirmed persisted state — the
-        // write provably did not land: ordinary failure, previous
-        // content intact, the real error surfaces. (null === null:
-        // absence confirmed only because absence was the known state.)
-        throw writeError;
-      }
-      // Any other outcome — a different snapshot, unrecognizable or
-      // vanished content, a read error or a read timeout — proves
-      // nothing: the cache can no longer be trusted to match the
-      // persisted file. It may already reference this recipe's photo
-      // files (callers keep them — the orphan sweeper reaps them
-      // later) AND any further candidate would be built on a stale
-      // base. Writes stay blocked until hydrate() confirms a state.
-      writesBlocked = true;
-      throw new LocalRecipeStoreError(
-        'write-uncertain',
-        'write outcome unknown — stored state may already contain it',
-      );
-    }
+    });
   }
 
   const guardWrites = () => {
@@ -247,61 +365,70 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
 
   return {
     async hydrate() {
-      // Writes stay blocked while a re-hydration is pending — only a
-      // CONFIRMED valid state below lifts the block.
-      let raw: string | null | typeof LOAD_TIMEOUT;
-      try {
-        raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
-          storage.getItem(LOCAL_RECIPES_STORAGE_KEY),
-          LOAD_TIMEOUT_MS,
-          LOAD_TIMEOUT,
-        );
-      } catch {
+      // Hydrate claims the partition inside the lock: a stale
+      // generation's in-flight write can only queue BEFORE this claim
+      // (and land, consistent) or AFTER it (and be skipped in
+      // persistCandidate's claimant check).
+      return withPartitionLock(GUEST_PARTITION_KEY, async () => {
+        claimPartition(GUEST_PARTITION_KEY, writerToken);
+        // Writes stay blocked while a re-hydration is pending — only a
+        // CONFIRMED valid state below lifts the block.
+        let raw: string | null | typeof LOAD_TIMEOUT;
+        try {
+          raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
+            storage.getItem(LOCAL_RECIPES_STORAGE_KEY),
+            LOAD_TIMEOUT_MS,
+            LOAD_TIMEOUT,
+          );
+        } catch {
+          hydrated = true;
+          writeAllowed = false;
+          return { status: 'error', recipes: [] };
+        }
         hydrated = true;
-        writeAllowed = false;
-        return { status: 'error', recipes: [] };
-      }
-      hydrated = true;
-      if (raw === LOAD_TIMEOUT) {
-        // The abandoned read may still settle — nothing subscribes to
-        // it, so a late resolution can neither touch the cache nor flip
-        // write access. Writes stay refused: storage state is unknown.
-        writeAllowed = false;
-        return { status: 'timeout', recipes: [] };
-      }
-      if (raw == null) {
+        if (raw === LOAD_TIMEOUT) {
+          // The abandoned read may still settle — nothing subscribes to
+          // it, so a late resolution can neither touch the cache nor flip
+          // write access. Writes stay refused: storage state is unknown.
+          writeAllowed = false;
+          return { status: 'timeout', recipes: [] };
+        }
+        if (raw == null) {
+          writeAllowed = true;
+          writesBlocked = false;
+          cache = [];
+          lastConfirmedRaw = null;
+          return { status: 'empty', recipes: [] };
+        }
+        const recipes = parseStoredRecipes(raw);
+        if (recipes == null) {
+          // Surface WHY the payload failed — without this a rejected
+          // record is indistinguishable from a missing one on-device.
+          let parsed: StoredFile | undefined;
+          try {
+            parsed = JSON.parse(raw) as StoredFile;
+          } catch {
+            parsed = undefined;
+          }
+          const bad = Array.isArray(parsed?.recipes)
+            ? parsed.recipes.findIndex((r) => validateStoredRecipe(r) === null)
+            : -1;
+          console.warn(
+            `[recipes] stored file rejected: ${
+              bad >= 0
+                ? `recipes[${bad}] → ${explainStoredRecipe(parsed?.recipes?.[bad])}`
+                : 'shape'
+            }`,
+          );
+          writeAllowed = false;
+          return { status: 'corrupt', recipes: [] };
+        }
+        cache = recipes;
         writeAllowed = true;
         writesBlocked = false;
-        cache = [];
-        lastConfirmedRaw = null;
-        return { status: 'empty', recipes: [] };
-      }
-      const recipes = parseStoredRecipes(raw);
-      if (recipes == null) {
-        // Surface WHY the payload failed — without this a rejected
-        // record is indistinguishable from a missing one on-device.
-        let parsed: StoredFile | undefined;
-        try {
-          parsed = JSON.parse(raw) as StoredFile;
-        } catch {
-          parsed = undefined;
-        }
-        const bad = Array.isArray(parsed?.recipes)
-          ? parsed.recipes.findIndex((r) => validateStoredRecipe(r) === null)
-          : -1;
-        console.warn(
-          `[recipes] stored file rejected: ${
-            bad >= 0 ? `recipes[${bad}] → ${explainStoredRecipe(parsed?.recipes?.[bad])}` : 'shape'
-          }`,
-        );
-        writeAllowed = false;
-        return { status: 'corrupt', recipes: [] };
-      }
-      cache = recipes;
-      writeAllowed = true;
-      writesBlocked = false;
-      lastConfirmedRaw = raw;
-      return { status: 'ready', recipes: [...cache] };
+        lastConfirmedRaw = raw;
+        return { status: 'ready', recipes: [...cache] };
+      });
     },
 
     save(recipe) {
@@ -323,9 +450,39 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         const queueGuard = guardWrites();
         if (queueGuard) throw queueGuard;
         const index = cache.findIndex((r) => r.id === recipe.id);
+        // Create-vs-edit is decided by the presence of the editor's
+        // fence on the wire record (the draft propagates `localRev`
+        // iff `editBase` exists), NEVER by truthiness — a normalized
+        // legacy base of 0 is still an edit (Phase 4D §7.4).
+        const editing = (recipe as LocalRecipe).localRev != null;
+        if (editing) {
+          if (index < 0) {
+            // The record was released (migration) or deleted while the
+            // editor held it — resurrecting it would create a zombie
+            // duplicate. The draft survives; the caller may offer a
+            // "guardar como copia" (fresh id → clean create).
+            throw new LocalRecipeStoreError(
+              'released',
+              'the record no longer exists — released or deleted since the editor opened',
+            );
+          }
+          if ((cache[index]!.localRev ?? 0) !== (recipe as LocalRecipe).localRev) {
+            throw new LocalRecipeStoreError(
+              'stale-revision',
+              'the record changed since the editor opened — save rejected to protect the newer write',
+            );
+          }
+        } else if (index >= 0) {
+          // A create-path save colliding with a present id is
+          // ambiguous — fail closed instead of silently rebasing.
+          throw new LocalRecipeStoreError(
+            'stale-revision',
+            'a record with this id already exists — open the editor to change it',
+          );
+        }
         // localRev is the store-managed local fencing token (Phase 4D
         // compare-and-delete): bumped on EVERY persisted save, seeded at
-        // 1 on first write; the form never sets it.
+        // 1 on first write; persisted records always carry >= 1.
         const saved: LocalRecipe = {
           ...(recipe as LocalRecipe),
           localRev: (index >= 0 ? (cache[index]!.localRev ?? 0) : 0) + 1,
@@ -372,5 +529,56 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
     retryPendingWrite: () =>
       Promise.reject(new LocalRecipeStoreError('no-pending', 'local store has no pending writes')),
     discardPendingWrite: () => Promise.resolve(),
+
+    migrationRelease(id, expected) {
+      const guardError = guardWrites();
+      if (guardError) return Promise.reject(guardError);
+      const run = queue.then(async () => {
+        const queueGuard = guardWrites();
+        if (queueGuard) throw queueGuard;
+        // Authorization runs INSIDE the serialized queue position,
+        // after the compares pass and before the storage write is
+        // dispatched — a veto holds the release, touching nothing.
+        const index = cache.findIndex((r) => r.id === id);
+        if (index < 0) {
+          // NO ownership claim: bare absence never proves a
+          // migration-owned deletion (receipts land in 4D.2).
+          return { released: 'absent' as const };
+        }
+        const current = cache[index]!;
+        if ((current.localRev ?? 0) !== expected.expectedLocalRev) {
+          return { released: 'edited' as const };
+        }
+        // Authorization is explicit and synchronous — only an
+        // authorize('release') === true verdict may proceed.
+        if (!isReleaseAuthorized(expected)) {
+          return { released: 'held' as const };
+        }
+        const candidate = cache.filter((r) => r.id !== id);
+        try {
+          // The predicate is re-invoked inside the partition lock,
+          // immediately before setItem dispatches — a revocation
+          // landing while this release waited on the lock vetoes
+          // here. The check rides the SAME lock hold as the write
+          // (the partition lock is not reentrant — never acquire it
+          // twice).
+          await persistCandidate(candidate, () => {
+            if (!isReleaseAuthorized(expected)) throw new ReleaseHeldError();
+          });
+        } catch (e) {
+          // A held release leaves NOTHING behind: cache, persisted
+          // bytes and confirmations all untouched.
+          if (e instanceof ReleaseHeldError) return { released: 'held' as const };
+          throw e;
+        }
+        cache = candidate;
+        return { released: 'released' as const };
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
   };
 }

@@ -10,6 +10,12 @@ import {
   type SyncedRecipe,
 } from '../data/local-recipe';
 import {
+  claimPartition,
+  createPartitionClaim,
+  holdsPartitionClaim,
+  withPartitionLock,
+} from '../../sync/storage-partitions';
+import {
   createRecipesApi,
   mutableWireFields,
   recipeContentHash,
@@ -135,16 +141,9 @@ export interface RemoteRecipeStoreDeps {
 
 const LOAD_TIMEOUT = Symbol('load-timeout');
 
-/**
- * Cross-instance partition coordination (P1 storage): re-login under
- * the SAME user creates a new store generation while the old one may
- * still hold storage ops in flight — a stale setItem landing last would
- * clobber the new generation's cache. Every getItem/setItem on a
- * partition key serializes through `partitionLocks`; a persist executes
- * only while its store remains the latest claimed generation.
- */
-const partitionLocks = new Map<string, Promise<unknown>>();
-const partitionClaimants = new Map<string, symbol>();
+// Cross-instance partition coordination (P1 storage) lives in the
+// shared `storage-partitions` seam — the guest store and the migration
+// journal serialize on the same per-partition lock + claimant maps.
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -259,14 +258,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
   let pullSeq = 0;
   let queue: Promise<void> = Promise.resolve();
   /** This generation's claim on the partition — set at hydrate. */
-  const writerToken = Symbol('remote-store-writer');
-
-  const withPartitionLock = <T>(run: () => Promise<T>): Promise<T> => {
-    const prev = partitionLocks.get(key) ?? Promise.resolve();
-    const next = prev.then(run, run);
-    partitionLocks.set(key, next);
-    return next;
-  };
+  const writerToken = createPartitionClaim('remote-store-writer');
 
   const assertOwner = () => {
     if (!isOwner()) throw staleOwnerError();
@@ -288,8 +280,8 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
    * on the result: a skipped persist must never count as durable.
    */
   const persist = async (): Promise<boolean> =>
-    withPartitionLock(async () => {
-      if (partitionClaimants.get(key) !== writerToken) return false;
+    withPartitionLock(key, async () => {
+      if (!holdsPartitionClaim(key, writerToken)) return false;
       await storage.setItem(
         key,
         JSON.stringify({
@@ -461,11 +453,11 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
   };
 
   const loadCache = async (): Promise<RemoteCacheFile | null | 'corrupt' | 'timeout' | 'error'> =>
-    withPartitionLock(async () => {
+    withPartitionLock(key, async () => {
       // Hydrate claims the partition inside the lock: a stale
       // generation's in-flight write can only queue BEFORE this claim
       // (and land, consistent) or AFTER it (and be skipped in persist).
-      partitionClaimants.set(key, writerToken);
+      claimPartition(key, writerToken);
       let raw: string | null | typeof LOAD_TIMEOUT;
       try {
         raw = await withTimeout<string | null | typeof LOAD_TIMEOUT>(
@@ -962,6 +954,14 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         () => undefined,
       );
       return run;
+    },
+
+    // `local-` ids never live in an owner partition — the guest
+    // compare-and-delete is meaningless (and impossible) here.
+    migrationRelease() {
+      return Promise.reject(
+        new RemoteRecipeStoreError('invalid', 'migration release is a local-store operation'),
+      );
     },
   };
 
