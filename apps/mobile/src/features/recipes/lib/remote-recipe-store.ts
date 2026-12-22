@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { recipeSchema, type Recipe } from '@recipe-manager/shared';
+import { recipeSchema, type CreateRecipeRequest, type Recipe } from '@recipe-manager/shared';
 import { ApiError, ApiNetworkError, ApiTimeoutError, type ApiClient } from '@/lib/api-client';
 import { withTimeout } from '@/lib/withTimeout';
 import {
@@ -22,7 +22,12 @@ import {
   toSyncedRecipe,
   type RecipesApi,
 } from './sync-client';
-import type { HydrationResult, RecipeStore } from './local-recipe-store';
+import type {
+  HydrationResult,
+  MigrationDispatchBinding,
+  RecipeStore,
+  SaveOptions,
+} from './local-recipe-store';
 import { createId } from './recipe-photos';
 
 /**
@@ -114,7 +119,68 @@ interface PendingWriteIntent {
   contentHash?: string;
   /** Epoch ms when the intent was first marked unconfirmed. */
   markedAt: number;
+  /** Last observed settlement (§11) — absent in pre-4D.3 files. */
+  settlement?: Settlement;
 }
+
+/**
+ * Settlement vocabulary (design §11) — surfaced, never conflated:
+ * `operation-confirmed` ONLY on direct execution evidence (echo or a
+ * `replayed` answer); observed matching state is `desired-state-
+ * satisfied`; an unchanged rev is `not-landed-observed` (a late commit
+ * is still possible); a failed/ambiguous read is `operation-unresolved`.
+ */
+export type Settlement =
+  | 'operation-confirmed'
+  | 'desired-state-satisfied'
+  | 'not-landed-observed'
+  | 'operation-unresolved'
+  | 'conflicted';
+
+const SETTLEMENTS = new Set<string>([
+  'operation-confirmed',
+  'desired-state-satisfied',
+  'not-landed-observed',
+  'operation-unresolved',
+  'conflicted',
+]);
+const CLIENT_ID = /^(local|mr)-[A-Za-z0-9_-]{1,64}$/;
+const RUN_ID = /^mr-run-[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Durable create intent (Phase 4D.3, design §10) — persisted BEFORE the
+ * first dispatch; `fields` + `contentHash` + `clientId` are FROZEN: every
+ * retry, replay and recovery sends exactly these bytes. Keyed on
+ * `clientId` — an unconfirmed create legitimately has no cache record.
+ *
+ * `migration` binds the intent to `{runId, entrySeq}`: such an intent is
+ * NEVER auto-replayed by hydrate — only the engine may replay it, through
+ * the dispatch-position `authorize` gate (§10 P1-03).
+ */
+interface PendingCreateIntent {
+  kind: 'create';
+  clientId: string;
+  fields: Record<string, unknown>;
+  contentHash: string;
+  markedAt: number;
+  migration?: { runId: string; entrySeq: number };
+  /** `conflicted` → consumed: surfaced via `pendingCreates`, never replayed. */
+  settlement?: Settlement;
+}
+
+/** A surfaced create intent — what `pendingCreates()` exposes. */
+export interface PendingCreate {
+  clientId: string;
+  markedAt: number;
+  settlement?: Settlement;
+  migration?: { runId: string; entrySeq: number };
+  /** Migration-bound — held until the engine authorizes a replay. */
+  held: boolean;
+  /** `RECIPE_CLIENTID_CONFLICT` — never replayed; view server record / discard. */
+  conflicted: boolean;
+}
+
+type PersistedIntent = PendingWriteIntent | PendingCreateIntent;
 
 interface RemoteCacheFile {
   version: number;
@@ -124,8 +190,80 @@ interface RemoteCacheFile {
   /** Crash anchor: watermark captured before the (interrupted) scan. */
   pendingWatermark: number | null;
   recipes: SyncedRecipe[];
-  /** Persisted uncertain update/delete intents — absent in old files. */
-  pendingIntents?: PendingWriteIntent[];
+  /** Persisted unconfirmed intents (update/delete/create) — absent in old files. */
+  pendingIntents?: PersistedIntent[];
+}
+
+/** Remote-store surface beyond `RecipeStore` (Phase 4D.3). */
+export interface RemoteRecipeStore extends RecipeStore {
+  /** Persisted create intents — held (bound), uncertain or conflicted. */
+  pendingCreates(): PendingCreate[];
+  /**
+   * Engine-driven replay of a migration-bound create (§10): the binding
+   * must match the persisted `{runId, entrySeq}` EXACTLY and `authorize`
+   * is re-evaluated immediately before every transport handoff. Any
+   * mismatch or veto → `no-pending`, ZERO requests, intent held.
+   */
+  replayMigrationCreate(clientId: string, binding: MigrationDispatchBinding): Promise<SyncedRecipe>;
+  /** LOCAL drop of a create intent — cancels nothing server-side. */
+  discardPendingCreate(clientId: string): Promise<void>;
+  /** Last observed settlement for a server id (update/delete) or clientId (create). */
+  settlementOf(key: string): Settlement | undefined;
+}
+
+/**
+ * The dispatch-position veto (§10 P2-01). Deliberately NOT an
+ * `ApiError`: thrown inside `run`, it exits `authedRequest` without
+ * triggering the 401 refresh path, and settles as HELD — never as a
+ * dispatch.
+ */
+class MigrationNotAuthorizedError extends Error {
+  constructor() {
+    super('migration dispatch not authorized');
+    this.name = 'MigrationNotAuthorizedError';
+  }
+}
+
+/** Only an exact synchronous `true` authorizes — thenables are swallowed. */
+function isMigrationAuthorized(authorize: ((op: 'create') => boolean) | undefined): boolean {
+  if (typeof authorize !== 'function') return false;
+  let verdict: unknown;
+  try {
+    verdict = authorize('create');
+  } catch {
+    return false;
+  }
+  if (verdict != null && typeof (verdict as { then?: unknown }).then === 'function') {
+    (verdict as Promise<unknown>).then(undefined, () => undefined);
+    return false;
+  }
+  return verdict === true;
+}
+
+function isValidBindingShape(m: unknown): m is { runId: string; entrySeq: number } {
+  return (
+    isPlainObject(m) &&
+    typeof m.runId === 'string' &&
+    RUN_ID.test(m.runId) &&
+    Number.isInteger(m.entrySeq) &&
+    (m.entrySeq as number) >= 0
+  );
+}
+
+function isValidCreateIntent(p: Record<string, unknown>): boolean {
+  return (
+    p.kind === 'create' &&
+    p.serverId == null &&
+    typeof p.clientId === 'string' &&
+    CLIENT_ID.test(p.clientId) &&
+    isPlainObject(p.fields) &&
+    typeof p.contentHash === 'string' &&
+    p.contentHash.length > 0 &&
+    typeof p.markedAt === 'number' &&
+    Number.isFinite(p.markedAt) &&
+    (p.migration == null || isValidBindingShape(p.migration)) &&
+    (p.settlement == null || SETTLEMENTS.has(p.settlement as string))
+  );
 }
 
 export interface RemoteRecipeStoreDeps {
@@ -175,16 +313,29 @@ function parseCacheFile(raw: string, userId: string): RemoteCacheFile | null {
           !parsed.pendingIntents.every(
             (p) =>
               isPlainObject(p) &&
-              (p.kind === 'update' || p.kind === 'delete') &&
-              typeof p.serverId === 'string' &&
-              p.serverId.length > 0 &&
-              Number.isInteger(p.baseRev) &&
-              (p.baseRev as number) >= 0 &&
-              (p.contentHash == null || typeof p.contentHash === 'string') &&
-              (p.markedAt == null || typeof p.markedAt === 'number') &&
-              (p.kind !== 'update' || isPlainObject(p.fields)) &&
-              parsed.recipes.some((r) => (r as SyncedRecipe).id === p.serverId),
-          )))
+              // 4D.3 create intents key on clientId and need NO record
+              // association (an unconfirmed create has no cache record);
+              // a malformed one (non-record fields, bad clientId, missing
+              // hash, bad binding) corrupts the file (E4D.40).
+              (p.kind === 'create'
+                ? isValidCreateIntent(p)
+                : (p.kind === 'update' || p.kind === 'delete') &&
+                  typeof p.serverId === 'string' &&
+                  p.serverId.length > 0 &&
+                  Number.isInteger(p.baseRev) &&
+                  (p.baseRev as number) >= 0 &&
+                  (p.contentHash == null || typeof p.contentHash === 'string') &&
+                  (p.markedAt == null || typeof p.markedAt === 'number') &&
+                  (p.settlement == null || SETTLEMENTS.has(p.settlement as string)) &&
+                  (p.kind !== 'update' || isPlainObject(p.fields)) &&
+                  parsed.recipes.some((r) => (r as SyncedRecipe).id === p.serverId)),
+          ) ||
+          // One create intent per clientId — a duplicate key is ambiguous.
+          new Set(
+            parsed.pendingIntents
+              .filter((p) => p.kind === 'create')
+              .map((p) => (p as PendingCreateIntent).clientId),
+          ).size !== parsed.pendingIntents.filter((p) => p.kind === 'create').length))
     ) {
       return null;
     }
@@ -234,12 +385,13 @@ interface SaveIntent {
 }
 
 type MutationOutcome =
+  /** Observed matching state — `desired-state-satisfied`, never confirmed. */
   | { kind: 'confirmed'; recipe: SyncedRecipe | null }
   | { kind: 'conflicted'; recipe: SyncedRecipe }
   | { kind: 'gone' }
-  | { kind: 'unresolved' };
+  | { kind: 'unresolved'; settlement: 'not-landed-observed' | 'operation-unresolved' };
 
-export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStore {
+export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteRecipeStore {
   const storage = deps.storage ?? AsyncStorage;
   const api = deps.api ?? createRecipesApi(deps.client);
   const key = remoteCacheKey(deps.owner.userId);
@@ -255,6 +407,14 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
   let pendingWatermark: number | null = null;
   /** Persisted uncertain update/delete intents — replayable recovery. */
   let pendingIntents: PendingWriteIntent[] = [];
+  /** Persisted create intents (4D.3) — frozen, keyed on clientId. */
+  let createIntents: PendingCreateIntent[] = [];
+  /**
+   * Settlements of RESOLVED operations this session (§11) — keyed by
+   * server id (update/delete) or clientId (create). Pending intents
+   * carry theirs durably on the intent itself.
+   */
+  const settlements = new Map<string, Settlement>();
   let pullSeq = 0;
   let queue: Promise<void> = Promise.resolve();
   /** This generation's claim on the partition — set at hydrate. */
@@ -290,7 +450,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
           sinceSeq,
           pendingWatermark,
           recipes: cache,
-          pendingIntents,
+          pendingIntents: [...pendingIntents, ...createIntents],
         } satisfies RemoteCacheFile),
       );
       return true;
@@ -302,7 +462,11 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
    * The ORIGINAL baseRev is kept on re-mark (a retry re-marks after a
    * second uncertain attempt — the fence never moves).
    */
-  const markPending = (serverId: string, intent: SaveIntent): void => {
+  const markPending = (
+    serverId: string,
+    intent: SaveIntent,
+    settlement: 'not-landed-observed' | 'operation-unresolved' = 'operation-unresolved',
+  ): void => {
     const i = cache.findIndex((r) => r.id === serverId);
     if (i >= 0) cache[i] = { ...cache[i]!, pendingSync: true };
     const prev = pendingIntents.find((p) => p.serverId === serverId);
@@ -324,6 +488,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
               ? { contentHash: prev.contentHash }
               : {}),
           markedAt: prev?.markedAt ?? Date.now(),
+          settlement,
         },
       ]);
   };
@@ -365,6 +530,73 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     pendingIntents = pendingIntents.filter((p) => p.serverId !== serverId);
   };
 
+  /**
+   * Durable create intent BEFORE the first dispatch (E4D.38) — the same
+   * doctrine as `persistIntent`: a persistence failure or a skipped
+   * persist (newer generation claimed the partition) aborts BEFORE any
+   * network traffic, leaving no in-memory trace.
+   */
+  const persistCreateIntent = async (entry: PendingCreateIntent): Promise<void> => {
+    createIntents = createIntents.concat([entry]);
+    let written: boolean;
+    try {
+      written = await persist();
+    } catch (e) {
+      createIntents = createIntents.filter((c) => c !== entry);
+      throw e;
+    }
+    if (!written) {
+      createIntents = createIntents.filter((c) => c !== entry);
+      throw staleOwnerError();
+    }
+  };
+
+  const removeCreateIntent = (entry: PendingCreateIntent): void => {
+    createIntents = createIntents.filter((c) => c !== entry);
+  };
+
+  /** Replace an intent object in place (identity changes → stale ops see it). */
+  const replaceCreateIntent = (entry: PendingCreateIntent, next: PendingCreateIntent): void => {
+    createIntents = createIntents.map((c) => (c === entry ? next : c));
+  };
+
+  /**
+   * Settlement of pending update/delete intents resolved by PULLED state
+   * (E4D.36/37): the pulled doc IS the fetched record — content is
+   * compared against the intent before `desired-state-satisfied`; a feed
+   * observation is never `operation-confirmed`. Runs BEFORE `applyItem`
+   * clears the intent; only docs `applyItem` would actually apply count.
+   */
+  const notePulledResolution = async (items: Recipe[], deleted: string[]): Promise<void> => {
+    for (const doc of items) {
+      const p = pendingIntents.find((x) => x.serverId === doc.id);
+      if (!p) continue;
+      const cur = cache.find((r) => r.id === doc.id);
+      if (cur && cur.rev >= doc.rev) continue; // not applied → not resolved
+      if (p.kind === 'update' && p.contentHash != null) {
+        const same = p.contentHash === (await recipeContentHash(mutableWireFields(doc)));
+        settlements.set(doc.id, same ? 'desired-state-satisfied' : 'conflicted');
+      } else {
+        // A delete intent whose record is alive past baseRev — conflicted.
+        settlements.set(doc.id, 'conflicted');
+      }
+    }
+    for (const id of deleted) {
+      const p = pendingIntents.find((x) => x.serverId === id);
+      if (p) settlements.set(id, p.kind === 'delete' ? 'desired-state-satisfied' : 'conflicted');
+    }
+  };
+
+  /** Serialized op on the store queue — failures never poison the chain. */
+  const enqueue = <T>(op: () => Promise<T>): Promise<T> => {
+    const run = queue.then(op);
+    queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
   /** rev-gated pull application — pulled wins ONLY when strictly newer. */
   const applyItem = (doc: Recipe): void => {
     const synced = toSyncedRecipe(doc);
@@ -394,6 +626,8 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     for (let page = 0; page < MAX_FEED_PAGES; page += 1) {
       const res = await call((b) => api.changes(b, s, { limit: FEED_PAGE_LIMIT }));
       if (!live()) throw staleOwnerError();
+      await notePulledResolution(res.items, res.deleted);
+      if (!live()) throw staleOwnerError();
       res.items.forEach(applyItem);
       applyDeleted(res.deleted);
       if (res.nextSince <= s) return Math.max(s, res.nextSince);
@@ -411,13 +645,25 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     pendingWatermark = watermark;
     await persist();
     const scanned: SyncedRecipe[] = [];
+    const scannedDocs: Recipe[] = [];
     let cursor: string | undefined;
     do {
       const page = await call((b) => api.list(b, { cursor, limit: SCAN_PAGE_LIMIT }));
       if (!live()) throw staleOwnerError();
-      page.items.forEach((d) => scanned.push(toSyncedRecipe(d)));
+      page.items.forEach((d) => {
+        scannedDocs.push(d);
+        scanned.push(toSyncedRecipe(d));
+      });
       cursor = page.nextCursor;
     } while (cursor != null);
+    // Settlement of intents the authoritative scan resolves — moved rev
+    // compared on content; a record absent from the scan is deleted.
+    const scannedIds = new Set(scanned.map((r) => r.id));
+    await notePulledResolution(
+      scannedDocs,
+      pendingIntents.map((p) => p.serverId).filter((id) => !scannedIds.has(id)),
+    );
+    if (!live()) throw staleOwnerError();
     // The scan is authoritative — but a local pendingSync flag survives
     // at equal rev (the uncertain write may still be landing).
     const prior = new Map(cache.map((r) => [r.id, r]));
@@ -556,18 +802,23 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         await settleCache(() => applyDeleted([intent.serverId!]));
         // DELETE intent: gone = desired state satisfied. UPDATE intent:
         // the record is gone — the tombstone is the honest state.
+        if (intent.kind === 'delete') settlements.set(intent.serverId!, 'desired-state-satisfied');
         return { kind: 'gone' };
       }
-      return { kind: 'unresolved' };
+      // The fetch itself failed — nothing observed (E4D.37).
+      return { kind: 'unresolved', settlement: 'operation-unresolved' };
     }
     if (doc.rev === intent.baseRev) {
       // not-landed-observed — the write may still land; never settle failed.
-      return { kind: 'unresolved' };
+      return { kind: 'unresolved', settlement: 'not-landed-observed' };
     }
     if (intent.kind === 'update') {
       const synced = toSyncedRecipe(doc);
       const same = intent.contentHash === (await recipeContentHash(mutableWireFields(doc)));
       await settleCache(() => applyItem(doc));
+      // Matching content at a moved rev is OBSERVED state — possibly
+      // written by another client (E4D.35) — never `operation-confirmed`.
+      settlements.set(synced.id, same ? 'desired-state-satisfied' : 'conflicted');
       if (same) return { kind: 'confirmed', recipe: synced };
       const marked = { ...synced, conflicted: true as const };
       const i = cache.findIndex((r) => r.id === marked.id);
@@ -583,6 +834,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     // auto-replay (design §10.2 delete strictness).
     await settleCache(() => applyItem(doc));
     clearPending(doc.id);
+    settlements.set(doc.id, 'conflicted');
     return { kind: 'conflicted', recipe: { ...toSyncedRecipe(doc), conflicted: true } };
   };
 
@@ -607,6 +859,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
           if (i >= 0) cache[i] = marked;
           clearPending(marked.id);
         });
+        settlements.set(marked.id, 'conflicted');
         throw new RemoteRecipeStoreError(
           'conflict',
           'recipe changed on the server — local intent did not apply',
@@ -643,12 +896,14 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
     }
 
     // ── Uncertain outcome — ONE bounded reconcile (§6.1/§10.2) ──
+    let unresolved: 'not-landed-observed' | 'operation-unresolved' = 'operation-unresolved';
     try {
       if (intent.kind === 'create') {
         const synced = await reconcileCreate(intent);
         if (synced) return synced;
       } else {
         const outcome = await reconcileMutation(intent);
+        if (outcome.kind === 'unresolved') unresolved = outcome.settlement;
         if (outcome.kind === 'confirmed') return outcome.recipe!;
         if (outcome.kind === 'conflicted') {
           throw new RemoteRecipeStoreError(
@@ -675,7 +930,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       const i = cache.findIndex((r) => r.id === intent.serverId);
       if (i >= 0) {
         await settleCache(() => {
-          markPending(intent.serverId!, intent);
+          markPending(intent.serverId!, intent, unresolved);
         });
         throw new RemoteRecipeStoreError(
           'write-uncertain',
@@ -690,6 +945,165 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       'write-uncertain',
       'create outcome unknown — the server may have committed it; the draft stays local until a sync resolves the clientId',
     );
+  };
+
+  /**
+   * The ONE transport path for a persisted create intent — first send,
+   * 401-refresh retry, hydrate replay and engine replay all pass here.
+   * `run` re-checks, immediately before EVERY handoff (`authedRequest`
+   * may call it twice): owner binding, partition claim, intent still
+   * current (not discarded/superseded) and — for a bound intent — the
+   * engine's `authorize` (§10 P1/P2-01). The frozen bytes are sent
+   * verbatim: never the current local record.
+   */
+  const dispatchCreate = async (
+    entry: PendingCreateIntent,
+    authorize?: (op: 'create') => boolean,
+  ): Promise<SyncedRecipe> => {
+    const run = (bearer: string) => {
+      if (!isOwner() || !holdsPartitionClaim(key, writerToken)) throw staleOwnerError();
+      if (!createIntents.includes(entry)) {
+        throw new RemoteRecipeStoreError(
+          'no-pending',
+          'the create intent was discarded or superseded',
+        );
+      }
+      if (entry.migration && !isMigrationAuthorized(authorize)) {
+        throw new MigrationNotAuthorizedError();
+      }
+      return api.create(bearer, {
+        ...entry.fields,
+        clientId: entry.clientId,
+        contentHash: entry.contentHash,
+      } as CreateRecipeRequest);
+    };
+    try {
+      const { recipe: doc } = await call(run);
+      assertOwner();
+      // Echo `201` or `replayed` — direct execution evidence: the ONLY
+      // `operation-confirmed` (server dedups on the ORIGINAL create hash).
+      await settleCache(() => {
+        removeCreateIntent(entry);
+        applyItem(doc);
+      });
+      // Keyed by clientId AND by the now-proven server id — the echo
+      // or `replayed` answer attests the identity, so both lookups work.
+      settlements.set(entry.clientId, 'operation-confirmed');
+      settlements.set(doc.id, 'operation-confirmed');
+      return toSyncedRecipe(doc);
+    } catch (e) {
+      return settleCreateError(e, entry);
+    }
+  };
+
+  /** Create-specific settle — the persisted intent decides what survives. */
+  const settleCreateError = async (
+    err: unknown,
+    entry: PendingCreateIntent,
+  ): Promise<SyncedRecipe> => {
+    if (err instanceof MigrationNotAuthorizedError) {
+      // Veto at the handoff — nothing was sent by THIS attempt; the
+      // intent stays persisted (HELD) for an authorized replay.
+      throw new RemoteRecipeStoreError(
+        'no-pending',
+        'migration dispatch not authorized — the create intent stays held',
+      );
+    }
+    if (err instanceof RemoteRecipeStoreError) throw err;
+    if (!isOwner() || isStaleSession(err)) throw staleOwnerError();
+    const dropAndThrow = async (e: Error): Promise<never> => {
+      await settleCache(() => removeCreateIntent(entry));
+      throw e;
+    };
+    if (err instanceof ApiError) {
+      if (err.status === 409) {
+        // RECIPE_CLIENTID_CONFLICT — a foreign claim under the same key:
+        // consumed (never replayed, never overwritten) and surfaced via
+        // `pendingCreates` (view server record / discard locally).
+        const conflicted: PendingCreateIntent = { ...entry, settlement: 'conflicted' };
+        await settleCache(() => replaceCreateIntent(entry, conflicted));
+        settlements.set(entry.clientId, 'conflicted');
+        const carried = detailsRecipe(err);
+        throw new RemoteRecipeStoreError(
+          'conflict',
+          'another record already owns this clientId — the create did not apply',
+          [...cache],
+          carried ? { ...toSyncedRecipe(carried), conflicted: true } : undefined,
+        );
+      }
+      if (err.status === 410) {
+        // Tombstoned clientId — never resurrect.
+        return dropAndThrow(
+          new RemoteRecipeStoreError('gone', 'this clientId was deleted on the server', [...cache]),
+        );
+      }
+      if (err.status === 422) {
+        return dropAndThrow(
+          new RemoteRecipeStoreError('invalid', `server rejected the record: ${err.code}`),
+        );
+      }
+      if (!isUncertain(err)) return dropAndThrow(err);
+    } else if (!isUncertain(err)) {
+      return dropAndThrow(err as Error);
+    }
+    // ── Uncertain — ONE bounded clientId probe; the intent stays durable ──
+    let hit: SyncedRecipe | null = null;
+    let probeFailed = false;
+    try {
+      hit = await reconcileCreate({ kind: 'create', clientId: entry.clientId });
+    } catch (e) {
+      if (e instanceof RemoteRecipeStoreError) throw e;
+      probeFailed = true;
+    }
+    if (!isOwner()) throw staleOwnerError();
+    if (hit && !entry.migration) {
+      // Ordinary create (4C parity): the clientId doc is observed state —
+      // `desired-state-satisfied`, never `operation-confirmed`.
+      await settleCache(() => removeCreateIntent(entry));
+      settlements.set(entry.clientId, 'desired-state-satisfied');
+      settlements.set(hit.id, 'desired-state-satisfied');
+      return hit;
+    }
+    // A bound intent is NEVER consumed on feed evidence (§5 P1-02): a
+    // hit proves existence, not original-intent identity — only the
+    // authorized frozen replay decides. A complete probe with no hit is
+    // `not-landed-observed` (a late commit is still possible).
+    const settlement: Settlement =
+      probeFailed || hit ? 'operation-unresolved' : 'not-landed-observed';
+    if (createIntents.includes(entry)) {
+      await settleCache(() => replaceCreateIntent(entry, { ...entry, settlement }));
+    }
+    writesBlocked = true;
+    throw new RemoteRecipeStoreError(
+      'write-uncertain',
+      'create outcome unknown — the frozen intent stays persisted until a replay resolves it',
+    );
+  };
+
+  /**
+   * Ordinary (unbound) create intents replay automatically after a
+   * successful pull (§10, E4D.58) in `markedAt` order — migration-bound
+   * intents are NEVER touched here (E4D.56), and conflicted ones are
+   * consumed. An uncertain replay pauses the rest (`writesBlocked`).
+   */
+  const replayOrdinaryCreates = async (live: () => boolean): Promise<void> => {
+    const ordinary = createIntents
+      .filter((c) => !c.migration && c.settlement !== 'conflicted')
+      .sort((a, b) => a.markedAt - b.markedAt);
+    for (const entry of ordinary) {
+      if (!live() || writesBlocked) return;
+      try {
+        await enqueue(async () => {
+          const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+          if (queueGuard) throw queueGuard;
+          if (!createIntents.includes(entry)) return; // resolved meanwhile
+          await dispatchCreate(entry);
+        });
+      } catch {
+        // Surfaced via pendingCreates / writesBlocked — hydrate itself
+        // succeeded; the intent's own settle decided what survives.
+      }
+    }
   };
 
   return {
@@ -708,7 +1122,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         sinceSeq = file.sinceSeq;
         pendingWatermark = file.pendingWatermark;
         // Fully validated at parse (§4) — legacy files carry no field.
-        pendingIntents = file.pendingIntents ?? [];
+        const persisted = file.pendingIntents ?? [];
+        pendingIntents = persisted.filter((p): p is PendingWriteIntent => p.kind !== 'create');
+        createIntents = persisted.filter((p): p is PendingCreateIntent => p.kind === 'create');
         // Conservative recovery: a persisted intent means a write may
         // have dispatched before the process died — re-flag the record
         // so the block + UI survive until a pull or the user resolves
@@ -732,10 +1148,13 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       }
       writeAllowed = true;
       writesBlocked = false;
+      // After the pull completes — ordinary creates only (E4D.38/58).
+      await replayOrdinaryCreates(live);
+      if (!isOwner()) return { status: 'error', recipes: [] };
       return { status: cache.length > 0 ? 'ready' : 'empty', recipes: [...cache] };
     },
 
-    save(recipe) {
+    save(recipe, opts?: SaveOptions) {
       const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
       if (guard) return Promise.reject(guard);
       // Input shape: synced record → synced validator; local draft → local validator.
@@ -745,6 +1164,23 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       if (!valid) {
         return Promise.reject(
           new RemoteRecipeStoreError('invalid', 'recipe fails record validation'),
+        );
+      }
+      // Create options are validated — and the binding captured — at
+      // ENQUEUE: a caller mutating its opts object later changes nothing.
+      const migration = opts?.migration;
+      const optClientId = opts?.clientId;
+      const authorize = migration?.authorize;
+      const binding =
+        migration != null ? { runId: migration.runId, entrySeq: migration.entrySeq } : undefined;
+      if (
+        (opts != null && isSyncedRecipe(recipe) && (migration != null || optClientId != null)) ||
+        (optClientId != null &&
+          (typeof optClientId !== 'string' || !CLIENT_ID.test(optClientId))) ||
+        (migration != null && (!isValidBindingShape(binding) || typeof authorize !== 'function'))
+      ) {
+        return Promise.reject(
+          new RemoteRecipeStoreError('invalid', 'create options fail validation'),
         );
       }
       // The intent is drafted synchronously at enqueue time — the queued
@@ -779,40 +1215,69 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
           intent.serverId = recipe.id;
           intent.baseRev = recipe.rev;
         } else if (existing) {
+          if (binding) {
+            // A migration create never degrades into an update.
+            throw new RemoteRecipeStoreError(
+              'invalid',
+              'a migration create cannot target an existing record',
+            );
+          }
           intent.kind = 'update';
           intent.serverId = existing.id;
           intent.baseRev = existing.rev;
         } else {
-          intent.clientId = /^(local|mr)-[A-Za-z0-9_-]{1,64}$/.test(recipe.id)
-            ? recipe.id
-            : `mr-${createId()}`;
+          intent.clientId =
+            optClientId ?? (CLIENT_ID.test(recipe.id) ? recipe.id : `mr-${createId()}`);
+          if (createIntents.some((c) => c.clientId === intent.clientId)) {
+            // The frozen intent owns this key — a new payload under the
+            // same clientId would break replay identity.
+            throw new RemoteRecipeStoreError(
+              'writes-blocked',
+              'a create for this clientId is already pending — resolve it first',
+            );
+          }
         }
         const fields = mutableWireFields(recipe as OwnedRecipe);
         intent.contentHash = await recipeContentHash(fields);
-        if (intent.kind === 'update') intent.fields = fields as Record<string, unknown>;
+        if (intent.kind === 'create') {
+          // Re-check after the hash await, then FREEZE + persist before
+          // any traffic (E4D.38); dispatch passes the handoff gate.
+          const recheck = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+          if (recheck) throw recheck;
+          if (createIntents.some((c) => c.clientId === intent.clientId)) {
+            throw new RemoteRecipeStoreError(
+              'writes-blocked',
+              'a create for this clientId is already pending — resolve it first',
+            );
+          }
+          const entry: PendingCreateIntent = {
+            kind: 'create',
+            clientId: intent.clientId!,
+            fields: fields as Record<string, unknown>,
+            contentHash: intent.contentHash,
+            markedAt: Date.now(),
+            ...(binding ? { migration: binding } : {}),
+          };
+          // Never persist an intent that fails its own validator — it
+          // would corrupt the whole partition on the next hydrate.
+          if (!isValidCreateIntent(entry as unknown as Record<string, unknown>)) {
+            throw new RemoteRecipeStoreError('invalid', 'create intent fails validation');
+          }
+          await persistCreateIntent(entry);
+          return dispatchCreate(entry, authorize);
+        }
+        intent.fields = fields as Record<string, unknown>;
         // Durable intent BEFORE dispatch — a crash mid-flight leaves it
         // replayable; a persistence failure aborts before any traffic.
-        if (intent.kind === 'update') await persistIntent(intent);
+        await persistIntent(intent);
         try {
-          if (intent.kind === 'update') {
-            const { recipe: doc } = await call((b) =>
-              api.update(b, intent.serverId!, { ...fields, baseRev: intent.baseRev! }),
-            );
-            assertOwner();
-            const synced = toSyncedRecipe(doc);
-            await settleCache(() => applyItem(doc));
-            return synced;
-          }
           const { recipe: doc } = await call((b) =>
-            api.create(b, {
-              ...fields,
-              clientId: intent.clientId!,
-              contentHash: intent.contentHash!,
-            }),
+            api.update(b, intent.serverId!, { ...fields, baseRev: intent.baseRev! }),
           );
           assertOwner();
           const synced = toSyncedRecipe(doc);
           await settleCache(() => applyItem(doc));
+          settlements.set(synced.id, 'operation-confirmed');
           return synced;
         } catch (e) {
           return settleError(e, intent);
@@ -851,6 +1316,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
           await call((b) => api.remove(b, id, intent.baseRev!));
           assertOwner();
           await settleCache(() => applyDeleted([id]));
+          settlements.set(id, 'operation-confirmed');
         } catch (e) {
           // DELETE has its own reconcile strictness — handled inside
           // settleError via the mutation probe (410/404 = satisfied).
@@ -901,6 +1367,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
             await call((b) => api.remove(b, id, persisted.baseRev));
             assertOwner();
             await settleCache(() => applyDeleted([id]));
+            settlements.set(id, 'operation-confirmed');
           } catch (e) {
             await settleDeleteError(e, intent);
           }
@@ -923,6 +1390,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
           assertOwner();
           const synced = toSyncedRecipe(doc);
           await settleCache(() => applyItem(doc));
+          settlements.set(id, 'operation-confirmed');
           return synced;
         } catch (e) {
           return settleError(e, intent);
@@ -956,6 +1424,85 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       return run;
     },
 
+    pendingCreates(): PendingCreate[] {
+      return createIntents.map((c) => ({
+        clientId: c.clientId,
+        markedAt: c.markedAt,
+        ...(c.settlement ? { settlement: c.settlement } : {}),
+        ...(c.migration ? { migration: { ...c.migration } } : {}),
+        held: c.migration != null,
+        conflicted: c.settlement === 'conflicted',
+      }));
+    },
+
+    replayMigrationCreate(clientId: string, binding: MigrationDispatchBinding) {
+      const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+      if (guard) return Promise.reject(guard);
+      // Captured at ENQUEUE — later mutation of the caller's object is inert.
+      const expected =
+        binding != null ? { runId: binding.runId, entrySeq: binding.entrySeq } : null;
+      const authorize = binding?.authorize;
+      if (!isValidBindingShape(expected) || typeof authorize !== 'function') {
+        return Promise.reject(
+          new RemoteRecipeStoreError('invalid', 'migration binding fails validation'),
+        );
+      }
+      return enqueue(async () => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const entry = createIntents.find((c) => c.clientId === clientId);
+        if (!entry) {
+          throw new RemoteRecipeStoreError(
+            'no-pending',
+            'no persisted create intent for this clientId',
+          );
+        }
+        if (!entry.migration) {
+          throw new RemoteRecipeStoreError(
+            'invalid',
+            'ordinary create intents recover through hydrate, not the engine',
+          );
+        }
+        if (entry.settlement === 'conflicted') {
+          throw new RemoteRecipeStoreError(
+            'conflict',
+            'the create intent is conflicted — resolve it explicitly, never replay',
+          );
+        }
+        // The binding must name EXACTLY the persisted run/entry — a stale
+        // or foreign binding can never reauthorize the intent (held).
+        if (
+          entry.migration.runId !== expected.runId ||
+          entry.migration.entrySeq !== expected.entrySeq
+        ) {
+          throw new RemoteRecipeStoreError(
+            'no-pending',
+            'binding does not match the persisted migration intent — held',
+          );
+        }
+        return dispatchCreate(entry, authorize);
+      });
+    },
+
+    discardPendingCreate(clientId: string) {
+      return enqueue(async () => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const entry = createIntents.find((c) => c.clientId === clientId);
+        if (!entry) return;
+        // LOCAL drop only — a request already in flight may still land.
+        await settleCache(() => removeCreateIntent(entry));
+      });
+    },
+
+    settlementOf(key: string): Settlement | undefined {
+      return (
+        pendingIntents.find((p) => p.serverId === key)?.settlement ??
+        createIntents.find((c) => c.clientId === key)?.settlement ??
+        settlements.get(key)
+      );
+    },
+
     // `local-` ids never live in an owner partition — the guest
     // compare-and-delete is meaningless (and impossible) here.
     migrationRelease() {
@@ -984,6 +1531,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
             if (i >= 0) cache[i] = marked;
             clearPending(marked.id);
           });
+          settlements.set(marked.id, 'conflicted');
           throw new RemoteRecipeStoreError(
             'conflict',
             'recipe changed on the server — delete did not apply',
@@ -1000,6 +1548,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       }
       if (err.status === 410 || err.status === 404) {
         await settleCache(() => applyDeleted([intent.serverId!]));
+        settlements.set(intent.serverId!, 'desired-state-satisfied');
         return; // desired state satisfied — tombstone is truth
       }
       if (!isUncertain(err)) {
@@ -1011,10 +1560,12 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       throw err;
     }
     // Uncertain — ONE bounded GET probe.
+    let unresolved: 'not-landed-observed' | 'operation-unresolved' = 'operation-unresolved';
     try {
       const doc = (await call((b) => api.get(b, intent.serverId!))).recipe;
       if (doc.rev === intent.baseRev) {
         // not-landed-observed — mark pendingSync; never settle failed.
+        unresolved = 'not-landed-observed';
         throw new Error('unresolved');
       }
       // Alive past baseRev → another write committed — conflicted,
@@ -1026,6 +1577,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         if (i >= 0) cache[i] = marked;
         clearPending(marked.id);
       });
+      settlements.set(marked.id, 'conflicted');
       throw new RemoteRecipeStoreError(
         'conflict',
         'server state moved past the dispatched delete',
@@ -1036,6 +1588,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       if (e instanceof RemoteRecipeStoreError) throw e;
       if (e instanceof ApiError && (e.status === 410 || e.status === 404)) {
         await settleCache(() => applyDeleted([intent.serverId!]));
+        settlements.set(intent.serverId!, 'desired-state-satisfied');
         return; // gone = desired state satisfied
       }
       // Probe failed OR record still at baseRev → unresolved: mark pendingSync.
@@ -1043,7 +1596,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
       const i = cache.findIndex((r) => r.id === intent.serverId);
       if (i >= 0) {
         await settleCache(() => {
-          markPending(intent.serverId!, intent);
+          markPending(intent.serverId!, intent, unresolved);
         });
         throw new RemoteRecipeStoreError(
           'write-uncertain',

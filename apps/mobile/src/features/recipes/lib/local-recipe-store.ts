@@ -60,10 +60,30 @@ export type HydrationResult =
   | { status: 'error'; recipes: StoredRecipe[] }
   | { status: 'timeout' | 'corrupt'; recipes: [] };
 
+/**
+ * Migration binding for a create (Phase 4D.3, design §10 P1-03/P2-01):
+ * the persisted `kind:'create'` intent carries `{runId, entrySeq}` and
+ * is replayable ONLY through the engine; `authorize` is the synchronous
+ * dispatch-position gate evaluated immediately before EVERY transport
+ * handoff — only an exact `true` authorizes.
+ */
+export interface MigrationDispatchBinding {
+  runId: string;
+  entrySeq: number;
+  authorize: (op: 'create') => boolean;
+}
+
+/** Create options — honored by the remote store; the guest store ignores them. */
+export interface SaveOptions {
+  /** Overrides the id-derived idempotency key (P2-03 `mr-` replacement). */
+  clientId?: string;
+  migration?: MigrationDispatchBinding;
+}
+
 export interface RecipeStore {
   hydrate(): Promise<HydrationResult>;
   /** Create or update one recipe. Returns the persisted record. */
-  save(recipe: StoredRecipe): Promise<StoredRecipe>;
+  save(recipe: StoredRecipe, opts?: SaveOptions): Promise<StoredRecipe>;
   /**
    * Delete one recipe. `baseRev` is the revision the caller CONFIRMED
    * deleting — a synced store fences the DELETE with exactly that rev
