@@ -95,10 +95,35 @@ export interface RecipeStore {
    * ONLY when its `localRev` still equals `expectedLocalRev` — the
    * revision the migration entry snapshotted. Runs inside the same
    * serialized queue as saves, so no write can interleave between the
-   * compare and the delete. The remote implementation rejects
+   * compare and the delete. The removal and its `releaseReceipts[]`
+   * entry are committed in ONE partition write — a reader never sees
+   * one without the other. The remote implementation rejects
    * `'invalid'` — `local-` ids never live there.
    */
   migrationRelease(id: string, expected: MigrationReleaseExpected): Promise<MigrationReleaseResult>;
+  /**
+   * The validated `releaseReceipts[]` currently persisted on this
+   * partition — deletion-attribution evidence for the migration
+   * journal's reconcile (4D.2). A record absent WITHOUT a matching
+   * receipt is never proof of a migration-owned deletion. The remote
+   * store has no guest partition and returns `[]`.
+   */
+  releaseReceipts(): ReleaseReceipt[];
+}
+
+/**
+ * Durable deletion-attribution evidence (Phase 4D.2, §7.1): written in
+ * the SAME guest-partition `setItem` as the record removal — the two
+ * are atomic. A receipt attributes a deletion to the migration ONLY
+ * when `runId`, `entryId`, `localId` and `expectedLocalRev` ALL match
+ * the journal entry being recovered.
+ */
+export interface ReleaseReceipt {
+  runId: string;
+  entryId: string;
+  localId: string;
+  expectedLocalRev: number;
+  at: string;
 }
 
 /** The fence a migration release checks before deleting (4D.1 subset). */
@@ -118,17 +143,32 @@ export interface MigrationReleaseExpected {
    * zero writes.
    */
   authorize: (op: 'release') => boolean;
+  /**
+   * The receipt identity the migration engine binds this release to —
+   * REQUIRED: `{runId, entryId, localId, expectedLocalRev}` must match
+   * the record being released (`localId === id`, `expectedLocalRev`
+   * === the fence above); a missing or mismatched receipt fails closed
+   * as `'held'` — an unattributed deletion is never committed.
+   */
+  receipt: { runId: string; entryId: string; localId: string; expectedLocalRev: number };
 }
 
 export interface MigrationReleaseResult {
   /**
-   * `'released'` — the record was deleted and persisted.
-   * `'absent'`   — the record is gone already (no ownership claim —
-   *                receipts land in 4D.2).
+   * `'released'` — the record was deleted and persisted WITH its
+   *                receipt, or the record is absent AND a persisted
+   *                receipt matches ALL of `{runId, entryId, localId,
+   *                expectedLocalRev}` (the deletion already committed
+   *                — idempotent re-entry).
+   * `'absent'`   — the record is gone already with NO matching
+   *                receipt: ownership unattributable, never a
+   *                migration-owned-deletion claim (§7.5
+   *                `record-absent` → `release-uncertain`, HELD).
    * `'edited'`   — `localRev` moved since the snapshot: nothing
    *                deleted (the engine maps this to `review`).
-   * `'held'`     — `authorize('release')` vetoed at the commit
-   *                boundary: record, photos and favorites untouched.
+   * `'held'`     — `authorize('release')` vetoed, or the receipt
+   *                binding was missing/mismatched: record, photos and
+   *                favorites untouched.
    */
   released: 'released' | 'absent' | 'edited' | 'held';
 }
@@ -163,6 +203,46 @@ interface StorageAdapter {
 interface StoredFile {
   version: number;
   recipes: unknown[];
+  releaseReceipts?: unknown[];
+}
+
+function isRecordShape(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Receipt fields are validated fully — a malformed receipt fails the
+ * whole file closed, like a malformed record (§7.1: a receipt is
+ * never trusted unvalidated).
+ */
+function isValidReleaseReceipt(value: unknown): value is ReleaseReceipt {
+  return (
+    isRecordShape(value) &&
+    typeof value.runId === 'string' &&
+    value.runId !== '' &&
+    typeof value.entryId === 'string' &&
+    value.entryId !== '' &&
+    typeof value.localId === 'string' &&
+    value.localId.startsWith('local-') &&
+    typeof value.expectedLocalRev === 'number' &&
+    Number.isInteger(value.expectedLocalRev) &&
+    value.expectedLocalRev >= 0 &&
+    typeof value.at === 'string' &&
+    !Number.isNaN(Date.parse(value.at))
+  );
+}
+
+/** ALL four fields must match — partial matches attribute nothing (§7.1). */
+function receiptMatches(
+  receipt: ReleaseReceipt,
+  expected: { runId: string; entryId: string; localId: string; expectedLocalRev: number },
+): boolean {
+  return (
+    receipt.runId === expected.runId &&
+    receipt.entryId === expected.entryId &&
+    receipt.localId === expected.localId &&
+    receipt.expectedLocalRev === expected.expectedLocalRev
+  );
 }
 
 /**
@@ -206,13 +286,37 @@ function isReleaseAuthorized(expected: MigrationReleaseExpected): boolean {
 }
 
 /**
+ * The receipt binding must name THIS release exactly — a missing or
+ * mismatched binding fails closed: an unattributed deletion is never
+ * committed (§7.1).
+ */
+function receiptBinds(
+  receipt: MigrationReleaseExpected['receipt'],
+  id: string,
+  localRev: number,
+): boolean {
+  return (
+    receipt != null &&
+    typeof receipt === 'object' &&
+    typeof receipt.runId === 'string' &&
+    receipt.runId !== '' &&
+    typeof receipt.entryId === 'string' &&
+    receipt.entryId !== '' &&
+    receipt.localId === id &&
+    receipt.expectedLocalRev === localRev
+  );
+}
+
+/**
  * Recognizes ONLY a well-formed file of this storage version: correct
  * structure, every record passing validateStoredRecipe, unique ids.
  * Anything else returns null — unrecognizable content (bad version,
  * wrong shape, invalid records) can prove neither that a write landed
  * nor that it failed.
  */
-function parseStoredRecipes(raw: string): LocalRecipe[] | null {
+function parseStoredRecipes(
+  raw: string,
+): { recipes: LocalRecipe[]; releaseReceipts: ReleaseReceipt[] } | null {
   try {
     const parsed = JSON.parse(raw) as StoredFile;
     if (
@@ -222,11 +326,19 @@ function parseStoredRecipes(raw: string): LocalRecipe[] | null {
       !Array.isArray(parsed.recipes) ||
       !parsed.recipes.every((r) => validateStoredRecipe(r) !== null) ||
       // Duplicate recipe ids would silently overwrite each other.
-      new Set(parsed.recipes.map((r) => (r as LocalRecipe).id)).size !== parsed.recipes.length
+      new Set(parsed.recipes.map((r) => (r as LocalRecipe).id)).size !== parsed.recipes.length ||
+      // Receipts are validated fully — a malformed one fails the
+      // whole file closed (a receipt is never trusted unvalidated).
+      (parsed.releaseReceipts != null &&
+        (!Array.isArray(parsed.releaseReceipts) ||
+          !parsed.releaseReceipts.every(isValidReleaseReceipt)))
     ) {
       return null;
     }
-    return parsed.recipes as LocalRecipe[];
+    return {
+      recipes: parsed.recipes as LocalRecipe[],
+      releaseReceipts: (parsed.releaseReceipts ?? []) as ReleaseReceipt[],
+    };
   } catch {
     return null;
   }
@@ -244,6 +356,9 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
   // fresh, reliable hydrate() — conservative by design.
   let writesBlocked = false;
   let cache: LocalRecipe[] = [];
+  // Durable deletion-attribution evidence — persisted alongside the
+  // records in the SAME file so removal+receipt is ONE atomic write.
+  let receipts: ReleaseReceipt[] = [];
   // The exact bytes of the last confirmed persisted state — null when
   // the known state is "no file" (empty hydration, before any write).
   // Reconciliation is byte-exact: only what we provably know counts.
@@ -251,8 +366,8 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
   // Serializes every mutation — ordering guaranteed under concurrency.
   let queue: Promise<void> = Promise.resolve();
 
-  function serialize(recipes: LocalRecipe[]): string {
-    const payload: StoredFile = { version: STORAGE_VERSION, recipes };
+  function serialize(recipes: LocalRecipe[], releaseReceipts: ReleaseReceipt[] = receipts): string {
+    const payload: StoredFile = { version: STORAGE_VERSION, recipes, releaseReceipts };
     return JSON.stringify(payload);
   }
 
@@ -278,8 +393,10 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
     candidate: LocalRecipe[],
     /** Optional release authorization — re-validated inside the lock. */
     authorize?: () => void,
+    /** Receipt set to persist — defaults to the current one. */
+    nextReceipts: ReleaseReceipt[] = receipts,
   ): Promise<void> {
-    const expectedRaw = serialize(candidate);
+    const expectedRaw = serialize(candidate, nextReceipts);
     await withPartitionLock(GUEST_PARTITION_KEY, async () => {
       // A newer store generation claimed the partition — this persist
       // is skipped entirely: a stale generation's write may never
@@ -397,11 +514,12 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           writeAllowed = true;
           writesBlocked = false;
           cache = [];
+          receipts = [];
           lastConfirmedRaw = null;
           return { status: 'empty', recipes: [] };
         }
-        const recipes = parseStoredRecipes(raw);
-        if (recipes == null) {
+        const parsedFile = parseStoredRecipes(raw);
+        if (parsedFile == null) {
           // Surface WHY the payload failed — without this a rejected
           // record is indistinguishable from a missing one on-device.
           let parsed: StoredFile | undefined;
@@ -423,7 +541,8 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           writeAllowed = false;
           return { status: 'corrupt', recipes: [] };
         }
-        cache = recipes;
+        cache = parsedFile.recipes;
+        receipts = parsedFile.releaseReceipts;
         writeAllowed = true;
         writesBlocked = false;
         lastConfirmedRaw = raw;
@@ -530,6 +649,11 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       Promise.reject(new LocalRecipeStoreError('no-pending', 'local store has no pending writes')),
     discardPendingWrite: () => Promise.resolve(),
 
+    releaseReceipts() {
+      // Copies — callers never mutate the committed evidence.
+      return receipts.map((r) => ({ ...r }));
+    },
+
     migrationRelease(id, expected) {
       const guardError = guardWrites();
       if (guardError) return Promise.reject(guardError);
@@ -542,7 +666,16 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         const index = cache.findIndex((r) => r.id === id);
         if (index < 0) {
           // NO ownership claim: bare absence never proves a
-          // migration-owned deletion (receipts land in 4D.2).
+          // migration-owned deletion. Only a persisted receipt whose
+          // {runId, entryId, localId, expectedLocalRev} ALL match the
+          // caller's binding attributes the deletion to this
+          // migration (idempotent re-entry → 'released').
+          if (
+            receiptBinds(expected.receipt, id, expected.expectedLocalRev) &&
+            receipts.some((r) => receiptMatches(r, expected.receipt))
+          ) {
+            return { released: 'released' as const };
+          }
           return { released: 'absent' as const };
         }
         const current = cache[index]!;
@@ -550,11 +683,20 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           return { released: 'edited' as const };
         }
         // Authorization is explicit and synchronous — only an
-        // authorize('release') === true verdict may proceed.
-        if (!isReleaseAuthorized(expected)) {
+        // authorize('release') === true verdict may proceed. The
+        // receipt binding must name THIS release exactly — a missing
+        // or mismatched binding can never produce an attributed
+        // deletion.
+        if (
+          !receiptBinds(expected.receipt, id, expected.expectedLocalRev) ||
+          !isReleaseAuthorized(expected)
+        ) {
           return { released: 'held' as const };
         }
         const candidate = cache.filter((r) => r.id !== id);
+        // Removal + receipt ride the SAME candidate write — a reader
+        // can never observe one without the other (§7.1 atomicity).
+        const nextReceipts = [...receipts, { ...expected.receipt, at: new Date().toISOString() }];
         try {
           // The predicate is re-invoked inside the partition lock,
           // immediately before setItem dispatches — a revocation
@@ -562,9 +704,13 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           // here. The check rides the SAME lock hold as the write
           // (the partition lock is not reentrant — never acquire it
           // twice).
-          await persistCandidate(candidate, () => {
-            if (!isReleaseAuthorized(expected)) throw new ReleaseHeldError();
-          });
+          await persistCandidate(
+            candidate,
+            () => {
+              if (!isReleaseAuthorized(expected)) throw new ReleaseHeldError();
+            },
+            nextReceipts,
+          );
         } catch (e) {
           // A held release leaves NOTHING behind: cache, persisted
           // bytes and confirmations all untouched.
@@ -572,6 +718,7 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           throw e;
         }
         cache = candidate;
+        receipts = nextReceipts;
         return { released: 'released' as const };
       });
       queue = run.then(

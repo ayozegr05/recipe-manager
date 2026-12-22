@@ -18,6 +18,7 @@ const noPendingWrites = {
   retryPendingWrite: () => Promise.reject(new Error('no pending write')),
   discardPendingWrite: () => Promise.resolve(),
   migrationRelease: () => Promise.reject(new Error('not a local store')),
+  releaseReceipts: () => [],
 };
 
 // In-memory photo dir — exercises the real cleanupOrphanPhotos flow.

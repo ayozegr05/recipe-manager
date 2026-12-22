@@ -963,6 +963,11 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RecipeStor
         new RemoteRecipeStoreError('invalid', 'migration release is a local-store operation'),
       );
     },
+
+    // Release receipts are guest-partition evidence — none exist here.
+    releaseReceipts() {
+      return [];
+    },
   };
 
   /** DELETE-specific settle — 410/404 on the probe means satisfied. */
