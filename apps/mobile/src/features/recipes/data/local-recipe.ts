@@ -65,8 +65,12 @@ export interface LocalRecipe {
   tags: readonly string[];
   /**
    * Store-managed local revision — bumped by the local store on EVERY
-   * persisted save (Phase 4D migration compare-and-delete fence). The
-   * form never sets it; absent on pre-4C records reads as 0.
+   * persisted save (Phase 4D migration compare-and-delete fence);
+   * persisted records always carry `>= 1`. On the wire INTO `save()` it
+   * is the caller's edit fence: the draft propagates the `localRev`
+   * captured at editor open (`0` for a legacy record — the explicit
+   * "edit at base 0" marker, never a persisted value); absent means
+   * create. `localRev ?? 0` normalization makes absent read as 0.
    */
   localRev?: number;
   createdAt: string;
@@ -340,7 +344,10 @@ export function validateStoredRecipe(value: unknown): LocalRecipe | null {
     (value.localRev != null &&
       (typeof value.localRev !== 'number' ||
         !Number.isInteger(value.localRev) ||
-        value.localRev < 1)) ||
+        // 0 is the explicit legacy-edit base on wire candidates —
+        // persisted records always carry >= 1 (the store rewrites it),
+        // and a stored 0 reads identically to absent under `?? 0`.
+        value.localRev < 0)) ||
     !isValidIsoDate(value.createdAt) ||
     !isValidIsoDate(value.updatedAt)
   ) {

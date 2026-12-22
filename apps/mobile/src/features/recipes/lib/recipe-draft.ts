@@ -46,6 +46,16 @@ export function draftPhotoSource(photo: DraftPhoto): { uri: string } | undefined
 export interface RecipeDraft {
   /** Editing target — undefined while creating. */
   sourceRecipeId?: string;
+  /**
+   * Edit fence captured when the editor OPENED on an existing local
+   * record (Phase 4D): `localRev` freezes the record's store revision
+   * at that moment (`?? 0` for pre-localRev legacy records — `0` is an
+   * explicit base, still an edit, never a create). `undefined` marks a
+   * genuinely new recipe — create-vs-edit is decided by `editBase`
+   * PRESENCE, never by a truthy `localRev`. Synced records fence with
+   * the server `rev` instead — they carry no `editBase`.
+   */
+  editBase?: { recordId: string; localRev: number };
   title: string;
   description: string;
   categoryId: CategoryId | null;
@@ -81,6 +91,12 @@ export function emptyDraft(): RecipeDraft {
 export function draftFromRecipe(recipe: OwnedRecipe): RecipeDraft {
   return {
     sourceRecipeId: recipe.id,
+    // The guest-store fence freezes the record's CURRENT localRev —
+    // a legacy record without the field opens at base 0. Synced
+    // records carry no localRev: their fence is `rev`.
+    editBase: isSyncedRecipe(recipe)
+      ? undefined
+      : { recordId: recipe.id, localRev: recipe.localRev ?? 0 },
     title: recipe.title,
     description: recipe.description ?? '',
     categoryId: recipe.categoryId,
@@ -189,8 +205,8 @@ function isNewDraftDirty(draft: RecipeDraft): boolean {
 /** Field-level equality — used to decide the unsaved-changes prompt. */
 export function draftsEqual(a: RecipeDraft, b: RecipeDraft): boolean {
   return (
-    JSON.stringify({ ...a, sourceRecipeId: undefined }) ===
-    JSON.stringify({ ...b, sourceRecipeId: undefined })
+    JSON.stringify({ ...a, sourceRecipeId: undefined, editBase: undefined }) ===
+    JSON.stringify({ ...b, sourceRecipeId: undefined, editBase: undefined })
   );
 }
 
@@ -219,6 +235,11 @@ export function draftToRecipe(
       : photos[0]?.id;
   return {
     id: existing?.id ?? draft.sourceRecipeId ?? '',
+    // The editor's base rides the wire record: `localRev` present →
+    // the store treats the save as an EDIT fenced at that revision;
+    // absent (no `editBase`) → create. A legacy base of 0 is carried
+    // verbatim — presence, not truthiness, decides (Phase 4D §7.4).
+    localRev: draft.editBase?.localRev,
     title: draft.title.trim(),
     description: draft.description.trim() === '' ? undefined : draft.description.trim(),
     categoryId: draft.categoryId as CategoryId,
