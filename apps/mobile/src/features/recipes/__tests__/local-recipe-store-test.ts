@@ -1,8 +1,10 @@
 import {
   createLocalRecipeStore,
+  GUEST_PARTITION_KEY,
   LOCAL_RECIPES_STORAGE_KEY,
   STORAGE_VERSION,
 } from '../lib/local-recipe-store';
+import { withPartitionLock } from '../../sync/storage-partitions';
 import type { LocalRecipe } from '../data/local-recipe';
 
 /** In-memory storage adapter — exercises real store semantics. */
@@ -723,6 +725,63 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     });
     const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
     expect(file.recipes).toHaveLength(1);
+  });
+
+  it('authorization revoked while a release waits on the partition lock → held, zero writes', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a')); // committed at localRev 1
+    storage.setItem.mockClear();
+
+    // Hold the guest-partition lock — the release's persistCandidate
+    // must park behind it.
+    let unlock!: () => void;
+    const blocker = new Promise<void>((resolve) => (unlock = resolve));
+    const holding = withPartitionLock(GUEST_PARTITION_KEY, () => blocker);
+
+    // Enqueue the release with authorization VALID at enqueue time.
+    let allowed = true;
+    const release = store.migrationRelease('local-a', {
+      expectedLocalRev: 1,
+      authorize: () => {
+        if (!allowed) throw new Error('authorization revoked');
+      },
+    });
+    // Let the queued op run through its compares and park on the lock.
+    await new Promise((r) => setImmediate(r));
+    // The authorization is revoked BEFORE the lock frees — the veto
+    // must fire inside the lock, before any setItem dispatch.
+    allowed = false;
+    unlock();
+    await expect(release).resolves.toEqual({ released: 'held' });
+    await holding;
+
+    // Zero deletion writes; the record and its revision are intact.
+    expect(storage.setItem).not.toHaveBeenCalled();
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(1);
+    expect(file.recipes[0].localRev).toBe(1);
+  });
+
+  it('authorized release deletes and persists — the real dispatch path', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    let checks = 0;
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => {
+          checks += 1;
+        },
+      }),
+    ).resolves.toEqual({ released: 'released' });
+    // Authorized at the compare boundary AND re-validated at dispatch.
+    expect(checks).toBeGreaterThanOrEqual(2);
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(0);
   });
 
   it('a superseded generation never writes — partition claim skips its persist', async () => {

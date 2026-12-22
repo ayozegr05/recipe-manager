@@ -169,6 +169,18 @@ interface StoredFile {
 const LOAD_TIMEOUT = Symbol('load-timeout');
 
 /**
+ * Internal signal: the release's `authorize` predicate was revoked at
+ * the storage-dispatch boundary (inside the partition lock). Never
+ * surfaces to callers — `migrationRelease` maps it to `'held'`.
+ */
+class ReleaseHeldError extends Error {
+  constructor() {
+    super('release vetoed at the storage-dispatch boundary');
+    this.name = 'ReleaseHeldError';
+  }
+}
+
+/**
  * Recognizes ONLY a well-formed file of this storage version: correct
  * structure, every record passing validateStoredRecipe, unique ids.
  * Anything else returns null — unrecognizable content (bad version,
@@ -237,7 +249,11 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
    *                                             writes blocked until
    *                                             a reliable hydrate().
    */
-  async function persistCandidate(candidate: LocalRecipe[]): Promise<void> {
+  async function persistCandidate(
+    candidate: LocalRecipe[],
+    /** Optional release authorization — re-validated inside the lock. */
+    authorize?: () => void,
+  ): Promise<void> {
     const expectedRaw = serialize(candidate);
     await withPartitionLock(GUEST_PARTITION_KEY, async () => {
       // A newer store generation claimed the partition — this persist
@@ -248,6 +264,18 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           'stale-owner',
           'guest partition superseded by a newer store generation',
         );
+      }
+      // Authorization is RE-validated at the real dispatch boundary:
+      // a revocation landing while this op waited on the partition
+      // lock must veto the write before any bytes move. Once setItem
+      // IS dispatched its outcome is real or uncertain — never
+      // assumed cancelled.
+      if (authorize) {
+        try {
+          authorize();
+        } catch {
+          throw new ReleaseHeldError();
+        }
       }
       try {
         await storage.setItem(LOCAL_RECIPES_STORAGE_KEY, expectedRaw);
@@ -502,7 +530,20 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
           return { released: 'held' as const };
         }
         const candidate = cache.filter((r) => r.id !== id);
-        await persistCandidate(candidate);
+        try {
+          // The authorize predicate is re-invoked inside the
+          // partition lock, immediately before setItem dispatches —
+          // a revocation landing while this release waited on the
+          // lock vetoes here. The check rides the SAME lock hold as
+          // the write (the partition lock is not reentrant — never
+          // acquire it twice).
+          await persistCandidate(candidate, () => expected.authorize?.('release'));
+        } catch (e) {
+          // A held release leaves NOTHING behind: cache, persisted
+          // bytes and confirmations all untouched.
+          if (e instanceof ReleaseHeldError) return { released: 'held' as const };
+          throw e;
+        }
         cache = candidate;
         return { released: 'released' as const };
       });
