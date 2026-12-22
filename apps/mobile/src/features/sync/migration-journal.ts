@@ -203,6 +203,10 @@ export type JournalDecision =
   /** accepted + non-terminal run + NO live authz → resume required,
    *  zero dispatch (restart / JS reload — 4D.4r4). */
   | 'interrupted'
+  /** An abort was REQUESTED in this runtime but not yet durably
+   *  confirmed — the run is blocked and the outcome is uncertain:
+   *  zero dispatch, abort intent still in flight. */
+  | 'abort-pending'
   /** accepted + run.abortedAt — the batch is held, not replayable. */
   | 'aborted'
   /** accepted + run.doneAt — the batch completed. */
@@ -219,11 +223,20 @@ export interface JournalSnapshot {
   doc: MigrationJournalFile | null;
   decision: JournalDecision;
   /**
-   * True only while an `authz` record minted by THIS runtime names the
-   * current run — the ONLY live authorization. Durable consent is
-   * evidence of a prior decision, never a live grant.
+   * True only while the IN-MEMORY authorization handle of THIS store
+   * instance names the current run — minted solely by an explicit
+   * `authorizeRun` act, revoked immediately by abort/invalidation.
+   * The persisted `authz` marker is EVIDENCE — it never grants
+   * authorization by itself (a new instance or a late write can never
+   * resurrect a grant).
    */
   liveAuthorization: boolean;
+  /**
+   * An abort was requested for the current run in this runtime but the
+   * durable `abortedAt` is not yet persisted — the run is blocked and
+   * the outcome is uncertain (abort request ≠ durable confirmation).
+   */
+  abortRequested: boolean;
 }
 
 export class MigrationJournalError extends Error {
@@ -489,8 +502,43 @@ export function createMigrationJournal(
   let lastConfirmedRaw: string | null = null;
   /** A dispatched-but-unsettled write — surfaced, never interrupted. */
   let pendingWrite = false;
+  /**
+   * A durable doc was CONFIRMED this runtime (valid from-storage read
+   * or our own committed write): a later `null` read is a
+   * DISAPPEARANCE — quarantine, never a fresh "empty" journal.
+   */
+  let confirmedDocSeen = false;
+  /**
+   * THE live authorization — an in-memory handle bound to this owner,
+   * this store generation and one runId. Minted ONLY by an explicit
+   * `authorizeRun` act; revoked immediately on abort request, stale
+   * generation or invalidation. Persisted `authz` is evidence — it can
+   * never mint this handle (no pending or late write restores it).
+   */
+  let liveAuthzRunId: string | null = null;
+  /**
+   * The abort REQUEST (in-memory) — distinct from durable `abortedAt`:
+   * set synchronously on `abortRun`, so a persistence failure still
+   * leaves the run blocked and the state honestly uncertain. Cleared
+   * only by a fresh explicit `authorizeRun` for the same run.
+   */
+  let abortRequestedForRunId: string | null = null;
+  /**
+   * Monotonic token bumped on EVERY abort request — an `authorizeRun`
+   * observes it at call time; any newer abort landing before its write
+   * settles wins (no settling write restores the handle).
+   */
+  let abortRequestToken = 0;
+  /** Generation invalidated (logout/supersession) — mutations refuse. */
+  let dead = false;
 
   function guard(): MigrationJournalError | null {
+    if (dead) {
+      return new MigrationJournalError(
+        'stale-owner',
+        'journal generation invalidated — mutations refused',
+      );
+    }
     if (!hydrated) {
       return new MigrationJournalError('not-hydrated', 'journal used before hydrate()');
     }
@@ -542,6 +590,14 @@ export function createMigrationJournal(
       return { doc: null };
     }
     if (raw == null) {
+      // Absent file: legitimate ONLY before any confirmed doc existed.
+      // A previously-confirmed journal that vanishes is a
+      // DISAPPEARANCE — quarantine, never a rebuild or an overwrite:
+      // retention obligations ride on the last validated doc.
+      if (confirmedDocSeen) {
+        quarantined = true;
+        return { doc: null };
+      }
       return { doc: defaultDoc(ownerId), fromStorage: false };
     }
     const doc = parseDoc(raw);
@@ -555,6 +611,7 @@ export function createMigrationJournal(
       quarantined = true;
       return { doc: null };
     }
+    confirmedDocSeen = true;
     lastConfirmedRaw = raw;
     return { doc, fromStorage: true };
   }
@@ -578,8 +635,10 @@ export function createMigrationJournal(
     if (guardError) throw guardError;
     return withPartitionLock(journalKey, async () => {
       // A newer journal generation claimed the partition — this
-      // mutation is skipped entirely (never silently durable).
+      // mutation is skipped entirely (never silently durable) and the
+      // stale generation's authorization dies with it.
       if (!holdsPartitionClaim(journalKey, claim)) {
+        liveAuthzRunId = null;
         throw new MigrationJournalError(
           'stale-owner',
           'journal partition superseded by a newer generation',
@@ -599,6 +658,14 @@ export function createMigrationJournal(
         runtimeId,
         writeSeq: read.doc.writeSeq + 1,
       };
+      // Never persist a doc that fails its own validator — a broken
+      // mutation must not produce a corrupt journal.
+      if (validateJournalFile(stamped) == null) {
+        throw new MigrationJournalError(
+          'invalid',
+          'mutation produced an invalid journal doc — not persisted',
+        );
+      }
       const expectedRaw = JSON.stringify(stamped);
       pendingWrite = true;
       try {
@@ -620,6 +687,7 @@ export function createMigrationJournal(
           lastConfirmedRaw = expectedRaw;
           lastDoc = stamped;
           baselineSeq = stamped.writeSeq;
+          confirmedDocSeen = true;
           return out;
         }
         if (raw === lastConfirmedRaw) {
@@ -641,17 +709,24 @@ export function createMigrationJournal(
       lastConfirmedRaw = expectedRaw;
       lastDoc = stamped;
       baselineSeq = stamped.writeSeq;
+      confirmedDocSeen = true;
       return out;
     });
   }
 
+  /**
+   * Live authorization comes ONLY from the in-memory handle — never
+   * from `doc.authz` (evidence). A persisted marker minted by a
+   * previous instance, even in the same runtime, grants nothing to
+   * this generation until its own explicit `authorizeRun` act.
+   */
   function liveAuthorizationFor(doc: MigrationJournalFile): boolean {
-    return (
-      doc.authz != null &&
-      doc.run != null &&
-      doc.authz.runtimeId === runtimeId &&
-      doc.authz.runId === doc.run.id
-    );
+    return doc.run != null && liveAuthzRunId === doc.run.id;
+  }
+
+  /** Abort REQUEST for this run is in flight but not yet durable. */
+  function abortPendingFor(doc: MigrationJournalFile): boolean {
+    return doc.run != null && abortRequestedForRunId === doc.run.id;
   }
 
   return {
@@ -691,9 +766,11 @@ export function createMigrationJournal(
                   ? doc.run.doneAt != null
                     ? 'done'
                     : 'aborted'
-                  : liveAuth
-                    ? 'live'
-                    : 'interrupted';
+                  : abortPendingFor(doc)
+                    ? 'abort-pending' // abort intent ≠ durable confirmation
+                    : liveAuth
+                      ? 'live'
+                      : 'interrupted';
       return {
         hydrated,
         quarantined,
@@ -701,6 +778,7 @@ export function createMigrationJournal(
         doc,
         decision,
         liveAuthorization: liveAuth,
+        abortRequested: doc != null && abortPendingFor(doc),
       };
     },
 
@@ -739,6 +817,21 @@ export function createMigrationJournal(
      * extended — only a terminal run may be superseded.
      */
     async startRun(localIds: string[]): Promise<MigrationRun> {
+      // Freeze the batch SYNCHRONOUSLY at the call boundary — a caller
+      // mutating the original array during the await must never change
+      // what commits. Invalid or duplicate ids reject BEFORE any
+      // queueing or write.
+      const batch = [...localIds];
+      if (
+        batch.length === 0 ||
+        !batch.every((id) => typeof id === 'string' && id.startsWith('local-')) ||
+        new Set(batch).size !== batch.length
+      ) {
+        throw new MigrationJournalError(
+          'invalid',
+          'batch must be non-empty, unique `local-*` recipe ids',
+        );
+      }
       return mutate((doc) => {
         if (doc.run != null && !isTerminal(doc.run)) {
           throw new MigrationJournalError(
@@ -746,7 +839,7 @@ export function createMigrationJournal(
             'a non-terminal run already exists — the batch is stable',
           );
         }
-        const entries: MigrationEntry[] = localIds.map((localId, seq) => ({
+        const entries: MigrationEntry[] = batch.map((localId, seq) => ({
           seq,
           localId,
           clientId: CLIENT_ID.test(localId) ? localId : `mr-${Crypto.randomUUID()}`,
@@ -766,13 +859,19 @@ export function createMigrationJournal(
     },
 
     /**
-     * Live-runtime authorization (4D.4r4) — mints `authz` for `runId`
-     * in the CURRENT runtime: the explicit user act that turns durable
-     * consent into live authorization. Persists `{runtimeId, runId,
-     * at}` — a restart re-reads it as evidence only (`runtimeId` ≠
-     * current → `interrupted`).
+     * Live-runtime authorization (4D.4r4) — the ONLY explicit act that
+     * mints the in-memory authorization handle for `runId`, bound to
+     * this store generation. Persists `authz{runtimeId, runId, at}` as
+     * durable EVIDENCE; the live grant lives only in this instance —
+     * a restart, a sibling instance or a late write mints nothing.
+     * A fresh act also clears a pending abort intent for the run.
      */
     async authorizeRun(runId: string): Promise<void> {
+      // An authorizeRun invoked AFTER an abort was requested is itself
+      // the explicit renewal act — it may clear the pending flag. But
+      // ANY newer abort landing before this write settles wins: the
+      // observed token proves no revoke raced the act.
+      const observedAbortToken = abortRequestToken;
       await mutate((doc) => {
         if (doc.run == null) {
           throw new MigrationJournalError('no-run', 'no run to authorize');
@@ -794,17 +893,39 @@ export function createMigrationJournal(
           out: undefined,
         };
       });
+      // A newer abort requested while this write was in flight wins —
+      // the revoke stands; a settling write never restores the handle.
+      if (abortRequestToken !== observedAbortToken) return;
+      // The explicit act completed AND its evidence is durable —
+      // mint the live handle now (never before the write settles).
+      liveAuthzRunId = runId;
+      abortRequestedForRunId = null;
     },
 
     /**
-     * Explicit user abort — durable `run.abortedAt`: unfinished entries
-     * hold (done stays done — releases are never undone), and later
-     * mutations that require a live run veto on the fresh re-read.
+     * Explicit user abort — requested for `runId`. The request revokes
+     * the in-memory authorization IMMEDIATELY (before any write): even
+     * if `setItem` later fails, nothing may act under the old grant,
+     * the run stays blocked (`abort-pending`) and the uncertain state
+     * is surfaced. No pending or late write can restore the handle.
+     *
+     * `runId` binds the request to the expected run — a stale abort
+     * aimed at a superseded run can never abort the current one.
      */
-    async abortRun(): Promise<void> {
+    async abortRun(runId: string): Promise<void> {
+      // Revoke synchronously — abort REQUEST ≠ durable confirmation.
+      if (liveAuthzRunId === runId) liveAuthzRunId = null;
+      abortRequestedForRunId = runId;
+      abortRequestToken += 1;
       await mutate((doc) => {
         if (doc.run == null) {
           throw new MigrationJournalError('no-run', 'no run to abort');
+        }
+        if (doc.run.id !== runId) {
+          throw new MigrationJournalError(
+            'held',
+            'abort names a superseded run — the current run is untouched',
+          );
         }
         if (doc.run.doneAt != null) {
           throw new MigrationJournalError('held', 'a done run cannot be aborted');
@@ -825,18 +946,27 @@ export function createMigrationJournal(
      * patch applies, so an abort (or any write) landing first is seen
      * — journal order decides the race, never memory.
      *
+     * `expectedRunId` binds the update to the caller's run: a late op
+     * whose run was superseded (terminal → a NEW run started) names a
+     * different id → veto, zero writes — `seq` alone never identifies
+     * an entry across runs.
+     *
      * Identity fields (`seq`, `localId`, `clientId`) are immutable —
      * the persisted idempotency key is never re-minted (P2-03).
      *
      * `opts.requireLiveRun` — veto (`held`) when the run is
-     * aborted/done: an abort landing first is seen on the re-read.
-     * `opts.requireAuthz` — additionally requires the live-runtime
-     * authorization (§5 publication guard: durable consent alone never
-     * authorizes — an interrupted run vetoes). `opts.authorize` —
-     * synchronous `=== true` predicate evaluated on the FRESH doc
-     * (missing/false/async all veto, thenables swallowed).
+     * aborted/done OR an abort request is in flight (pending abort
+     * blocks live ops even before it lands durably).
+     * `opts.requireAuthz` — additionally requires the in-memory
+     * authorization handle (§5 publication guard: durable consent or
+     * persisted authz evidence alone never authorizes). `opts.authorize`
+     * — synchronous `=== true` predicate evaluated on the FRESH doc
+     * (missing/false/async all veto, thenables swallowed). Evidence-only
+     * updates (no require*) stay available on non-live runs — late
+     * arrival evidence never performs an authorized transition.
      */
     async updateEntry(
+      expectedRunId: string,
       seq: number,
       patch: Partial<Omit<MigrationEntry, 'seq' | 'localId' | 'clientId'>>,
       opts?: {
@@ -849,12 +979,19 @@ export function createMigrationJournal(
         if (doc.run == null) {
           throw new MigrationJournalError('no-run', 'no run to mutate');
         }
-        if (opts?.requireLiveRun === true && isTerminal(doc.run)) {
-          // The abort landed first — publication vetoes on re-read.
+        if (doc.run.id !== expectedRunId) {
+          // A late op on a superseded run — never modifies the new one.
+          throw new MigrationJournalError(
+            'held',
+            'operation names a superseded run — the current run is untouched',
+          );
+        }
+        if (opts?.requireLiveRun === true && (isTerminal(doc.run) || abortPendingFor(doc))) {
+          // The abort landed (or was requested) first — publication vetoes.
           throw new MigrationJournalError('held', 'run is not live — mutation vetoed');
         }
         if (opts?.requireAuthz === true && !liveAuthorizationFor(doc)) {
-          // Restart/interrupt: no current-runtime authz — held.
+          // Restart/interrupt/abort-revoked: no live handle — held.
           throw new MigrationJournalError('held', 'no live runtime authorization');
         }
         if (opts?.authorize != null && !authorized(opts.authorize)) {
@@ -894,6 +1031,16 @@ export function createMigrationJournal(
         }
         return read.doc;
       });
+    },
+
+    /**
+     * Invalidate this generation (logout/supersession): the in-memory
+     * authorization handle dies IMMEDIATELY and all later mutations
+     * refuse — nothing this instance can do revives the grant.
+     */
+    invalidate(): void {
+      liveAuthzRunId = null;
+      dead = true;
     },
   };
 }

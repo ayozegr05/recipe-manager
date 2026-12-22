@@ -175,7 +175,10 @@ describe('migration-journal', () => {
     const journal = createMigrationJournal(storage, OWNER);
     await journal.hydrate();
     const run = await journal.startRun(['local-a', 'local-b', 'local-c']);
-    await journal.updateEntry(1, { status: 'snapshotted', snapshot: validRecipe('local-b') });
+    await journal.updateEntry(run.id, 1, {
+      status: 'snapshotted',
+      snapshot: validRecipe('local-b'),
+    });
 
     // Simulated process death: a NEW journal instance over the same
     // storage — the persisted batch is replayed verbatim.
@@ -249,7 +252,7 @@ describe('migration-journal', () => {
     // The quarantined journal derives no usable decision — the stale
     // doc's authz can never become live authorization.
     expect(journal.snapshot().decision).toBe('unreadable');
-    await expect(journal.abortRun()).rejects.toMatchObject({ reason: 'quarantined' });
+    await expect(journal.abortRun(run.id)).rejects.toMatchObject({ reason: 'quarantined' });
   });
 
   it('caller timeout never frees the write — queued abort persists AFTER settle, in order', async () => {
@@ -275,7 +278,7 @@ describe('migration-journal', () => {
     await expect(callerView).resolves.toBe('timed-out');
 
     // A queued abort CANNOT persist ahead of the unsettled write.
-    const abortOp = journal.abortRun();
+    const abortOp = journal.abortRun(run.id);
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
     expect(storage.setItem).toHaveBeenCalledTimes(1); // still only the authz write
@@ -291,6 +294,9 @@ describe('migration-journal', () => {
     expect(file.run?.abortedAt).toBeDefined();
     expect(file.writeSeq).toBe(3); // startRun(1) → authz(2) → abort(3)
     expect(journal.snapshot().decision).toBe('aborted');
+    // The authz write settling AFTER the abort request restored no
+    // live handle — persisted evidence is never a grant.
+    expect(journal.snapshot().liveAuthorization).toBe(false);
   });
 
   it('abort racing a publication — journal order decides; later mutation vetoes', async () => {
@@ -302,8 +308,9 @@ describe('migration-journal', () => {
 
     // Enqueue abort THEN a publication — both serialize; the mutation
     // re-reads and sees the abort → vetoed.
-    const abort = journal.abortRun();
+    const abort = journal.abortRun(run.id);
     const publish = journal.updateEntry(
+      run.id,
       0,
       { status: 'snapshotted', snapshot: validRecipe('local-a') },
       { requireLiveRun: true },
@@ -320,35 +327,39 @@ describe('migration-journal', () => {
     const storage = fakeStorage();
     const journal = createMigrationJournal(storage, OWNER);
     await journal.hydrate();
-    await journal.startRun(['local-a']);
+    const run = await journal.startRun(['local-a']);
     storage.setItem.mockClear();
 
     // authorize false → held, zero writes.
     await expect(
-      journal.updateEntry(0, { status: 'snapshotted' }, { authorize: () => false }),
+      journal.updateEntry(run.id, 0, { status: 'snapshotted' }, { authorize: () => false }),
     ).rejects.toMatchObject({ reason: 'held' });
     // async callback → never authorized, rejection swallowed.
     await expect(
       journal.updateEntry(
+        run.id,
         0,
         { status: 'snapshotted' },
         { authorize: (async () => true) as unknown as () => boolean },
       ),
     ).rejects.toMatchObject({ reason: 'held' });
     // Identity fields are immutable — a JS caller patching clientId vetoes.
-    await expect(journal.updateEntry(0, { clientId: 'mr-forged' } as never)).rejects.toMatchObject({
+    await expect(
+      journal.updateEntry(run.id, 0, { clientId: 'mr-forged' } as never),
+    ).rejects.toMatchObject({
       reason: 'invalid',
     });
     expect(storage.setItem).not.toHaveBeenCalled();
 
     // requireAuthz without a live runtime authz → held (interrupted).
     await expect(
-      journal.updateEntry(0, { status: 'snapshotted' }, { requireAuthz: true }),
+      journal.updateEntry(run.id, 0, { status: 'snapshotted' }, { requireAuthz: true }),
     ).rejects.toMatchObject({ reason: 'held' });
     expect(storage.setItem).not.toHaveBeenCalled();
 
     // Valid path: authorize true + legal patch → applied, persisted.
     const entry = await journal.updateEntry(
+      run.id,
       0,
       { status: 'snapshotted', snapshot: validRecipe('local-a') },
       { requireLiveRun: true, authorize: () => true },
@@ -363,7 +374,7 @@ describe('migration-journal', () => {
     const storage = fakeStorage();
     const journal = createMigrationJournal(storage, OWNER);
     await journal.hydrate();
-    await journal.startRun(['local-a', 'local-b', 'local-c', 'local-d', 'local-e']);
+    const run = await journal.startRun(['local-a', 'local-b', 'local-c', 'local-d', 'local-e']);
     const states = [
       'operation-confirmed',
       'desired-state-satisfied',
@@ -372,12 +383,14 @@ describe('migration-journal', () => {
       'conflicted',
     ] as const;
     for (let i = 0; i < states.length; i++) {
-      await journal.updateEntry(i, { settlement: states[i] });
+      await journal.updateEntry(run.id, i, { settlement: states[i] });
     }
     const file = JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile;
     expect(file.run?.entries.map((e) => e.settlement)).toEqual([...states]);
     // An unknown settlement is rejected — never persisted.
-    await expect(journal.updateEntry(0, { settlement: 'saved' } as never)).rejects.toMatchObject({
+    await expect(
+      journal.updateEntry(run.id, 0, { settlement: 'saved' } as never),
+    ).rejects.toMatchObject({
       reason: 'invalid',
     });
   });
@@ -448,7 +461,192 @@ describe('migration-journal', () => {
       reason: 'write-uncertain',
     });
     expect(journal.snapshot().quarantined).toBe(true);
-    await expect(journal.abortRun()).rejects.toMatchObject({ reason: 'quarantined' });
+    await expect(journal.abortRun('run-x')).rejects.toMatchObject({ reason: 'quarantined' });
+  });
+
+  it('live authz is in-memory only — a sibling instance in the SAME runtime inherits nothing', async () => {
+    const storage = fakeStorage();
+    const j1 = createMigrationJournal(storage, OWNER); // default runtime
+    await j1.hydrate();
+    const run = await j1.startRun(['local-a']);
+    await j1.authorizeRun(run.id);
+    expect(j1.snapshot().liveAuthorization).toBe(true);
+    // Persisted evidence names the SAME runtime — still no grant.
+    const persisted = JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile;
+    expect(persisted.authz?.runId).toBe(run.id);
+
+    // A NEW journal instance — same runtime id — reads the doc: the
+    // persisted authz marker is evidence only, never a live grant.
+    const j2 = createMigrationJournal(storage, OWNER);
+    await j2.hydrate();
+    expect(j2.snapshot().liveAuthorization).toBe(false);
+    expect(j2.snapshot().decision).toBe('interrupted');
+    await expect(
+      j2.updateEntry(run.id, 0, { status: 'snapshotted' }, { requireAuthz: true }),
+    ).rejects.toMatchObject({ reason: 'held' });
+
+    // Only a fresh explicit act on THIS instance mints the handle.
+    await j2.authorizeRun(run.id);
+    expect(j2.snapshot().liveAuthorization).toBe(true);
+    await expect(
+      j2.updateEntry(run.id, 0, { status: 'snapshotted' }, { requireAuthz: true }),
+    ).resolves.toMatchObject({ status: 'snapshotted' });
+  });
+
+  it('abort revokes the in-memory handle even when setItem fails — run stays blocked', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    await journal.authorizeRun(run.id);
+    expect(journal.snapshot().liveAuthorization).toBe(true);
+
+    // The abort write fails — the authorization is revoked ANYWAY.
+    storage.setItem.mockRejectedValueOnce(new Error('io'));
+    await expect(journal.abortRun(run.id)).rejects.toMatchObject({ reason: 'write-failed' });
+    expect(journal.snapshot().liveAuthorization).toBe(false);
+    expect(journal.snapshot().abortRequested).toBe(true);
+    // The run is NOT durably aborted — the state is honestly uncertain.
+    expect(journal.snapshot().decision).toBe('abort-pending');
+    // Live ops stay blocked under the pending abort intent.
+    await expect(
+      journal.updateEntry(run.id, 0, { status: 'snapshotted' }, { requireLiveRun: true }),
+    ).rejects.toMatchObject({ reason: 'held' });
+    // Only a fresh explicit act recovers — authorizeRun renews it.
+    await journal.authorizeRun(run.id);
+    expect(journal.snapshot().decision).toBe('live');
+    expect(journal.snapshot().abortRequested).toBe(false);
+  });
+
+  it('abort during a pending write — no late settle or callback restores authorization', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    await journal.authorizeRun(run.id);
+    expect(journal.snapshot().liveAuthorization).toBe(true);
+
+    // Gate the next write — abort lands while a write is dispatched.
+    let releaseWrite!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseWrite = resolve));
+    storage.setItem.mockImplementationOnce((key: string, value: string) =>
+      gate.then(() => void map2set(storage.map, key, value)),
+    );
+    const updateOp = journal.updateEntry(run.id, 0, { status: 'snapshotted' });
+
+    // Abort REQUEST while the write is in flight — handle dies now.
+    const abortOp = journal.abortRun(run.id);
+    expect(journal.snapshot().liveAuthorization).toBe(false);
+    releaseWrite();
+    await expect(updateOp).resolves.toMatchObject({ status: 'snapshotted' });
+    // The settled write carried no authorization back — handle stays revoked.
+    expect(journal.snapshot().liveAuthorization).toBe(false);
+    await expect(abortOp).resolves.toBeUndefined();
+    expect(journal.snapshot().decision).toBe('aborted');
+    expect(journal.snapshot().liveAuthorization).toBe(false);
+  });
+
+  it('late ops bound by runId — a superseded run can never touch the current one', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const runA = await journal.startRun(['local-a']);
+    await journal.abortRun(runA.id);
+    const runB = await journal.startRun(['local-b']); // new run — seq 0 again
+    await journal.authorizeRun(runB.id);
+    storage.setItem.mockClear();
+
+    // A stale UPDATE for run A (same seq=0) → vetoed, zero writes.
+    await expect(journal.updateEntry(runA.id, 0, { status: 'snapshotted' })).rejects.toMatchObject({
+      reason: 'held',
+    });
+    // A stale ABORT for run A → vetoed — run B stays fully intact.
+    await expect(journal.abortRun(runA.id)).rejects.toMatchObject({ reason: 'held' });
+    expect(storage.setItem).not.toHaveBeenCalled();
+    const doc = journal.snapshot().doc!;
+    expect(doc.run?.id).toBe(runB.id);
+    expect(doc.run?.abortedAt).toBeUndefined();
+    expect(doc.run?.entries[0].localId).toBe('local-b');
+    expect(journal.snapshot().decision).toBe('live');
+  });
+
+  it('startRun freezes the batch — caller mutation of the array cannot extend it', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const ids = ['local-a'];
+    const op = journal.startRun(ids);
+    ids.push('local-b'); // caller mutates BEFORE the write completes
+    const run = await op;
+    expect(run.entries.map((e) => e.localId)).toEqual(['local-a']);
+    const file = JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile;
+    expect(file.run?.entries).toHaveLength(1);
+  });
+
+  it('startRun rejects invalid and duplicate ids before any write', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    for (const bad of [
+      [],
+      ['remote-id'],
+      [42] as unknown as string[],
+      ['local-a', 'local-a'],
+      ['local-a', 'not-local'],
+    ]) {
+      await expect(journal.startRun(bad as string[])).rejects.toMatchObject({
+        reason: 'invalid',
+      });
+    }
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(storage.map.has(KEY)).toBe(false);
+  });
+
+  it('a confirmed journal that vanishes → quarantine; never rebuilt or overwritten', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    await journal.authorizeRun(run.id);
+    const durableDoc = storage.map.get(KEY)!;
+    expect(durableDoc).toBeDefined();
+
+    // The file disappears — a `null` read after confirmed state is a
+    // DISAPPEARANCE, not an empty journal.
+    storage.getItem.mockResolvedValueOnce(null);
+    const result = await journal.refresh();
+    expect(result).toBeNull();
+    expect(journal.snapshot().quarantined).toBe(true);
+    expect(journal.snapshot().decision).toBe('unreadable');
+    // The last confirmed doc is retained — obligations stay derivable.
+    expect(journal.snapshot().doc?.run?.id).toBe(run.id);
+    // Zero overwrite attempts — a missing file is never recreated.
+    storage.setItem.mockClear();
+    await expect(journal.recordConsent('later')).rejects.toMatchObject({
+      reason: 'quarantined',
+    });
+    await expect(journal.startRun(['local-b'])).rejects.toMatchObject({
+      reason: 'quarantined',
+    });
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(storage.map.get(KEY)).toBe(durableDoc);
+  });
+
+  it('invalidate() kills the generation — handle dies, mutations refuse', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    await journal.authorizeRun(run.id);
+    expect(journal.snapshot().liveAuthorization).toBe(true);
+    journal.invalidate();
+    expect(journal.snapshot().liveAuthorization).toBe(false);
+    await expect(journal.abortRun(run.id)).rejects.toMatchObject({
+      reason: 'stale-owner',
+    });
+    await expect(journal.updateEntry(run.id, 0, { status: 'snapshotted' })).rejects.toMatchObject({
+      reason: 'stale-owner',
+    });
   });
 });
 
