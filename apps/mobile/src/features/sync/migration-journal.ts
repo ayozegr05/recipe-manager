@@ -634,6 +634,11 @@ export function createMigrationJournal(
     const guardError = guard();
     if (guardError) throw guardError;
     return withPartitionLock(journalKey, async () => {
+      // Re-validate generation/quarantine AFTER the lock wait — an
+      // invalidate() or quarantine landing while queued must stop the
+      // op before it reads or dispatches anything.
+      const lockedGuard = guard();
+      if (lockedGuard) throw lockedGuard;
       // A newer journal generation claimed the partition — this
       // mutation is skipped entirely (never silently durable) and the
       // stale generation's authorization dies with it.
@@ -651,6 +656,10 @@ export function createMigrationJournal(
           'journal read failed validation — mutations held',
         );
       }
+      // The read above awaited storage — re-check right before the
+      // dispatch decision (invalidate() may have landed meanwhile).
+      const preDispatchGuard = guard();
+      if (preDispatchGuard) throw preDispatchGuard;
       const { doc: next, out } = fn(read.doc);
       const stamped: MigrationJournalFile = {
         ...next,
@@ -721,7 +730,14 @@ export function createMigrationJournal(
    * this generation until its own explicit `authorizeRun` act.
    */
   function liveAuthorizationFor(doc: MigrationJournalFile): boolean {
-    return doc.run != null && liveAuthzRunId === doc.run.id;
+    return (
+      !dead &&
+      hydrated &&
+      !quarantined &&
+      doc.run != null &&
+      !isTerminal(doc.run) &&
+      liveAuthzRunId === doc.run.id
+    );
   }
 
   /** Abort REQUEST for this run is in flight but not yet durable. */
@@ -754,7 +770,7 @@ export function createMigrationJournal(
       const doc = lastDoc;
       const liveAuth = doc != null && liveAuthorizationFor(doc);
       const decision: JournalDecision =
-        !hydrated || quarantined || doc == null
+        dead || !hydrated || quarantined || doc == null
           ? 'unreadable'
           : doc.consent === 'pending'
             ? 'prompt'
@@ -896,6 +912,15 @@ export function createMigrationJournal(
       // A newer abort requested while this write was in flight wins —
       // the revoke stands; a settling write never restores the handle.
       if (abortRequestToken !== observedAbortToken) return;
+      // The generation died while the write was pending (the write is
+      // reconciled as landed evidence, never assumed cancelled) — NEVER
+      // mint a grant after invalidation.
+      if (dead || quarantined) {
+        throw new MigrationJournalError(
+          'stale-owner',
+          'journal generation invalidated before authorization could be granted',
+        );
+      }
       // The explicit act completed AND its evidence is durable —
       // mint the live handle now (never before the write settles).
       liveAuthzRunId = runId;

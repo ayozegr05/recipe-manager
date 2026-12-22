@@ -632,6 +632,95 @@ describe('migration-journal', () => {
     expect(storage.map.get(KEY)).toBe(durableDoc);
   });
 
+  it('invalidate() while a mutation waits for the lock → no setItem is dispatched', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    storage.setItem.mockClear();
+
+    // Hold the lock with a gated in-flight write.
+    let releaseWrite!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseWrite = resolve));
+    storage.setItem.mockImplementationOnce((key: string, value: string) =>
+      gate.then(() => void map2set(storage.map, key, value)),
+    );
+    const holder = journal.updateEntry(run.id, 0, { settlement: 'operation-confirmed' });
+    await new Promise((r) => setImmediate(r));
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+
+    // Queue a second mutation (passes the entry guard), THEN invalidate.
+    const queued = journal.updateEntry(run.id, 0, { status: 'snapshotted' });
+    journal.invalidate();
+    releaseWrite();
+    // The already-dispatched write is reconciled as landed, not cancelled.
+    await expect(holder).resolves.toMatchObject({ settlement: 'operation-confirmed' });
+    await expect(queued).rejects.toMatchObject({ reason: 'stale-owner' });
+    // Only the already-dispatched write ever reached storage.
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+    const file = JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile;
+    expect(file.run?.entries[0].status).toBe('queued');
+  });
+
+  it('invalidate() during a pending authorizeRun write → no grant minted afterwards', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+
+    let releaseWrite!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseWrite = resolve));
+    storage.setItem.mockImplementationOnce((key: string, value: string) =>
+      gate.then(() => void map2set(storage.map, key, value)),
+    );
+    const authzOp = journal.authorizeRun(run.id);
+    await new Promise((r) => setImmediate(r));
+    journal.invalidate();
+    releaseWrite();
+    // The dispatched write landed (not assumed cancelled) but nothing
+    // is granted to the dead generation.
+    await expect(authzOp).rejects.toMatchObject({ reason: 'stale-owner' });
+    expect(journal.snapshot().liveAuthorization).toBe(false);
+    expect(journal.snapshot().decision).toBe('unreadable');
+    expect((JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile).authz?.runId).toBe(run.id);
+  });
+
+  it('effective liveAuthorization is false when quarantined, invalidated or terminal', async () => {
+    // Quarantined: handle was minted, then the journal becomes unreadable.
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    await journal.authorizeRun(run.id);
+    expect(journal.snapshot().liveAuthorization).toBe(true);
+    storage.map.set(KEY, '{corrupt');
+    await journal.refresh();
+    expect(journal.snapshot().quarantined).toBe(true);
+    expect(journal.snapshot().liveAuthorization).toBe(false);
+    await expect(
+      journal.updateEntry(run.id, 0, { status: 'snapshotted' }, { requireAuthz: true }),
+    ).rejects.toMatchObject({ reason: 'quarantined' });
+
+    // Invalidated.
+    const s2 = fakeStorage();
+    const j2 = createMigrationJournal(s2, OWNER);
+    await j2.hydrate();
+    const r2 = await j2.startRun(['local-a']);
+    await j2.authorizeRun(r2.id);
+    j2.invalidate();
+    expect(j2.snapshot().liveAuthorization).toBe(false);
+
+    // Terminal (done): a stale handle never reads as live.
+    const s3 = fakeStorage();
+    const j3 = createMigrationJournal(s3, OWNER);
+    await j3.hydrate();
+    const r3 = await j3.startRun(['local-a']);
+    await j3.authorizeRun(r3.id);
+    await j3.abortRun(r3.id);
+    expect(j3.snapshot().liveAuthorization).toBe(false);
+    expect(j3.snapshot().decision).toBe('aborted');
+  });
+
   it('invalidate() kills the generation — handle dies, mutations refuse', async () => {
     const storage = fakeStorage();
     const journal = createMigrationJournal(storage, OWNER);
