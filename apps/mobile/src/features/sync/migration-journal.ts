@@ -730,9 +730,12 @@ export function createMigrationJournal(
    * this generation until its own explicit `authorizeRun` act.
    */
   function liveAuthorizationFor(doc: MigrationJournalFile): boolean {
+    // Losing the partition claim to a newer generation revokes the
+    // grant IMMEDIATELY — no write attempt needed to observe it.
     return (
       !dead &&
       hydrated &&
+      holdsPartitionClaim(journalKey, claim) &&
       !quarantined &&
       doc.run != null &&
       !isTerminal(doc.run) &&
@@ -915,7 +918,7 @@ export function createMigrationJournal(
       // The generation died while the write was pending (the write is
       // reconciled as landed evidence, never assumed cancelled) — NEVER
       // mint a grant after invalidation.
-      if (dead || quarantined) {
+      if (dead || quarantined || !holdsPartitionClaim(journalKey, claim)) {
         throw new MigrationJournalError(
           'stale-owner',
           'journal generation invalidated before authorization could be granted',

@@ -721,6 +721,46 @@ describe('migration-journal', () => {
     expect(j3.snapshot().decision).toBe('aborted');
   });
 
+  it('losing the partition claim revokes live authz immediately — no write needed', async () => {
+    const storage = fakeStorage();
+    // 1. A hydrates, starts and authorizes a run.
+    const a = createMigrationJournal(storage, OWNER);
+    await a.hydrate();
+    const run = await a.startRun(['local-a']);
+    await a.authorizeRun(run.id);
+    expect(a.snapshot().liveAuthorization).toBe(true);
+    expect(a.snapshot().decision).toBe('live');
+
+    // 2. B hydrates and claims the same partition.
+    const b = createMigrationJournal(storage, OWNER);
+    await b.hydrate();
+    const durable = storage.map.get(KEY);
+    storage.setItem.mockClear();
+
+    // 3. A reports no live authorization IMMEDIATELY — before any write.
+    expect(a.snapshot().liveAuthorization).toBe(false);
+    expect(a.snapshot().decision).not.toBe('live');
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    // 4. An authz-requiring op from A is vetoed and writes nothing.
+    await expect(
+      a.updateEntry(run.id, 0, { status: 'snapshotted' }, { requireAuthz: true }),
+    ).rejects.toMatchObject({ reason: 'stale-owner' });
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(storage.map.get(KEY)).toBe(durable);
+
+    // 5. B stays isolated: inherits nothing, then behaves validly.
+    expect(b.snapshot().liveAuthorization).toBe(false);
+    expect(b.snapshot().decision).toBe('interrupted');
+    await b.authorizeRun(run.id);
+    expect(b.snapshot().liveAuthorization).toBe(true);
+    await expect(
+      b.updateEntry(run.id, 0, { status: 'snapshotted' }, { requireAuthz: true }),
+    ).resolves.toMatchObject({ status: 'snapshotted' });
+    // A never regains authorization from B's activity.
+    expect(a.snapshot().liveAuthorization).toBe(false);
+  });
+
   it('invalidate() kills the generation — handle dies, mutations refuse', async () => {
     const storage = fakeStorage();
     const journal = createMigrationJournal(storage, OWNER);
