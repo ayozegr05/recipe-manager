@@ -22,6 +22,11 @@ function fakeStorage(initial?: string) {
   };
 }
 
+/** The receipt binding the migration engine supplies (4D.2, §7.1). */
+function receipt(localId: string, expectedLocalRev: number, runId = 'mr-run-t1') {
+  return { runId, entryId: `${runId}/0`, localId, expectedLocalRev };
+}
+
 function validRecipe(id = 'local-aaa'): LocalRecipe {
   return {
     id,
@@ -608,6 +613,7 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     const release = store.migrationRelease('local-a', {
       expectedLocalRev: 1,
       authorize: () => true,
+      receipt: receipt('local-a', 1),
     });
     await expect(save).resolves.toMatchObject({ id: 'local-a', localRev: 2 });
     await expect(release).resolves.toEqual({ released: 'edited' });
@@ -624,7 +630,11 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     await store.hydrate();
     await store.save(validRecipe('local-a'));
     await expect(
-      store.migrationRelease('local-a', { expectedLocalRev: 1, authorize: () => true }),
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1),
+      }),
     ).resolves.toEqual({
       released: 'released',
     });
@@ -673,6 +683,7 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     const release = store.migrationRelease('local-legacy', {
       expectedLocalRev: 0,
       authorize: () => true,
+      receipt: receipt('local-legacy', 0),
     });
     await expect(save).resolves.toMatchObject({ id: 'local-legacy', localRev: 1 });
     await expect(release).resolves.toEqual({ released: 'edited' });
@@ -685,7 +696,11 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     const store = createLocalRecipeStore(storage);
     await store.hydrate();
     await expect(
-      store.migrationRelease('local-legacy', { expectedLocalRev: 0, authorize: () => true }),
+      store.migrationRelease('local-legacy', {
+        expectedLocalRev: 0,
+        authorize: () => true,
+        receipt: receipt('local-legacy', 0),
+      }),
     ).resolves.toEqual({
       released: 'released',
     });
@@ -727,11 +742,16 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
         authorize: () => {
           throw new Error('aborted');
         },
+        receipt: receipt('local-a', 1),
       }),
     ).resolves.toEqual({ released: 'held' });
     // Absent record → 'absent', never an ownership claim.
     await expect(
-      store.migrationRelease('local-ghost', { expectedLocalRev: 1, authorize: () => true }),
+      store.migrationRelease('local-ghost', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-ghost', 1),
+      }),
     ).resolves.toEqual({
       released: 'absent',
     });
@@ -757,6 +777,7 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     const release = store.migrationRelease('local-a', {
       expectedLocalRev: 1,
       authorize: () => allowed,
+      receipt: receipt('local-a', 1),
     });
     // Let the queued op run through its compares and park on the lock.
     await new Promise((r) => setImmediate(r));
@@ -786,12 +807,17 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     await expect(
       store.migrationRelease('local-a', {
         expectedLocalRev: 1,
+        receipt: receipt('local-a', 1),
       } as Parameters<typeof store.migrationRelease>[1]),
     ).resolves.toEqual({ released: 'held' });
 
     // authorize returning false → held.
     await expect(
-      store.migrationRelease('local-a', { expectedLocalRev: 1, authorize: () => false }),
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => false,
+        receipt: receipt('local-a', 1),
+      }),
     ).resolves.toEqual({ released: 'held' });
 
     // An incorrect ASYNC callback returns a Promise — truthy but never
@@ -805,6 +831,7 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
           settled = true;
           return true;
         }) as unknown as () => boolean,
+        receipt: receipt('local-a', 1),
       }),
     ).resolves.toEqual({ released: 'held' });
     // Let the async predicate settle — swallowed, no unhandled rejection.
@@ -831,6 +858,7 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
           checks += 1;
           return true;
         },
+        receipt: receipt('local-a', 1),
       }),
     ).resolves.toEqual({ released: 'released' });
     // Authorized at the compare boundary AND re-validated at dispatch.
@@ -856,5 +884,181 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     await expect(genB.save(validRecipe('local-live'))).resolves.toMatchObject({
       id: 'local-live',
     });
+  });
+
+  // ── 4D.2: release receipts — atomic deletion attribution ──────────
+
+  it('release writes removal AND receipt in ONE partition write', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    await store.save(validRecipe('local-b'));
+    storage.setItem.mockClear();
+
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1, 'mr-run-42'),
+      }),
+    ).resolves.toEqual({ released: 'released' });
+
+    // Exactly ONE write committed — removal + receipt atomically.
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes.map((r: LocalRecipe) => r.id)).toEqual(['local-b']);
+    expect(file.releaseReceipts).toHaveLength(1);
+    const rc = file.releaseReceipts[0];
+    expect(rc).toMatchObject({
+      runId: 'mr-run-42',
+      entryId: 'mr-run-42/0',
+      localId: 'local-a',
+      expectedLocalRev: 1,
+    });
+    expect(typeof rc.at).toBe('string');
+    // The accessor exposes the same validated evidence.
+    expect(store.releaseReceipts()).toHaveLength(1);
+  });
+
+  it('absent record + MATCHING receipt → released (idempotent re-entry)', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    const expected = {
+      expectedLocalRev: 1,
+      authorize: () => true,
+      receipt: receipt('local-a', 1, 'mr-run-7'),
+    };
+    await store.migrationRelease('local-a', expected);
+    storage.setItem.mockClear();
+
+    // The release is re-run (journal reconcile after crash): the
+    // persisted receipt attributes the deletion — 'released', and
+    // NOTHING is rewritten.
+    await expect(store.migrationRelease('local-a', expected)).resolves.toEqual({
+      released: 'released',
+    });
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('absent record + NO matching receipt → absent — never a deletion claim', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    await store.save(validRecipe('local-b'));
+    await store.migrationRelease('local-a', {
+      expectedLocalRev: 1,
+      authorize: () => true,
+      receipt: receipt('local-a', 1, 'mr-run-7'),
+    });
+
+    // A different entry claims the SAME deleted record: mismatched
+    // entryId → not attributable → 'absent'.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: { ...receipt('local-a', 1, 'mr-run-7'), entryId: 'mr-run-7/9' },
+      }),
+    ).resolves.toEqual({ released: 'absent' });
+    // Mismatched run → 'absent'.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1, 'mr-run-OTHER'),
+      }),
+    ).resolves.toEqual({ released: 'absent' });
+    // Mismatched revision → 'absent'.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 2,
+        authorize: () => true,
+        receipt: receipt('local-a', 2, 'mr-run-7'),
+      }),
+    ).resolves.toEqual({ released: 'absent' });
+  });
+
+  it('missing or mismatched receipt binding → held, zero writes', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    storage.setItem.mockClear();
+
+    // Receipt naming a DIFFERENT record — never binds this release.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-b', 1),
+      }),
+    ).resolves.toEqual({ released: 'held' });
+    // Receipt rev disagreeing with the fence → held.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 9),
+      }),
+    ).resolves.toEqual({ released: 'held' });
+    // No receipt at all (JS caller bypassing the type) → held.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+      } as unknown as Parameters<typeof store.migrationRelease>[1]),
+    ).resolves.toEqual({ released: 'held' });
+
+    expect(storage.setItem).not.toHaveBeenCalled();
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(1);
+    expect(file.releaseReceipts ?? []).toHaveLength(0);
+  });
+
+  it('receipts survive restart and ride along ordinary saves', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    await store.save(validRecipe('local-b'));
+    await store.migrationRelease('local-a', {
+      expectedLocalRev: 1,
+      authorize: () => true,
+      receipt: receipt('local-a', 1, 'mr-run-9'),
+    });
+
+    // A new generation hydrates — the receipt is durable evidence.
+    const gen2 = createLocalRecipeStore(storage);
+    const result = await gen2.hydrate();
+    expect(result.status).toBe('ready');
+    expect(gen2.releaseReceipts()).toMatchObject([
+      { runId: 'mr-run-9', localId: 'local-a', expectedLocalRev: 1 },
+    ]);
+
+    // An ordinary save must carry receipts through — the file keeps
+    // the evidence across every persist.
+    await gen2.save(validRecipe('local-c'));
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.releaseReceipts).toHaveLength(1);
+    expect(file.recipes).toHaveLength(2);
+    expect(gen2.releaseReceipts()).toHaveLength(1);
+  });
+
+  it('malformed releaseReceipts → corrupt hydrate — fail closed', async () => {
+    const stored = JSON.stringify({
+      version: STORAGE_VERSION,
+      recipes: [validRecipe('local-a')],
+      releaseReceipts: [{ runId: 'mr-run-1', entryId: null }],
+    });
+    const storage = fakeStorage(stored);
+    const store = createLocalRecipeStore(storage);
+    expect((await store.hydrate()).status).toBe('corrupt');
+    await expect(store.save(validRecipe('local-b'))).rejects.toThrow('hydration failed');
+    // The file is never clobbered on a failed hydration.
+    expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBe(stored);
   });
 });

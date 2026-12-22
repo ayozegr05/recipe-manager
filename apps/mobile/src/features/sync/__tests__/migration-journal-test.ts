@@ -1,0 +1,458 @@
+// Deterministic uuid minting — shared setup leaves randomUUID unbacked
+// (same convention as recipe-photos-test).
+let mockUuidCounter = 0;
+jest.mock('expo-crypto', () => ({ randomUUID: () => `uuid-${++mockUuidCounter}` }));
+
+import {
+  createMigrationJournal,
+  migrationJournalKey,
+  MIGRATION_JOURNAL_VERSION,
+  type MigrationJournalFile,
+} from '../migration-journal';
+import type { LocalRecipe } from '../../recipes/data/local-recipe';
+
+/** In-memory storage adapter — exercises real journal semantics. */
+function fakeStorage() {
+  const map = new Map<string, string>();
+  return {
+    map,
+    getItem: jest.fn(async (key: string) => map.get(key) ?? null),
+    setItem: jest.fn(async (key: string, value: string) => {
+      map.set(key, value);
+    }),
+  };
+}
+
+const OWNER = 'user-a';
+const OTHER_OWNER = 'user-b';
+const KEY = migrationJournalKey(OWNER);
+
+function validRecipe(id = 'local-aaa'): LocalRecipe {
+  return {
+    id,
+    title: 'Mi receta',
+    categoryId: 'mains',
+    prepMinutes: 10,
+    minutes: 10,
+    difficulty: 'easy',
+    servings: 2,
+    photos: [],
+    ingredients: [{ id: 'i1', customName: 'Tamarindo', quantity: 2, unit: 'unit' }],
+    steps: [{ id: 's1', text: 'Mezclar todo.' }],
+    tags: [],
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+function storedDoc(doc: Partial<MigrationJournalFile>): string {
+  return JSON.stringify({
+    version: MIGRATION_JOURNAL_VERSION,
+    ownerId: OWNER,
+    runtimeId: 'rt-old',
+    writeSeq: 1,
+    consent: 'pending',
+    consentAt: '2026-01-01T00:00:00.000Z',
+    run: null,
+    ...doc,
+  });
+}
+
+describe('migration-journal', () => {
+  it('hydrates empty → consent pending → prompt decision', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    const result = await journal.hydrate();
+    expect(result.status).toBe('empty');
+    expect(result.doc?.consent).toBe('pending');
+    expect(journal.snapshot().decision).toBe('prompt');
+    expect(journal.snapshot().liveAuthorization).toBe(false);
+  });
+
+  it('E4D.6 (journal) — later/never persist durably; never is reversible to pending', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+
+    await journal.recordConsent('later');
+    expect(journal.snapshot().decision).toBe('suppressed');
+    expect(JSON.parse(storage.map.get(KEY)!).consent).toBe('later');
+
+    await journal.recordConsent('never');
+    expect(journal.snapshot().decision).toBe('suppressed');
+    expect(JSON.parse(storage.map.get(KEY)!).consent).toBe('never');
+
+    // 'never' survives a restart — durable suppression.
+    const gen2 = createMigrationJournal(storage, OWNER);
+    await gen2.hydrate();
+    expect(gen2.snapshot().doc?.consent).toBe('never');
+    expect(gen2.snapshot().decision).toBe('suppressed');
+
+    // Settings reversal: 'never' → 'pending' re-enables the prompt.
+    await gen2.recordConsent('pending');
+    expect(gen2.snapshot().decision).toBe('prompt');
+    expect(JSON.parse(storage.map.get(KEY)!).consent).toBe('pending');
+  });
+
+  it('E4D.54 — consent + batch commit in ONE write; batch is exactly the persisted list', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+
+    const run = await journal.startRun(['local-a', 'local-b']);
+    // ONE setItem carried consent:'accepted' AND the full run.
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+    const file = JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile;
+    expect(file.consent).toBe('accepted');
+    expect(file.run?.id).toBe(run.id);
+    expect(file.run?.entries.map((e) => e.localId)).toEqual(['local-a', 'local-b']);
+    // Entries minted 'queued' with stable clientIds.
+    expect(file.run?.entries[0]).toMatchObject({ seq: 0, status: 'queued', clientId: 'local-a' });
+    expect(journal.snapshot().decision).toBe('interrupted'); // accepted but no live authz yet
+
+    // A second start while the run is live → vetoed: the batch is
+    // NEVER rebuilt or extended.
+    await expect(journal.startRun(['local-c'])).rejects.toMatchObject({
+      reason: 'run-exists',
+    });
+    expect(storage.map.get(KEY)).toBe(JSON.stringify(file));
+  });
+
+  it('E4D.54 — crash mid-commit leaves no half-written doc (single write)', async () => {
+    const storage = fakeStorage();
+    storage.setItem.mockRejectedValueOnce(new Error('disk full'));
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    await expect(journal.startRun(['local-a'])).rejects.toMatchObject({
+      reason: 'write-failed',
+    });
+    // The rejection wrote NOTHING — a restart sees no file at all:
+    // unconsented, never a consent-without-batch state.
+    expect(storage.map.has(KEY)).toBe(false);
+    const gen2 = createMigrationJournal(storage, OWNER);
+    expect((await gen2.hydrate()).status).toBe('empty');
+    expect(gen2.snapshot().decision).toBe('prompt');
+  });
+
+  it('E4D.55 — accepted + missing run → unconsented (prompt), never rebuilt', async () => {
+    const storage = fakeStorage();
+    storage.map.set(KEY, storedDoc({ consent: 'accepted', run: null }));
+    const journal = createMigrationJournal(storage, OWNER);
+    const result = await journal.hydrate();
+    expect(result.status).toBe('ready');
+    expect(journal.snapshot().decision).toBe('prompt');
+    // No batch exists — a fresh run may be started (fresh consent).
+    await journal.startRun(['local-x']);
+    expect(journal.snapshot().doc?.run?.entries.map((e) => e.localId)).toEqual(['local-x']);
+  });
+
+  it('E4D.55/E4D.8 — malformed run → corrupt + quarantine; mutations held', async () => {
+    const storage = fakeStorage();
+    storage.map.set(
+      KEY,
+      storedDoc({
+        consent: 'accepted',
+        run: { id: 'not-a-run' } as unknown as MigrationJournalFile['run'],
+      }),
+    );
+    const journal = createMigrationJournal(storage, OWNER);
+    expect((await journal.hydrate()).status).toBe('corrupt');
+    expect(journal.snapshot().quarantined).toBe(true);
+    expect(journal.snapshot().decision).toBe('unreadable');
+    // Every mutation refuses — nothing is dispatched or deleted.
+    await expect(journal.recordConsent('later')).rejects.toMatchObject({
+      reason: 'quarantined',
+    });
+    await expect(journal.startRun(['local-a'])).rejects.toMatchObject({
+      reason: 'quarantined',
+    });
+    // The corrupt file is never clobbered.
+    expect(storage.map.get(KEY)).toContain('not-a-run');
+  });
+
+  it('E4D.8 — restart replays the persisted batch verbatim, in seq order', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a', 'local-b', 'local-c']);
+    await journal.updateEntry(1, { status: 'snapshotted', snapshot: validRecipe('local-b') });
+
+    // Simulated process death: a NEW journal instance over the same
+    // storage — the persisted batch is replayed verbatim.
+    const gen2 = createMigrationJournal(storage, OWNER, { runtimeId: 'rt-after-restart' });
+    const result = await gen2.hydrate();
+    expect(result.status).toBe('ready');
+    const doc = result.doc!;
+    expect(doc.run?.id).toBe(run.id);
+    expect(doc.run?.entries.map((e) => e.seq)).toEqual([0, 1, 2]);
+    expect(doc.run?.entries.map((e) => e.localId)).toEqual(['local-a', 'local-b', 'local-c']);
+    expect(doc.run?.entries[1]).toMatchObject({
+      status: 'snapshotted',
+      snapshot: { title: 'Mi receta' },
+    });
+    // Restart: consent evidence only — the run is interrupted until a
+    // fresh user act mints authz for THIS runtime.
+    expect(gen2.snapshot().decision).toBe('interrupted');
+    expect(gen2.snapshot().liveAuthorization).toBe(false);
+  });
+
+  it('restart safety — durable consent never auto-authorizes; fresh act mints live authz', async () => {
+    const storage = fakeStorage();
+    const rt1 = 'rt-first';
+    const j1 = createMigrationJournal(storage, OWNER, { runtimeId: rt1 });
+    await j1.hydrate();
+    const run = await j1.startRun(['local-a']);
+    await j1.authorizeRun(run.id);
+    expect(j1.snapshot().decision).toBe('live');
+    expect(j1.snapshot().liveAuthorization).toBe(true);
+
+    // JS reload: new runtime — the persisted authz belongs to rt-1.
+    const j2 = createMigrationJournal(storage, OWNER, { runtimeId: 'rt-second' });
+    await j2.hydrate();
+    expect(j2.snapshot().liveAuthorization).toBe(false);
+    expect(j2.snapshot().decision).toBe('interrupted');
+
+    // A fresh explicit user act in the CURRENT runtime restores it.
+    await j2.authorizeRun(run.id);
+    expect(j2.snapshot().decision).toBe('live');
+    const doc = j2.snapshot().doc!;
+    expect(doc.authz).toMatchObject({ runtimeId: 'rt-second', runId: run.id });
+  });
+
+  it('writeSeq regression (stale write overwrites newer doc) → quarantine', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER, { runtimeId: 'rt-a' });
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    await journal.authorizeRun(run.id); // baseline seq now 3
+    const baseline = journal.snapshot().doc!.writeSeq;
+    expect(baseline).toBeGreaterThanOrEqual(2);
+
+    // A late native write restores an OLDER doc (writeSeq 1) — stale
+    // DATA; its stale authz can never authorize.
+    storage.map.set(
+      KEY,
+      storedDoc({
+        writeSeq: 1,
+        consent: 'accepted',
+        authz: { runtimeId: 'rt-a', runId: run.id, at: '2026-01-01T00:00:00.000Z' },
+        run: {
+          id: run.id,
+          runtimeId: 'rt-old',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          entries: [],
+        },
+      }),
+    );
+    await journal.refresh();
+    expect(journal.snapshot().quarantined).toBe(true);
+    // The quarantined journal derives no usable decision — the stale
+    // doc's authz can never become live authorization.
+    expect(journal.snapshot().decision).toBe('unreadable');
+    await expect(journal.abortRun()).rejects.toMatchObject({ reason: 'quarantined' });
+  });
+
+  it('caller timeout never frees the write — queued abort persists AFTER settle, in order', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    storage.setItem.mockClear();
+
+    // Gate the next setItem — the write stays dispatched but unsettled.
+    let releaseWrite!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseWrite = resolve));
+    storage.setItem.mockImplementationOnce((key: string, value: string) =>
+      gate.then(() => void map2set(storage.map, key, value)),
+    );
+
+    // The caller DETACHES on timeout — the write itself continues.
+    const authzOp = journal.authorizeRun(run.id);
+    const callerView = Promise.race([
+      authzOp.then(() => 'settled'),
+      new Promise<'timed-out'>((r) => setTimeout(() => r('timed-out'), 20)),
+    ]);
+    await expect(callerView).resolves.toBe('timed-out');
+
+    // A queued abort CANNOT persist ahead of the unsettled write.
+    const abortOp = journal.abortRun();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    expect(storage.setItem).toHaveBeenCalledTimes(1); // still only the authz write
+
+    // Settle: journal order is durable order — authz lands first,
+    // then the abort; writeSeq strictly increasing.
+    releaseWrite();
+    await expect(authzOp).resolves.toBeUndefined();
+    await expect(abortOp).resolves.toBeUndefined();
+    expect(storage.setItem).toHaveBeenCalledTimes(2);
+    const file = JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile;
+    expect(file.authz?.runId).toBe(run.id);
+    expect(file.run?.abortedAt).toBeDefined();
+    expect(file.writeSeq).toBe(3); // startRun(1) → authz(2) → abort(3)
+    expect(journal.snapshot().decision).toBe('aborted');
+  });
+
+  it('abort racing a publication — journal order decides; later mutation vetoes', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-a']);
+    await journal.authorizeRun(run.id);
+
+    // Enqueue abort THEN a publication — both serialize; the mutation
+    // re-reads and sees the abort → vetoed.
+    const abort = journal.abortRun();
+    const publish = journal.updateEntry(
+      0,
+      { status: 'snapshotted', snapshot: validRecipe('local-a') },
+      { requireLiveRun: true },
+    );
+    await expect(abort).resolves.toBeUndefined();
+    await expect(publish).rejects.toMatchObject({ reason: 'held' });
+    // The entry is unchanged — nothing was written by the vetoed op.
+    const doc = journal.snapshot().doc!;
+    expect(doc.run?.entries[0].status).toBe('queued');
+    expect(doc.run?.abortedAt).toBeDefined();
+  });
+
+  it('updateEntry guards — authorize === true only; async vetoed; identity immutable', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    await journal.startRun(['local-a']);
+    storage.setItem.mockClear();
+
+    // authorize false → held, zero writes.
+    await expect(
+      journal.updateEntry(0, { status: 'snapshotted' }, { authorize: () => false }),
+    ).rejects.toMatchObject({ reason: 'held' });
+    // async callback → never authorized, rejection swallowed.
+    await expect(
+      journal.updateEntry(
+        0,
+        { status: 'snapshotted' },
+        { authorize: (async () => true) as unknown as () => boolean },
+      ),
+    ).rejects.toMatchObject({ reason: 'held' });
+    // Identity fields are immutable — a JS caller patching clientId vetoes.
+    await expect(journal.updateEntry(0, { clientId: 'mr-forged' } as never)).rejects.toMatchObject({
+      reason: 'invalid',
+    });
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    // requireAuthz without a live runtime authz → held (interrupted).
+    await expect(
+      journal.updateEntry(0, { status: 'snapshotted' }, { requireAuthz: true }),
+    ).rejects.toMatchObject({ reason: 'held' });
+    expect(storage.setItem).not.toHaveBeenCalled();
+
+    // Valid path: authorize true + legal patch → applied, persisted.
+    const entry = await journal.updateEntry(
+      0,
+      { status: 'snapshotted', snapshot: validRecipe('local-a') },
+      { requireLiveRun: true, authorize: () => true },
+    );
+    expect(entry.status).toBe('snapshotted');
+    expect(entry.clientId).toBe('local-a'); // never re-minted (E4D.9)
+    const file = JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile;
+    expect(file.run?.entries[0].status).toBe('snapshotted');
+  });
+
+  it('E4D.33 — settlement vocabulary persisted distinctly; unknown values fail closed', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    await journal.startRun(['local-a', 'local-b', 'local-c', 'local-d', 'local-e']);
+    const states = [
+      'operation-confirmed',
+      'desired-state-satisfied',
+      'not-landed-observed',
+      'operation-unresolved',
+      'conflicted',
+    ] as const;
+    for (let i = 0; i < states.length; i++) {
+      await journal.updateEntry(i, { settlement: states[i] });
+    }
+    const file = JSON.parse(storage.map.get(KEY)!) as MigrationJournalFile;
+    expect(file.run?.entries.map((e) => e.settlement)).toEqual([...states]);
+    // An unknown settlement is rejected — never persisted.
+    await expect(journal.updateEntry(0, { settlement: 'saved' } as never)).rejects.toMatchObject({
+      reason: 'invalid',
+    });
+  });
+
+  it('E4D.9 — clientId binding: localId reused when valid; mr- minted + frozen otherwise', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+    const run = await journal.startRun(['local-abc', 'local-ñ space!!']);
+    const [a, b] = run.entries;
+    expect(a.clientId).toBe('local-abc'); // conforms → reused verbatim
+    expect(b.clientId).toMatch(/^mr-[A-Za-z0-9_-]+$/); // minted once
+    // Restart: the minted clientId is persisted verbatim — never re-minted.
+    const gen2 = createMigrationJournal(storage, OWNER);
+    await gen2.hydrate();
+    expect(gen2.snapshot().doc?.run?.entries[1].clientId).toBe(b.clientId);
+  });
+
+  it('owner isolation — A’s journal never leaks into B’s partition', async () => {
+    const storage = fakeStorage();
+    const ja = createMigrationJournal(storage, OWNER);
+    const jb = createMigrationJournal(storage, OTHER_OWNER);
+    await ja.hydrate();
+    await jb.hydrate();
+    await ja.startRun(['local-a']);
+    await ja.authorizeRun(ja.snapshot().doc!.run!.id);
+    // B sees nothing of A — independent doc, independent decisions.
+    expect(jb.snapshot().doc?.consent).toBe('pending');
+    expect(jb.snapshot().doc?.run).toBeNull();
+    expect(storage.map.has(migrationJournalKey(OTHER_OWNER))).toBe(false);
+    expect(migrationJournalKey(OWNER)).not.toBe(migrationJournalKey(OTHER_OWNER));
+  });
+
+  it('superseded generation never writes — stale-owner on the journal partition', async () => {
+    const storage = fakeStorage();
+    const genA = createMigrationJournal(storage, OWNER);
+    await genA.hydrate();
+    const genB = createMigrationJournal(storage, OWNER);
+    await genB.hydrate(); // claims the partition
+    await expect(genA.recordConsent('never')).rejects.toMatchObject({
+      reason: 'stale-owner',
+    });
+    expect(storage.map.has(KEY)).toBe(false);
+    await expect(genB.recordConsent('never')).resolves.toBeUndefined();
+  });
+
+  it('write-uncertain reconcile — landed write confirms; unknown → quarantine', async () => {
+    const storage = fakeStorage();
+    const journal = createMigrationJournal(storage, OWNER);
+    await journal.hydrate();
+
+    // setItem rejects but the bytes landed — reconcile confirms them.
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      storage.map.set(key, value);
+      throw new Error('raised after flush');
+    });
+    await expect(journal.recordConsent('later')).resolves.toBeUndefined();
+    expect(JSON.parse(storage.map.get(KEY)!).consent).toBe('later');
+    expect(journal.snapshot().quarantined).toBe(false);
+
+    // setItem rejects AND the bytes did NOT land but storage shows
+    // neither candidate nor last-confirmed → uncertain → quarantine.
+    storage.setItem.mockImplementationOnce(async () => {
+      storage.map.set(KEY, JSON.stringify({ garbage: true }));
+      throw new Error('io');
+    });
+    await expect(journal.recordConsent('never')).rejects.toMatchObject({
+      reason: 'write-uncertain',
+    });
+    expect(journal.snapshot().quarantined).toBe(true);
+    await expect(journal.abortRun()).rejects.toMatchObject({ reason: 'quarantined' });
+  });
+});
+
+/** Tiny indirection so the gated setItem writes into the map on resolve. */
+function map2set(map: Map<string, string>, key: string, value: string) {
+  map.set(key, value);
+}
