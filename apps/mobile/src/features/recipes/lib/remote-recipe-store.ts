@@ -20,6 +20,7 @@ import {
   mutableWireFields,
   recipeContentHash,
   toSyncedRecipe,
+  type MutableContentLike,
   type RecipesApi,
 } from './sync-client';
 import type {
@@ -146,6 +147,8 @@ const SETTLEMENTS = new Set<string>([
 ]);
 const CLIENT_ID = /^(local|mr)-[A-Za-z0-9_-]{1,64}$/;
 const RUN_ID = /^mr-run-[A-Za-z0-9_-]{1,64}$/;
+/** Exact SHA-256 lowercase-hex digest — anything else is malformed (E4D.40). */
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 /**
  * Durable create intent (Phase 4D.3, design §10) — persisted BEFORE the
@@ -178,6 +181,8 @@ export interface PendingCreate {
   held: boolean;
   /** `RECIPE_CLIENTID_CONFLICT` — never replayed; view server record / discard. */
   conflicted: boolean;
+  /** Frozen bytes fail their content hash — held for review, never dispatched. */
+  corrupt: boolean;
 }
 
 type PersistedIntent = PendingWriteIntent | PendingCreateIntent;
@@ -258,7 +263,7 @@ function isValidCreateIntent(p: Record<string, unknown>): boolean {
     CLIENT_ID.test(p.clientId) &&
     isPlainObject(p.fields) &&
     typeof p.contentHash === 'string' &&
-    p.contentHash.length > 0 &&
+    SHA256_HEX.test(p.contentHash) &&
     typeof p.markedAt === 'number' &&
     Number.isFinite(p.markedAt) &&
     (p.migration == null || isValidBindingShape(p.migration)) &&
@@ -410,6 +415,13 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
   /** Persisted create intents (4D.3) — frozen, keyed on clientId. */
   let createIntents: PendingCreateIntent[] = [];
   /**
+   * clientIds whose frozen bytes fail their contentHash — corrupt
+   * (altered/corrupted persistence). HELD for review: never dispatched,
+   * never dropped, never confirmed. Recomputed at every hydrate scan;
+   * dispatch re-verifies independently of this cache.
+   */
+  let corruptCreateIds = new Set<string>();
+  /**
    * Settlements of RESOLVED operations this session (§11) — keyed by
    * server id (update/delete) or clientId (create). Pending intents
    * carry theirs durably on the intent itself.
@@ -553,6 +565,26 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
 
   const removeCreateIntent = (entry: PendingCreateIntent): void => {
     createIntents = createIntents.filter((c) => c !== entry);
+    corruptCreateIds.delete(entry.clientId);
+  };
+
+  /**
+   * The ONE integrity gate for a frozen create intent: the canonical
+   * content hash is recomputed from the persisted `fields` and must
+   * equal `contentHash` EXACTLY. A mismatch (or unhashable shape) means
+   * the persisted bytes were altered or corrupted — the intent is held.
+   * Create intents are self-certifying: one corrupt intent proves
+   * nothing about the others, so they are verified independently.
+   */
+  const verifyCreateIntegrity = async (entry: PendingCreateIntent): Promise<boolean> => {
+    try {
+      return (
+        (await recipeContentHash(entry.fields as unknown as MutableContentLike)) ===
+        entry.contentHash
+      );
+    } catch {
+      return false;
+    }
   };
 
   /** Replace an intent object in place (identity changes → stale ops see it). */
@@ -960,6 +992,23 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     entry: PendingCreateIntent,
     authorize?: (op: 'create') => boolean,
   ): Promise<SyncedRecipe> => {
+    // Integrity BEFORE any transport — this is the single dispatch path
+    // (first send, 401-refresh retry, hydrate replay, engine replay), so
+    // the frozen bytes are re-hashed exactly once here regardless of how
+    // the intent arrived. A mismatch is HELD: never sent, never dropped,
+    // never confirmed. The hash recomputation awaits; the guards (owner,
+    // partition claim, intent currency, migration authorization) are NOT
+    // trusted across it — `run` re-validates all of them synchronously
+    // at invocation, which `authedRequest` performs only AFTER this
+    // await, immediately before every handoff (including the post-401
+    // retry).
+    if (!(await verifyCreateIntegrity(entry))) {
+      corruptCreateIds.add(entry.clientId);
+      throw new RemoteRecipeStoreError(
+        'invalid',
+        'create intent bytes do not match their content hash — held, never dispatched',
+      );
+    }
     const run = (bearer: string) => {
       if (!isOwner() || !holdsPartitionClaim(key, writerToken)) throw staleOwnerError();
       if (!createIntents.includes(entry)) {
@@ -1088,7 +1137,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
    */
   const replayOrdinaryCreates = async (live: () => boolean): Promise<void> => {
     const ordinary = createIntents
-      .filter((c) => !c.migration && c.settlement !== 'conflicted')
+      .filter(
+        (c) => !c.migration && c.settlement !== 'conflicted' && !corruptCreateIds.has(c.clientId),
+      )
       .sort((a, b) => a.markedAt - b.markedAt);
     for (const entry of ordinary) {
       if (!live() || writesBlocked) return;
@@ -1125,6 +1176,15 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         const persisted = file.pendingIntents ?? [];
         pendingIntents = persisted.filter((p): p is PendingWriteIntent => p.kind !== 'create');
         createIntents = persisted.filter((p): p is PendingCreateIntent => p.kind === 'create');
+        // Integrity scan BEFORE any replay (E4D.40 ext): an intent whose
+        // frozen bytes no longer hash to its contentHash was altered or
+        // corrupted on disk — HELD for review: zero dispatch, never
+        // dropped, never confirmed. Intents are self-certifying, so one
+        // corrupt intent does not condemn the others or the partition.
+        corruptCreateIds = new Set();
+        for (const c of createIntents) {
+          if (!(await verifyCreateIntegrity(c))) corruptCreateIds.add(c.clientId);
+        }
         // Conservative recovery: a persisted intent means a write may
         // have dispatched before the process died — re-flag the record
         // so the block + UI survive until a pull or the user resolves
@@ -1432,6 +1492,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         ...(c.migration ? { migration: { ...c.migration } } : {}),
         held: c.migration != null,
         conflicted: c.settlement === 'conflicted',
+        corrupt: corruptCreateIds.has(c.clientId),
       }));
     },
 
@@ -1455,6 +1516,14 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           throw new RemoteRecipeStoreError(
             'no-pending',
             'no persisted create intent for this clientId',
+          );
+        }
+        if (corruptCreateIds.has(clientId)) {
+          // Frozen bytes fail their content hash — integrity vetoes
+          // replay REGARDLESS of the authorization act (held for review).
+          throw new RemoteRecipeStoreError(
+            'invalid',
+            'create intent bytes do not match their content hash — held, never replayed',
           );
         }
         if (!entry.migration) {

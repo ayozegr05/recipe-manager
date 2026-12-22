@@ -35,6 +35,7 @@ import {
   type RemoteOwner,
 } from '../lib/remote-recipe-store';
 import type { RecipesApi } from '../lib/sync-client';
+import { mutableWireFields, recipeContentHash } from '../lib/sync-client';
 
 /**
  * Phase 4D.3 — durable CREATE intents, migration binding, dispatch-
@@ -320,7 +321,7 @@ describe('E4D.40 — malformed create intents fail closed', () => {
     kind: 'create',
     clientId: 'local-abc',
     fields: { title: 'x' },
-    contentHash: 'h'.repeat(64),
+    contentHash: 'a'.repeat(64), // format-valid hex — parse-level shape only
     markedAt: 1,
     migration: { runId: 'mr-run-abc', entrySeq: 0 },
   };
@@ -331,6 +332,11 @@ describe('E4D.40 — malformed create intents fail closed', () => {
     ['bad clientId', { ...good, clientId: 'bad id!' }],
     ['missing hash', { ...good, contentHash: undefined }],
     ['empty hash', { ...good, contentHash: '' }],
+    ['single-char hash', { ...good, contentHash: 'x' }],
+    ['non-hex 64-char hash', { ...good, contentHash: 'h'.repeat(64) }],
+    ['uppercase hex hash', { ...good, contentHash: 'A'.repeat(64) }],
+    ['63-char hex hash', { ...good, contentHash: 'a'.repeat(63) }],
+    ['65-char hex hash', { ...good, contentHash: 'a'.repeat(65) }],
     ['bad binding runId', { ...good, migration: { runId: 'x', entrySeq: 0 } }],
     ['negative entrySeq', { ...good, migration: { runId: 'mr-run-abc', entrySeq: -1 } }],
     ['unknown settlement', { ...good, settlement: 'saved' }],
@@ -352,12 +358,158 @@ describe('E4D.40 — malformed create intents fail closed', () => {
     storage.map.set(KEY, base([good, { ...good, markedAt: 2 }]));
     expect((await makeStore(backend, storage).store.hydrate()).status).toBe('corrupt');
 
+    // A GENUINELY well-formed intent — real frozen wire fields whose
+    // canonical hash agrees — passes both validation AND the integrity scan.
     const ok = memoryStorage();
-    ok.map.set(KEY, base([good]));
+    ok.map.set(KEY, base([await frozenIntent(makeLocalRecipe('frozen'), { bound: true })]));
     const { store } = makeStore(backend, ok);
     expect((await store.hydrate()).status).toBe('empty');
-    expect(store.pendingCreates()).toEqual([expect.objectContaining({ held: true })]);
+    expect(store.pendingCreates()).toEqual([
+      expect.objectContaining({ held: true, corrupt: false }),
+    ]);
     expect(backend.calls.create).toBe(0); // bound → never auto-replayed
+  });
+});
+
+/**
+ * Builds a genuinely well-formed frozen create intent: real mutable
+ * wire fields whose recomputed canonical hash AGREES (or not, with
+ * `corruptHash`) — the only way to exercise hash/fields agreement.
+ */
+async function frozenIntent(
+  recipe: LocalRecipe,
+  opts?: { corruptHash?: boolean; bound?: boolean },
+): Promise<Record<string, unknown>> {
+  const fields = mutableWireFields(recipe) as Record<string, unknown>;
+  let hash = await recipeContentHash(mutableWireFields(recipe));
+  if (opts?.corruptHash) hash = (hash.startsWith('a') ? 'b' : 'a') + hash.slice(1);
+  return {
+    kind: 'create',
+    clientId: recipe.id,
+    fields,
+    contentHash: hash,
+    markedAt: 1,
+    ...(opts?.bound ? { migration: { runId: 'mr-run-abc', entrySeq: 0 } } : {}),
+  };
+}
+
+function cacheFileWith(pendingIntents: unknown[]): string {
+  return JSON.stringify({
+    version: 1,
+    ownerId: OWNER.userId,
+    sinceSeq: 0,
+    pendingWatermark: null,
+    recipes: [],
+    pendingIntents,
+  });
+}
+
+describe('E4D.40 ext — hash/fields agreement (remediation)', () => {
+  it('contentHash "x" → partition corrupt at parse: zero CREATE, file untouched, no 422 deletion', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const intent = {
+      kind: 'create',
+      clientId: 'local-abc',
+      fields: { title: 'x' },
+      contentHash: 'x',
+      markedAt: 1,
+    };
+    const raw = cacheFileWith([intent]);
+    storage.map.set(KEY, raw);
+    const sent: CreateRecipeRequest[] = [];
+    const { store } = makeStore(backend, storage, {
+      api: recordingApi(backend, { create: 'ok' }, sent),
+    });
+    expect((await store.hydrate()).status).toBe('corrupt');
+    expect(sent).toHaveLength(0);
+    expect(backend.calls.create).toBe(0);
+    // Conservado — the file is byte-identical, nothing dropped by a 422
+    // (there was never any traffic at all).
+    expect(storage.map.get(KEY)).toBe(raw);
+    await expect(reasonOf(store.save(makeLocalRecipe('y')))).resolves.toBe('write-failed');
+  });
+
+  it('valid-format hash discordant with fields, ordinary → held: zero replay, intent conserved, partition usable', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const recipe = makeLocalRecipe('tampered');
+    storage.map.set(KEY, cacheFileWith([await frozenIntent(recipe, { corruptHash: true })]));
+    const sent: CreateRecipeRequest[] = [];
+    const { store } = makeStore(backend, storage, {
+      api: recordingApi(backend, { create: 'ok' }, sent),
+    });
+    // The partition itself is fine — intents are self-certifying.
+    expect((await store.hydrate()).status).toBe('empty');
+    expect(sent).toHaveLength(0); // ZERO ordinary replay
+    expect(backend.calls.create).toBe(0);
+    expect(store.pendingCreates()).toEqual([
+      expect.objectContaining({ clientId: recipe.id, corrupt: true, held: false }),
+    ]);
+    // Conservado — still persisted after hydrate, never dropped.
+    expect(createIntentsOf(storage)).toHaveLength(1);
+    // A second hydrate (newer generation — it claims the partition)
+    // changes nothing: deterministic hold, still zero traffic.
+    const again = makeStore(backend, storage, {
+      api: recordingApi(backend, { create: 'ok' }, sent),
+    });
+    await again.store.hydrate();
+    expect(sent).toHaveLength(0);
+    // The partition stays usable — the corrupt intent does not condemn it.
+    const other = makeLocalRecipe('healthy');
+    await again.store.save(other);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.clientId).toBe(other.id);
+    // Explicit resolution path: discard removes the held intent.
+    await again.store.discardPendingCreate(recipe.id);
+    expect(createIntentsOf(storage)).toHaveLength(0);
+    expect(again.store.pendingCreates()).toEqual([]);
+  });
+
+  it('valid-format hash discordant with fields, migration-bound → engine replay rejected: zero CREATE, intent conserved', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const recipe = makeLocalRecipe('tampered-bound');
+    const { journal, run } = await liveRun(storage, recipe.id);
+    const intent = await frozenIntent(recipe, { corruptHash: true });
+    intent.migration = { runId: run.id, entrySeq: 0 };
+    storage.map.set(KEY, cacheFileWith([intent]));
+    const sent: CreateRecipeRequest[] = [];
+    const { store } = makeStore(backend, storage, {
+      api: recordingApi(backend, { create: 'ok' }, sent),
+    });
+    await store.hydrate();
+    expect(sent).toHaveLength(0);
+    // The exact live binding authorizes — but integrity vetoes replay.
+    const binding = bindingFor(journal, run.id);
+    await expect(reasonOf(store.replayMigrationCreate(recipe.id, binding))).resolves.toBe(
+      'invalid',
+    );
+    expect(sent).toHaveLength(0);
+    expect(backend.calls.create).toBe(0);
+    expect(createIntentsOf(storage)).toHaveLength(1);
+    expect(store.pendingCreates()).toEqual([
+      expect.objectContaining({ clientId: recipe.id, corrupt: true, held: true }),
+    ]);
+  });
+
+  it('correct hash → frozen replay proceeds normally after restart', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const recipe = makeLocalRecipe('genuine');
+    const intent = await frozenIntent(recipe);
+    storage.map.set(KEY, cacheFileWith([intent]));
+    const sent: CreateRecipeRequest[] = [];
+    const { store } = makeStore(backend, storage, {
+      api: recordingApi(backend, { create: 'ok' }, sent),
+    });
+    const res = await store.hydrate();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.clientId).toBe(recipe.id);
+    expect(sent[0]!.contentHash).toBe(intent.contentHash);
+    expect(res.recipes).toHaveLength(1);
+    expect(createIntentsOf(storage)).toHaveLength(0);
+    expect(store.settlementOf(recipe.id)).toBe('operation-confirmed');
   });
 });
 
