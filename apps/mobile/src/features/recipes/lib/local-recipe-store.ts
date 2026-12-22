@@ -109,12 +109,15 @@ export interface MigrationReleaseExpected {
    */
   expectedLocalRev: number;
   /**
-   * Abort/commit-boundary predicate supplied by the migration engine —
-   * invoked INSIDE the queue position, after the compares pass and
-   * before the storage write is dispatched. A throw vetoes the
-   * release (`'held'`) without touching the record.
+   * Authorization predicate supplied by the migration engine —
+   * REQUIRED and synchronous: invoked at the compare boundary AND
+   * re-invoked inside the partition lock immediately before the
+   * `setItem` dispatch. The release proceeds ONLY when it returns
+   * exactly `true` — absent, `false`, a throw or a non-`true` result
+   * (a Promise from an incorrect async callback included) → `'held'`,
+   * zero writes.
    */
-  authorize?: (op: 'release') => void;
+  authorize: (op: 'release') => boolean;
 }
 
 export interface MigrationReleaseResult {
@@ -178,6 +181,28 @@ class ReleaseHeldError extends Error {
     super('release vetoed at the storage-dispatch boundary');
     this.name = 'ReleaseHeldError';
   }
+}
+
+/**
+ * Evaluates the release authorization — ONLY `=== true` authorizes.
+ * An absent/non-function predicate, a `false`, a throw or any other
+ * value fails closed. A thenable result (an incorrect async callback)
+ * is never authorized AND its rejection is swallowed — nothing may
+ * reject unhandled because a caller violated the sync contract.
+ */
+function isReleaseAuthorized(expected: MigrationReleaseExpected): boolean {
+  if (typeof expected.authorize !== 'function') return false;
+  let verdict: unknown;
+  try {
+    verdict = expected.authorize('release');
+  } catch {
+    return false;
+  }
+  if (verdict === true) return true;
+  if (verdict != null && typeof (verdict as Promise<unknown>).then === 'function') {
+    (verdict as Promise<unknown>).then(undefined, () => {});
+  }
+  return false;
 }
 
 /**
@@ -524,20 +549,22 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         if ((current.localRev ?? 0) !== expected.expectedLocalRev) {
           return { released: 'edited' as const };
         }
-        try {
-          expected.authorize?.('release');
-        } catch {
+        // Authorization is explicit and synchronous — only an
+        // authorize('release') === true verdict may proceed.
+        if (!isReleaseAuthorized(expected)) {
           return { released: 'held' as const };
         }
         const candidate = cache.filter((r) => r.id !== id);
         try {
-          // The authorize predicate is re-invoked inside the
-          // partition lock, immediately before setItem dispatches —
-          // a revocation landing while this release waited on the
-          // lock vetoes here. The check rides the SAME lock hold as
-          // the write (the partition lock is not reentrant — never
-          // acquire it twice).
-          await persistCandidate(candidate, () => expected.authorize?.('release'));
+          // The predicate is re-invoked inside the partition lock,
+          // immediately before setItem dispatches — a revocation
+          // landing while this release waited on the lock vetoes
+          // here. The check rides the SAME lock hold as the write
+          // (the partition lock is not reentrant — never acquire it
+          // twice).
+          await persistCandidate(candidate, () => {
+            if (!isReleaseAuthorized(expected)) throw new ReleaseHeldError();
+          });
         } catch (e) {
           // A held release leaves NOTHING behind: cache, persisted
           // bytes and confirmations all untouched.

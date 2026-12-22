@@ -605,7 +605,10 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     // the release only ever sees the BUMPED revision (deterministic
     // queue ordering: save runs, then release compares).
     const save = store.save({ ...validRecipe('local-a'), title: 'Edit', localRev: 1 });
-    const release = store.migrationRelease('local-a', { expectedLocalRev: 1 });
+    const release = store.migrationRelease('local-a', {
+      expectedLocalRev: 1,
+      authorize: () => true,
+    });
     await expect(save).resolves.toMatchObject({ id: 'local-a', localRev: 2 });
     await expect(release).resolves.toEqual({ released: 'edited' });
     // Nothing newer was destroyed: the record survives at rev 2.
@@ -620,7 +623,9 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     const store = createLocalRecipeStore(storage);
     await store.hydrate();
     await store.save(validRecipe('local-a'));
-    await expect(store.migrationRelease('local-a', { expectedLocalRev: 1 })).resolves.toEqual({
+    await expect(
+      store.migrationRelease('local-a', { expectedLocalRev: 1, authorize: () => true }),
+    ).resolves.toEqual({
       released: 'released',
     });
     // The stale editor's save arrives after the release — the record
@@ -665,7 +670,10 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     const store = createLocalRecipeStore(storage);
     await store.hydrate();
     const save = store.save({ ...validRecipe('local-legacy'), title: 'Edit', localRev: 0 });
-    const release = store.migrationRelease('local-legacy', { expectedLocalRev: 0 });
+    const release = store.migrationRelease('local-legacy', {
+      expectedLocalRev: 0,
+      authorize: () => true,
+    });
     await expect(save).resolves.toMatchObject({ id: 'local-legacy', localRev: 1 });
     await expect(release).resolves.toEqual({ released: 'edited' });
   });
@@ -676,7 +684,9 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     );
     const store = createLocalRecipeStore(storage);
     await store.hydrate();
-    await expect(store.migrationRelease('local-legacy', { expectedLocalRev: 0 })).resolves.toEqual({
+    await expect(
+      store.migrationRelease('local-legacy', { expectedLocalRev: 0, authorize: () => true }),
+    ).resolves.toEqual({
       released: 'released',
     });
     await expect(
@@ -720,7 +730,9 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
       }),
     ).resolves.toEqual({ released: 'held' });
     // Absent record → 'absent', never an ownership claim.
-    await expect(store.migrationRelease('local-ghost', { expectedLocalRev: 1 })).resolves.toEqual({
+    await expect(
+      store.migrationRelease('local-ghost', { expectedLocalRev: 1, authorize: () => true }),
+    ).resolves.toEqual({
       released: 'absent',
     });
     const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
@@ -744,9 +756,7 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     let allowed = true;
     const release = store.migrationRelease('local-a', {
       expectedLocalRev: 1,
-      authorize: () => {
-        if (!allowed) throw new Error('authorization revoked');
-      },
+      authorize: () => allowed,
     });
     // Let the queued op run through its compares and park on the lock.
     await new Promise((r) => setImmediate(r));
@@ -756,6 +766,50 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     unlock();
     await expect(release).resolves.toEqual({ released: 'held' });
     await holding;
+
+    // Zero deletion writes; the record and its revision are intact.
+    expect(storage.setItem).not.toHaveBeenCalled();
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(1);
+    expect(file.recipes[0].localRev).toBe(1);
+  });
+
+  it('authorization must be explicit === true — absent, false or async all hold', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    storage.setItem.mockClear();
+
+    // No authorize callback at all (a JS caller bypassing the type) —
+    // held, zero writes.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+      } as Parameters<typeof store.migrationRelease>[1]),
+    ).resolves.toEqual({ released: 'held' });
+
+    // authorize returning false → held.
+    await expect(
+      store.migrationRelease('local-a', { expectedLocalRev: 1, authorize: () => false }),
+    ).resolves.toEqual({ released: 'held' });
+
+    // An incorrect ASYNC callback returns a Promise — truthy but never
+    // === true → held, and its settlement must not reject unhandled.
+    let settled = false;
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: (async () => {
+          await new Promise((r) => setImmediate(r));
+          settled = true;
+          return true;
+        }) as unknown as () => boolean,
+      }),
+    ).resolves.toEqual({ released: 'held' });
+    // Let the async predicate settle — swallowed, no unhandled rejection.
+    await new Promise((r) => setImmediate(r));
+    expect(settled).toBe(true);
 
     // Zero deletion writes; the record and its revision are intact.
     expect(storage.setItem).not.toHaveBeenCalled();
@@ -775,6 +829,7 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
         expectedLocalRev: 1,
         authorize: () => {
           checks += 1;
+          return true;
         },
       }),
     ).resolves.toEqual({ released: 'released' });
