@@ -410,8 +410,9 @@ describe('invalid authorize verdicts — thenable/absent/false (PR #42 reaudit P
     }
   }
 
-  it('a callback returning a REJECTED Promise → held, zero removal writes, membership intact, no unhandledRejection', async () => {
+  it('a callback returning a REJECTED Promise → held, zero writes, membership intact, no unhandledRejection', async () => {
     seed(base, ['local-1']);
+    base.setKeys.length = 0; // zero-write proof: nothing may persist
     const store2 = createFavoritesStore(base);
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
@@ -430,10 +431,53 @@ describe('invalid authorize verdicts — thenable/absent/false (PR #42 reaudit P
     } finally {
       process.removeListener('unhandledRejection', onUnhandled);
     }
-    // Membership fully intact — zero removal persistence of any kind.
+    // Zero writes of any kind — the removal never persisted.
+    expect(base.setKeys).toEqual([]);
+    // Membership fully intact.
     expect(await readIds(base)).toEqual(['local-1']);
-    // The persisted payload still carries the id — no write removed it.
     expect(JSON.parse(base.map.get(KEY)!) as string[]).toContain('local-1');
+  });
+
+  it('stateful getter — first read yields a rejected-promise method, later reads throw: rejection consumed, held, zero writes', async () => {
+    seed(base, ['local-1']);
+    base.setKeys.length = 0;
+    const store2 = createFavoritesStore(base);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // Codex reproduction: the FIRST `.then` access hands out a real
+      // promise's method (whose rejection MUST be consumed); any
+      // subsequent access throws — a second read would escape the
+      // sweep or double-consume.
+      const rejectedPromise = Promise.reject(new Error('stateful rejection'));
+      let reads = 0;
+      const evil = Object.create(null, {
+        then: {
+          get() {
+            reads += 1;
+            // A method BOUND to the rejected promise — callable with
+            // any receiver, so the consuming handler attaches for real.
+            if (reads === 1) return rejectedPromise.then.bind(rejectedPromise);
+            throw new Error('stateful getter — second access');
+          },
+        },
+      });
+      const result = await store2.releaseFavorite('local-1', true, {
+        authorize: () => evil as never,
+      });
+      expect(result).toBe('held');
+      await flushTicks();
+      expect(unhandled).toEqual([]);
+      // Exactly ONE getter access — the captured method did the work.
+      expect(reads).toBe(1);
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
+    expect(base.setKeys).toEqual([]);
+    expect(await readIds(base)).toEqual(['local-1']);
   });
 
   it('a callback returning a promise that RESOLVES true later — still never authorizes', async () => {

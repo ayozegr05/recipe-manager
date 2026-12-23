@@ -138,9 +138,15 @@ function parseFavorites(
 function consumeInvalidThenable(value: unknown): void {
   try {
     if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+      // Read `.then` exactly ONCE — a stateful getter could hand out a
+      // real method first and throw (or return something else) on a
+      // second access. The captured method is invoked with the correct
+      // receiver inside the same protection: a throwing getter or a
+      // throwing call never escapes, and a later resolution never
+      // feeds back into any authorization decision.
       const then = (value as { then?: unknown }).then;
       if (typeof then === 'function') {
-        (value as Promise<unknown>).then(undefined, () => {
+        then.call(value, undefined, () => {
           // Rejection consumed — the veto already stands regardless.
         });
       }
