@@ -1,15 +1,24 @@
+import * as Crypto from 'expo-crypto';
 import {
   GUEST_PARTITION_KEY,
   readGuestPartitionFile,
+  type MigrationPhotoProof,
   type RecipeStore,
 } from '../recipes/lib/local-recipe-store';
 import { RemoteRecipeStoreError, type RemoteRecipeStore } from '../recipes/lib/remote-recipe-store';
 import { mutableWireFields, recipeContentHash } from '../recipes/lib/sync-client';
 import { withPartitionLock } from './storage-partitions';
 import type { FavoritesStore } from '../recipes/lib/favorites-store';
-import type { MigrationEntry, MigrationJournal, MigrationRun } from './migration-journal';
+import type {
+  MigrationEntry,
+  MigrationJournal,
+  MigrationPhoto,
+  MigrationRun,
+} from './migration-journal';
 import type { LocalRecipe } from '../recipes/data/local-recipe';
 import { MigrationJournalError } from './migration-journal';
+import { generationOfPublicId } from './recipe-photo-transfer';
+import { ApiError } from '@/lib/api-client';
 
 /**
  * MigrationEngine — Phase 4D.5 (design §5, §7, §10).
@@ -86,6 +95,59 @@ export interface MigrationEngineDeps {
   storage: { getItem(key: string): Promise<string | null> };
   /** Owner binding check — re-evaluated at every boundary (§12). */
   isOwner: () => boolean;
+  /**
+   * Photo transfer seams (Phase 4D.6) — when absent, entries hold in
+   * `photos` exactly as in 4D.5. Production wiring binds the granular
+   * `recipe-photo-transfer` steps + `migration-photo-staging`.
+   */
+  photos?: MigrationPhotoDeps;
+}
+
+/** Transport + provenance seams the photo driver consumes (4D.6, §6). */
+export interface MigrationPhotoDeps {
+  transfer: {
+    sign(input: { recipeId: string; photoId: string; signal?: AbortSignal }): Promise<{
+      url: string;
+      fields: Record<string, string>;
+      publicId: string;
+      generation: string;
+    }>;
+    upload(input: {
+      url: string;
+      fields: Record<string, string>;
+      file: { uri: string; name: string; mimeType: string };
+      signal?: AbortSignal;
+    }): Promise<void>;
+    register(input: {
+      recipeId: string;
+      photoId: string;
+      publicId: string;
+      baseRev: number;
+      signal?: AbortSignal;
+    }): Promise<{ recipe: { id: string; rev: number; photos: unknown }; replayed: boolean }>;
+    /** Read-only reconcile probe — may run even for a revoked run. */
+    getRecipe(input: {
+      recipeId: string;
+      signal?: AbortSignal;
+    }): Promise<{ id: string; rev: number; photos: unknown }>;
+  };
+  staging: {
+    readOriginalBytes(fileName: string): Promise<Uint8Array>;
+    stage(blobKey: string, bytes: Uint8Array): Promise<void>;
+    readStaged(blobKey: string): Promise<Uint8Array | null>;
+    stagedUri(blobKey: string): string;
+    discard(blobKey: string): Promise<void>;
+  };
+  /** sha256 hex over exact bytes. */
+  sha256(bytes: Uint8Array): Promise<string>;
+  /**
+   * Dev JPEG→PNG transcode — present ONLY when
+   * `EXPO_PUBLIC_PHOTO_UPLOAD_FORMAT=png` (§6 P2-03). Reads the
+   * immutable staged snapshot, never the mutable original.
+   */
+  transcodeToPng?(input: { snapshotRef: string }): Promise<Uint8Array>;
+  /** Clock for attempt timestamps — injectable for determinism. */
+  now?(): number;
 }
 
 /** Progress surface slice — truthful counts for the UI (E4D.48 input). */
@@ -110,9 +172,27 @@ type EntryStatus = MigrationEntry['status'];
 /** States in which a frozen create may legitimately (re)dispatch. */
 const CREATE_ALLOWED: ReadonlySet<EntryStatus> = new Set(['dispatched', 'uncertain']);
 const RELEASE_ALLOWED: ReadonlySet<EntryStatus> = new Set(['cleanup']);
+const PHOTO_ALLOWED: ReadonlySet<EntryStatus> = new Set(['photos']);
+
+/** Per-photo attempt cap (§6) — no endless re-sign loop, bounded orphan noise. */
+export const MAX_PHOTO_ATTEMPTS = 3;
+
+/**
+ * Photo failure codes after which a retry can never succeed with the
+ * same deterministic bytes — the photo holds `pending` with evidence
+ * until the user resolves it ("sin fotos" or a later re-run).
+ */
+const TERMINAL_PHOTO_ERRORS: ReadonlySet<string> = new Set([
+  'unsupported-format',
+  'upload-invalid',
+  'upload-rejected',
+  'provenance-undemonstrable',
+  'attempts-exhausted',
+]);
 
 export function createMigrationEngine(deps: MigrationEngineDeps) {
   const { journal, localStore, remoteStore, favorites, storage, isOwner } = deps;
+  const photosDeps = deps.photos;
 
   // ── Authorization predicate (§10 P2-01) ────────────────────────────
   // Synchronous and re-evaluated at EVERY boundary: owner binding,
@@ -120,7 +200,8 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
   // no abort in flight), live runtime authorization, exact entry
   // binding and the operation-specific allowed entry state.
   function authorizeOp(
-    op: 'create' | 'release' | 'release-favorite',
+    op:
+      'create' | 'release' | 'release-favorite' | 'photo-sign' | 'photo-upload' | 'photo-register',
     runId: string,
     entrySeq: number,
   ): boolean {
@@ -136,6 +217,9 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     const entry = doc.run.entries.find((e) => e.seq === entrySeq);
     if (!entry) return false;
     if (op === 'create') return CREATE_ALLOWED.has(entry.status);
+    if (op === 'photo-sign' || op === 'photo-upload' || op === 'photo-register') {
+      return PHOTO_ALLOWED.has(entry.status);
+    }
     return RELEASE_ALLOWED.has(entry.status);
   }
 
@@ -666,6 +750,701 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     }
   }
 
+  // ── Photo transfer driver (Phase 4D.6, design §6) ─────────────────
+  //
+  // Per-photo lifecycle inside a `photos` entry:
+  //   pending → (sign → upload → register-dispatched →) registered
+  // Every transport handoff re-passes authorize('photo-*') immediately
+  // before dispatching and carries the run's AbortSignal; every
+  // boundary is journaled BEFORE the next handoff (persist-before-
+  // dispatch). Recovery reconciles the ACTUAL server landing by exact
+  // attempt identity — never assumed (P2-02). Provenance is bound
+  // end-to-end: the snapshot blob freezes the original bytes, the
+  // upload blob freezes the exact payload, and the durable
+  // `migrationPhotoProofs[]` record lands in the guest partition
+  // BEFORE the entry may advance to cleanup/done.
+
+  /** One AbortController per run — abortMigration fires it into every
+   *  in-flight transfer; a resumed run mints a fresh one. */
+  let runAbort: { runId: string; controller: AbortController } | null = null;
+  function photoSignalFor(runId: string): AbortSignal {
+    if (runAbort == null || runAbort.runId !== runId || runAbort.controller.signal.aborted) {
+      runAbort = { runId, controller: new AbortController() };
+    }
+    return runAbort.controller.signal;
+  }
+
+  function isAbortError(e: unknown): boolean {
+    return e instanceof Error && e.name === 'AbortError';
+  }
+
+  /** Defensive subdoc extraction — the probe/echo photos wire field. */
+  function photoSubdocPublicId(photos: unknown, photoId: string): string | null {
+    if (!Array.isArray(photos)) return null;
+    for (const p of photos) {
+      if (typeof p === 'object' && p != null) {
+        const rec = p as Record<string, unknown>;
+        if (rec.id === photoId && typeof rec.publicId === 'string') return rec.publicId;
+      }
+    }
+    return null;
+  }
+
+  function freshEntryOf(runId: string, seq: number): MigrationEntry | null {
+    const snap = journal.snapshot();
+    const run = snap.doc?.run;
+    if (run == null || run.id !== runId) return null;
+    return run.entries.find((e) => e.seq === seq) ?? null;
+  }
+
+  function freshPhotoOf(
+    runId: string,
+    seq: number,
+    photoId: string,
+  ): { entry: MigrationEntry; photo: MigrationPhoto } | null {
+    const entry = freshEntryOf(runId, seq);
+    const photo = entry?.photos?.find((p) => p.photoId === photoId);
+    return entry != null && photo != null ? { entry, photo } : null;
+  }
+
+  /**
+   * Photo-state journal write. `guarded` writes veto on a dead/
+   * unauthorized run; the evidence fallback re-writes the SAME truth
+   * unguarded (photo state is evidence of outcomes that already
+   * landed — never an entry transition, which stays guarded).
+   */
+  async function writePhotoState(
+    runId: string,
+    seq: number,
+    photoId: string,
+    mutate: (photo: MigrationPhoto) => MigrationPhoto,
+    extra: Partial<MigrationEntry>,
+    opts: { evidenceOnVeto: boolean },
+  ): Promise<'written' | 'held' | 'gone'> {
+    const current = freshPhotoOf(runId, seq, photoId);
+    if (current == null) return 'gone';
+    const photos = (current.entry.photos ?? []).map((p) => (p.photoId === photoId ? mutate(p) : p));
+    const patch: Partial<MigrationEntry> = { photos, ...extra };
+    try {
+      await journal.updateEntry(runId, seq, patch, {
+        requireLiveRun: true,
+        requireAuthz: true,
+      });
+      return 'written';
+    } catch (e) {
+      if (
+        e instanceof MigrationJournalError &&
+        (e.reason === 'held' || e.reason === 'stale-owner')
+      ) {
+        if (!opts.evidenceOnVeto) return 'held';
+        try {
+          await journal.updateEntry(runId, seq, patch, {});
+          return 'written';
+        } catch {
+          return 'held';
+        }
+      }
+      throw e;
+    }
+  }
+
+  async function markPhotoError(
+    runId: string,
+    seq: number,
+    photoId: string,
+    code: string,
+  ): Promise<void> {
+    const at = photosDeps?.now?.() ?? Date.now();
+    await writePhotoState(
+      runId,
+      seq,
+      photoId,
+      (p) => ({ ...p, lastError: { code, at } }),
+      {},
+      { evidenceOnVeto: true },
+    ).catch(() => {});
+  }
+
+  /** Append the signed attempt — evidence of an act already committed
+   *  server-side: unguarded (still run-bound), bounded to the last 3. */
+  async function appendPhotoAttempt(
+    runId: string,
+    seq: number,
+    photoId: string,
+    attempt: NonNullable<MigrationPhoto['attempts']>[number],
+  ): Promise<void> {
+    const current = freshPhotoOf(runId, seq, photoId);
+    if (current == null) return;
+    const photos = (current.entry.photos ?? []).map((p) =>
+      p.photoId === photoId ? { ...p, attempts: [...(p.attempts ?? []), attempt].slice(-3) } : p,
+    );
+    await journal.updateEntry(runId, seq, { photos }, {}).catch(() => {});
+  }
+
+  interface AttemptPrep {
+    snapshotRef: string;
+    uploadRef: string;
+    localContentHash: string;
+    uploadContentHash: string;
+    mimeType: string;
+  }
+
+  /**
+   * Provenance preparation (§6 step 1): copy the original bytes into a
+   * private immutable snapshot blob FIRST, hash the snapshot, freeze
+   * the upload payload (transcoded when the dev flag is active) and
+   * hash exactly those bytes. Null return = journaled outcome already.
+   */
+  async function prepareAttempt(
+    run: MigrationRun,
+    entry: MigrationEntry,
+    photo: MigrationPhoto,
+  ): Promise<AttemptPrep | null> {
+    const depsP = photosDeps!;
+    let originalBytes: Uint8Array;
+    try {
+      originalBytes = await depsP.staging.readOriginalBytes(photo.fileName);
+    } catch {
+      // A protected file missing when the photo stage reaches it is
+      // NEVER silently "sin fotos" — the entry surfaces for explicit
+      // resolution with everything preserved (§13 risk table).
+      await transitionOrEvidence(
+        run.id,
+        entry.seq,
+        { status: 'review', lastError: { code: 'protected-photo-missing', at: Date.now() } },
+        'review-after-abort',
+      );
+      return null;
+    }
+    const snapshotRef = `mgs${Crypto.randomUUID().replace(/-/g, '')}`;
+    try {
+      await depsP.staging.stage(snapshotRef, originalBytes);
+    } catch {
+      await markPhotoError(run.id, entry.seq, photo.photoId, 'staging-failed');
+      return null;
+    }
+    const localContentHash = await depsP.sha256(originalBytes);
+    let uploadRef = snapshotRef;
+    let uploadContentHash = localContentHash;
+    let mimeType = 'image/jpeg';
+    if (depsP.transcodeToPng != null) {
+      let payload: Uint8Array;
+      try {
+        payload = await depsP.transcodeToPng({ snapshotRef });
+      } catch {
+        // Conversion unavailable/failed — the photo is retained with
+        // the honest format outcome; never blocks nor loses the recipe.
+        await depsP.staging.discard(snapshotRef);
+        await markPhotoError(run.id, entry.seq, photo.photoId, 'unsupported-format');
+        return null;
+      }
+      uploadContentHash = await depsP.sha256(payload);
+      uploadRef = `mgu${Crypto.randomUUID().replace(/-/g, '')}`;
+      try {
+        await depsP.staging.stage(uploadRef, payload);
+      } catch {
+        await depsP.staging.discard(snapshotRef);
+        await markPhotoError(run.id, entry.seq, photo.photoId, 'staging-failed');
+        return null;
+      }
+      mimeType = 'image/png';
+    }
+    return { snapshotRef, uploadRef, localContentHash, uploadContentHash, mimeType };
+  }
+
+  /** The attempt matching a publicId — late landings bind by identity. */
+  function attemptOf(photo: MigrationPhoto, publicId: string) {
+    return (photo.attempts ?? []).find((a) => a.publicId === publicId) ?? null;
+  }
+
+  /**
+   * Provenance demonstration: re-read the staged blobs and re-hash —
+   * the association must be demonstrable from the persisted attempt
+   * or NO proof is minted and the photo is retained (§6).
+   */
+  async function provenanceDemonstrable(attempt: {
+    snapshotRef: string;
+    uploadRef?: string;
+    localContentHash: string;
+    uploadContentHash: string;
+  }): Promise<boolean> {
+    const depsP = photosDeps!;
+    const uploadRef = attempt.uploadRef ?? attempt.snapshotRef;
+    const [snapBytes, upBytes] = await Promise.all([
+      depsP.staging.readStaged(attempt.snapshotRef),
+      depsP.staging.readStaged(uploadRef),
+    ]);
+    if (snapBytes == null || upBytes == null) return false;
+    const [snapHash, upHash] = await Promise.all([depsP.sha256(snapBytes), depsP.sha256(upBytes)]);
+    return snapHash === attempt.localContentHash && upHash === attempt.uploadContentHash;
+  }
+
+  /**
+   * Confirmed landing — echo or reconciled probe, current or late.
+   * Mints the durable proof BEFORE the photo may be journaled
+   * registered; when the association is not demonstrable NO proof is
+   * emitted and the photo is retained unverifiable (§6).
+   */
+  async function handlePhotoRegistered(
+    runId: string,
+    seq: number,
+    photoId: string,
+    serverPublicId: string,
+    recipe: { id: string; rev: number },
+  ): Promise<void> {
+    const depsP = photosDeps!;
+    const current = freshPhotoOf(runId, seq, photoId);
+    if (current == null) return;
+    const { entry, photo } = current;
+    const attempt = attemptOf(photo, serverPublicId);
+    const generation = generationOfPublicId(serverPublicId);
+    if (attempt == null || !(await provenanceDemonstrable(attempt))) {
+      // The photo IS on the server but its bytes cannot be bound to
+      // the attempt — never marked registered, NO proof, the file is
+      // retained unverifiable forever (§6). Surfaced, never silent.
+      await markPhotoError(runId, seq, photoId, 'provenance-undemonstrable');
+      return;
+    }
+    const ownerId = journal.snapshot().doc?.ownerId;
+    if (ownerId == null) return;
+    const proof: MigrationPhotoProof = {
+      fileName: photo.fileName,
+      localContentHash: attempt.localContentHash,
+      uploadContentHash: attempt.uploadContentHash,
+      ownerId,
+      localId: entry.localId,
+      recipeId: recipe.id,
+      remotePhotoId: photoId,
+      publicId: serverPublicId,
+      generation,
+      runId,
+      entrySeq: seq,
+      at: new Date(depsP.now?.() ?? Date.now()).toISOString(),
+    };
+    try {
+      // Durable in the guest partition BEFORE the registered marking —
+      // the entry can never reach cleanup/done without its proofs.
+      await localStore.appendMigrationPhotoProof(proof);
+    } catch {
+      // Unproven proof write — the photo stays register-dispatched;
+      // the reconcile redrives idempotently (proof dedupe by identity).
+      return;
+    }
+    await writePhotoState(
+      runId,
+      seq,
+      photoId,
+      (p) => ({
+        ...p,
+        state: 'registered',
+        registeredGeneration: generation,
+        publicId: serverPublicId,
+        generation,
+      }),
+      { serverRev: recipe.rev },
+      { evidenceOnVeto: true },
+    );
+    // Attempt resolved — staging blobs are provenance staging, not
+    // kept copies; discard best-effort (orphans are bounded noise).
+    for (const a of photo.attempts ?? []) {
+      const upRef = a.uploadRef ?? a.snapshotRef;
+      await depsP.staging.discard(a.snapshotRef);
+      if (upRef !== a.snapshotRef) await depsP.staging.discard(upRef);
+    }
+  }
+
+  /**
+   * upload → register for the attempt of `grant` — shared by the fresh
+   * drive and the re-sign continuation of the reconcile. Every handoff
+   * re-passes authorization; every boundary persists before dispatch.
+   */
+  async function uploadAndRegister(
+    run: MigrationRun,
+    entry: MigrationEntry,
+    photoId: string,
+    grant: { url: string; fields: Record<string, string>; publicId: string; generation: string },
+    prep: AttemptPrep,
+  ): Promise<void> {
+    const depsP = photosDeps!;
+    // ── upload ────────────────────────────────────────────────────
+    if (!authorizeOp('photo-upload', run.id, entry.seq)) return;
+    // Pre-handoff re-hash: the bytes about to be handed over must be
+    // exactly the frozen payload — a mismatch means the association
+    // is broken BEFORE anything is sent (tamper/eviction signal).
+    if (!(await provenanceDemonstrable({ ...prep, uploadRef: prep.uploadRef }))) {
+      await markPhotoError(run.id, entry.seq, photoId, 'provenance-undemonstrable');
+      return;
+    }
+    try {
+      await depsP.transfer.upload({
+        url: grant.url,
+        fields: grant.fields,
+        file: {
+          uri: depsP.staging.stagedUri(prep.uploadRef),
+          name: `${photoId}.${prep.mimeType === 'image/png' ? 'png' : 'jpg'}`,
+          mimeType: prep.mimeType,
+        },
+        signal: photoSignalFor(run.id),
+      });
+    } catch (e) {
+      if (isAbortError(e)) return; // detached — the journaled state stands
+      if (e instanceof ApiError && e.code === 'PHOTO_PROVIDER_REJECTED') {
+        // Deterministic bytes — a provider refusal can never succeed on
+        // retry: terminal for the photo, never for the recipe.
+        await markPhotoError(
+          run.id,
+          entry.seq,
+          photoId,
+          depsP.transcodeToPng != null ? 'upload-rejected' : 'unsupported-format',
+        );
+        return;
+      }
+      // Timeout/network — outcome unknown server-side: the photo stays
+      // pending, entry stays photos, the recipe is NEVER rolled back
+      // (E4D.43). The retry re-signs; the orphan asset is bounded noise.
+      await markPhotoError(run.id, entry.seq, photoId, 'upload-uncertain');
+      return;
+    }
+    // Post-upload re-hash — extra tamper signal only: a mismatch proves
+    // the end-state changed, so provenance can no longer be demonstrated.
+    if (!(await provenanceDemonstrable({ ...prep, uploadRef: prep.uploadRef }))) {
+      await markPhotoError(run.id, entry.seq, photoId, 'provenance-undemonstrable');
+      return;
+    }
+    // ── register ──────────────────────────────────────────────────
+    if (!authorizeOp('photo-register', run.id, entry.seq)) return;
+    // Persist BEFORE dispatch — strict guard: a veto means zero
+    // dispatch and zero state change (nothing landed to evidence).
+    const dispatched = await writePhotoState(
+      run.id,
+      entry.seq,
+      photoId,
+      (p) => ({
+        ...p,
+        state: 'register-dispatched',
+        publicId: grant.publicId,
+        generation: grant.generation,
+        // Forward progress clears the failure evidence of earlier attempts.
+        lastError: undefined,
+      }),
+      {},
+      { evidenceOnVeto: false },
+    );
+    if (dispatched !== 'written') return;
+    const freshEntry = freshEntryOf(run.id, entry.seq);
+    if (freshEntry == null || freshEntry.serverId == null) return;
+    try {
+      const res = await depsP.transfer.register({
+        recipeId: freshEntry.serverId,
+        photoId,
+        publicId: grant.publicId,
+        baseRev: freshEntry.serverRev ?? 1,
+        signal: photoSignalFor(run.id),
+      });
+      await handlePhotoRegistered(run.id, entry.seq, photoId, grant.publicId, {
+        id: freshEntry.serverId,
+        rev: res.recipe.rev,
+      });
+    } catch (e) {
+      if (isAbortError(e)) return;
+      if (e instanceof ApiError && e.status === 409 && e.code === 'PHOTO_GENERATION_RETIRED') {
+        // The grant was consumed/retired — count the attempt; below the
+        // bound the drive re-signs, at the bound the photo holds with
+        // evidence — never an endless re-sign loop (E4D.61).
+        const latest = freshPhotoOf(run.id, entry.seq, photoId);
+        const exhausted = (latest?.photo.attempts?.length ?? 0) >= MAX_PHOTO_ATTEMPTS;
+        // Back to pending either way — at the bound the photo holds
+        // there with evidence; below it the next drive re-signs (§6).
+        await writePhotoState(
+          run.id,
+          entry.seq,
+          photoId,
+          (p) => ({
+            ...p,
+            state: 'pending',
+            ...(exhausted ? { lastError: { code: 'attempts-exhausted', at: Date.now() } } : {}),
+          }),
+          {},
+          { evidenceOnVeto: true },
+        );
+        return;
+      }
+      if (e instanceof ApiError && e.status === 409 && e.code === 'RECIPE_VERSION_CONFLICT') {
+        // The carried recipe decides own-vs-foreign by exact identity.
+        const carried = (e.details?.recipe ?? null) as {
+          rev?: number;
+          photos?: unknown;
+        } | null;
+        const subdocPublicId =
+          carried != null ? photoSubdocPublicId(carried.photos, photoId) : null;
+        const latest = freshPhotoOf(run.id, entry.seq, photoId);
+        if (subdocPublicId != null && latest != null) {
+          if ((latest.photo.attempts ?? []).some((a) => a.publicId === subdocPublicId)) {
+            // OUR late landing — zero further dispatch (E4D.60).
+            await handlePhotoRegistered(run.id, entry.seq, photoId, subdocPublicId, {
+              id: freshEntry.serverId,
+              rev: typeof carried?.rev === 'number' ? carried.rev : (freshEntry.serverRev ?? 1),
+            });
+            return;
+          }
+          // Foreign subdoc owns the photoId — never overwritten,
+          // never deleted: the entry surfaces for resolution.
+          await transitionOrEvidence(
+            run.id,
+            entry.seq,
+            { status: 'review', lastError: { code: 'foreign-photo-subdoc', at: Date.now() } },
+            'review-after-abort',
+          );
+          return;
+        }
+        // Plain rev-fence conflict — the registration did NOT land:
+        // fence the retry on the latest observed rev, back to pending.
+        if (carried != null && typeof carried.rev === 'number') {
+          await writePhotoState(
+            run.id,
+            entry.seq,
+            photoId,
+            (p) => ({ ...p, state: 'pending' }),
+            { serverRev: carried.rev },
+            { evidenceOnVeto: true },
+          );
+        }
+        return;
+      }
+      if (e instanceof ApiError && e.status === 422) {
+        // Verify failed for these exact bytes — deterministic, terminal.
+        await markPhotoError(
+          run.id,
+          entry.seq,
+          photoId,
+          depsP.transcodeToPng != null ? 'upload-invalid' : 'unsupported-format',
+        );
+        return;
+      }
+      // Timeout/network AFTER the dispatch — outcome unknown: the photo
+      // stays register-dispatched exactly as journaled; the reconcile
+      // probe resolves the actual landing on the next drive (E4D.44).
+      return;
+    }
+  }
+
+  /** Fresh drive of a `pending` photo — prepare, sign, upload, register. */
+  async function drivePhotoPending(
+    run: MigrationRun,
+    entry: MigrationEntry,
+    photo: MigrationPhoto,
+  ): Promise<void> {
+    const depsP = photosDeps!;
+    if ((photo.attempts?.length ?? 0) >= MAX_PHOTO_ATTEMPTS) {
+      await markPhotoError(run.id, entry.seq, photo.photoId, 'attempts-exhausted');
+      return;
+    }
+    const prep = await prepareAttempt(run, entry, photo);
+    if (prep == null) return;
+    if (entry.serverId == null) return;
+    if (!authorizeOp('photo-sign', run.id, entry.seq)) return;
+    let grant: {
+      url: string;
+      fields: Record<string, string>;
+      publicId: string;
+      generation: string;
+    };
+    try {
+      grant = await depsP.transfer.sign({
+        recipeId: entry.serverId,
+        photoId: photo.photoId,
+        signal: photoSignalFor(run.id),
+      });
+    } catch (e) {
+      if (isAbortError(e)) return;
+      await markPhotoError(run.id, entry.seq, photo.photoId, 'sign-failed');
+      return;
+    }
+    // The sign is committed server-side — the attempt is journaled as
+    // evidence even if revocation lands right here (unguarded, run-bound).
+    await appendPhotoAttempt(run.id, entry.seq, photo.photoId, {
+      generation: grant.generation,
+      publicId: grant.publicId,
+      snapshotRef: prep.snapshotRef,
+      uploadRef: prep.uploadRef,
+      localContentHash: prep.localContentHash,
+      uploadContentHash: prep.uploadContentHash,
+      at: depsP.now?.() ?? Date.now(),
+    });
+    await uploadAndRegister(run, entry, photo.photoId, grant, prep);
+  }
+
+  /**
+   * Conservative reconcile of `register-dispatched` (restart/uncertain
+   * register): probe the ACTUAL landing by exact attempt identity —
+   * own late landing → registered with zero further dispatch; foreign
+   * subdoc → review; absent → re-sign, re-probe once, then continue
+   * (E4D.44/60). The probe is read-only and may run post-abort; every
+   * consequence still passes the journal guards.
+   */
+  async function reconcileRegisterDispatched(
+    run: MigrationRun,
+    entry: MigrationEntry,
+    photo: MigrationPhoto,
+  ): Promise<void> {
+    const depsP = photosDeps!;
+    if (entry.serverId == null) return;
+    let recipe: { id: string; rev: number; photos: unknown };
+    try {
+      recipe = await depsP.transfer.getRecipe({
+        recipeId: entry.serverId,
+        signal: photoSignalFor(run.id),
+      });
+    } catch {
+      return; // probe uncertain — held; the next drive retries
+    }
+    // Latest-observed-rev fencing: the probe refreshes what the next
+    // register fences on (§6 — never a rebase, a NEW operation).
+    if (typeof recipe.rev === 'number' && recipe.rev > (entry.serverRev ?? 0)) {
+      await writePhotoState(
+        run.id,
+        entry.seq,
+        photo.photoId,
+        (p) => p,
+        { serverRev: recipe.rev },
+        { evidenceOnVeto: true },
+      );
+    }
+    const subdocPublicId = photoSubdocPublicId(recipe.photos, photo.photoId);
+    if (subdocPublicId != null) {
+      if ((photo.attempts ?? []).some((a) => a.publicId === subdocPublicId)) {
+        await handlePhotoRegistered(run.id, entry.seq, photo.photoId, subdocPublicId, recipe);
+      } else {
+        await transitionOrEvidence(
+          run.id,
+          entry.seq,
+          { status: 'review', lastError: { code: 'foreign-photo-subdoc', at: Date.now() } },
+          'review-after-abort',
+        );
+      }
+      return;
+    }
+    // Subdoc absent — re-sign a fresh generation, then re-probe ONCE
+    // before dispatching the new register (E4D.60): the ORIGINAL
+    // register may have committed in between.
+    const latest = freshPhotoOf(run.id, entry.seq, photo.photoId);
+    if (latest == null) return;
+    if ((latest.photo.attempts?.length ?? 0) >= MAX_PHOTO_ATTEMPTS) {
+      // The bound is reached — the photo holds pending with evidence,
+      // never an endless re-sign loop (E4D.61).
+      await writePhotoState(
+        run.id,
+        entry.seq,
+        photo.photoId,
+        (p) => ({
+          ...p,
+          state: 'pending',
+          lastError: { code: 'attempts-exhausted', at: Date.now() },
+        }),
+        {},
+        { evidenceOnVeto: true },
+      );
+      return;
+    }
+    if (!authorizeOp('photo-sign', run.id, entry.seq)) return;
+    const prep = await prepareAttempt(run, entry, latest.photo);
+    if (prep == null) return;
+    let grant: {
+      url: string;
+      fields: Record<string, string>;
+      publicId: string;
+      generation: string;
+    };
+    try {
+      grant = await depsP.transfer.sign({
+        recipeId: entry.serverId,
+        photoId: photo.photoId,
+        signal: photoSignalFor(run.id),
+      });
+    } catch (e) {
+      if (isAbortError(e)) return;
+      await markPhotoError(run.id, entry.seq, photo.photoId, 'sign-failed');
+      return;
+    }
+    await appendPhotoAttempt(run.id, entry.seq, photo.photoId, {
+      generation: grant.generation,
+      publicId: grant.publicId,
+      snapshotRef: prep.snapshotRef,
+      uploadRef: prep.uploadRef,
+      localContentHash: prep.localContentHash,
+      uploadContentHash: prep.uploadContentHash,
+      at: depsP.now?.() ?? Date.now(),
+    });
+    let recipe2: { id: string; rev: number; photos: unknown };
+    try {
+      recipe2 = await depsP.transfer.getRecipe({
+        recipeId: entry.serverId,
+        signal: photoSignalFor(run.id),
+      });
+    } catch {
+      return; // second probe uncertain — held, nothing further dispatched
+    }
+    const subdoc2 = photoSubdocPublicId(recipe2.photos, photo.photoId);
+    if (subdoc2 != null) {
+      const latest2 = freshPhotoOf(run.id, entry.seq, photo.photoId);
+      if ((latest2?.photo.attempts ?? []).some((a) => a.publicId === subdoc2)) {
+        // The original register's LATE commit — registered at the
+        // ORIGINAL generation, zero extra dispatch (E4D.60).
+        await handlePhotoRegistered(run.id, entry.seq, photo.photoId, subdoc2, recipe2);
+      } else {
+        await transitionOrEvidence(
+          run.id,
+          entry.seq,
+          { status: 'review', lastError: { code: 'foreign-photo-subdoc', at: Date.now() } },
+          'review-after-abort',
+        );
+      }
+      return;
+    }
+    await uploadAndRegister(run, entry, photo.photoId, grant, prep);
+  }
+
+  /**
+   * The `photos` entry driver: each photo advances through its own
+   * state machine in order; when ALL are registered the entry may
+   * advance to cleanup — the transition itself re-passes the guards.
+   */
+  async function driveEntryPhotos(run: MigrationRun, entry: MigrationEntry): Promise<void> {
+    if (photosDeps == null) return;
+    const photoIds = (entry.photos ?? []).map((p) => p.photoId);
+    for (const photoId of photoIds) {
+      // ONE visit per photo per drive — never a hot retry loop: the
+      // happy pipeline completes within the visit; ANY failure holds
+      // the photo at its journaled state and a later drive/resume
+      // continues from exactly there (§6 — bounded attempts, bounded
+      // noise). Multi-photo recipes still flow within one drive
+      // because each photo is visited in order.
+      const fresh = freshPhotoOf(run.id, entry.seq, photoId);
+      if (fresh == null || fresh.entry.status !== 'photos') return;
+      const { photo } = fresh;
+      if (photo.state === 'registered' || photo.state === 'released') continue;
+      if (photo.lastError != null && TERMINAL_PHOTO_ERRORS.has(photo.lastError.code)) continue;
+      if (photo.state === 'register-dispatched') {
+        await reconcileRegisterDispatched(run, fresh.entry, photo);
+      } else {
+        await drivePhotoPending(run, fresh.entry, photo);
+      }
+    }
+    const finalEntry = freshEntryOf(run.id, entry.seq);
+    if (finalEntry == null || finalEntry.status !== 'photos') return;
+    const allResolved = (finalEntry.photos ?? []).every(
+      (p) => p.state === 'registered' || p.state === 'released',
+    );
+    if (allResolved && (finalEntry.photos ?? []).length > 0) {
+      await transitionOrEvidence(
+        run.id,
+        entry.seq,
+        { status: 'cleanup' },
+        'cleanup-hold-after-abort',
+      );
+    }
+  }
+
   // ── The driver ─────────────────────────────────────────────────────
   /**
    * One pass over the batch in seq order. Each entry advances through
@@ -715,9 +1494,13 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
             await advanceAfterCreated(fresh.run, entry);
             break;
           }
-          case 'photos':
-            // Photo transfer is 4D.6 — HELD, protected, recoverable.
+          case 'photos': {
+            // Photo transfer (4D.6) — each photo advances through its
+            // journaled state machine; when the seam is absent the
+            // entry holds exactly as in 4D.5.
+            await driveEntryPhotos(fresh.run, entry);
             break;
+          }
           case 'cleanup': {
             if (!authorizeOp('release', runId, entry.seq)) {
               // Even without live authorization the reconcile paths
@@ -738,7 +1521,9 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         // Any status that didn't transition in this pass is a hold point.
         // `uncertain` is ALSO a hold point even when freshly transitioned
         // into — an unproven outcome pauses the entry until a later
-        // drive/resume replays it (never a hot retry loop, §5).
+        // drive/resume replays it (never a hot retry loop, §5). `photos`
+        // is NOT a break: the photo driver either advances the pipeline
+        // or leaves the status unchanged (the no-progress break above).
         const after = currentRun();
         const now = after != null ? entryOf(after.run, seqEntry.seq) : undefined;
         if (now == null || now.status === before) break;
@@ -747,7 +1532,6 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
           now.status === 'review' ||
           now.status === 'conflicted' ||
           now.status === 'deferred' ||
-          now.status === 'photos' ||
           now.status === 'uncertain'
         ) {
           break;
@@ -804,6 +1588,12 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     async abortMigration(): Promise<void> {
       const current = currentRun();
       if (current == null) throw new MigrationEngineError('no-run', 'no run to abort');
+      // Detach in-flight photo transfers FIRST — the waiter drops
+      // immediately; the underlying bytes may still land server-side
+      // and are reconciled conservatively as evidence (E4D.76).
+      if (runAbort != null && runAbort.runId === current.run.id) {
+        runAbort.controller.abort();
+      }
       await journal.abortRun(current.run.id);
     },
 

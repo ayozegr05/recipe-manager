@@ -1584,6 +1584,17 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     releaseReceipts() {
       return [];
     },
+
+    appendMigrationPhotoProof() {
+      return Promise.reject(
+        new RemoteRecipeStoreError('invalid', 'photo proofs are a guest-partition operation'),
+      );
+    },
+
+    // Photo proofs are guest-partition evidence — none exist here.
+    migrationPhotoProofs() {
+      return [];
+    },
   };
 
   /** DELETE-specific settle — 410/404 on the probe means satisfied. */

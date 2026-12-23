@@ -24,6 +24,12 @@ import type { CreateRecipeRequest } from '@recipe-manager/shared';
 import { ApiTimeoutError } from '@/lib/api-client';
 import { FakeRecipesBackend, memoryStorage, ownerSeam } from '@/test-utils/fake-recipes-backend';
 import {
+  fakeTransfer,
+  makePhotoRecipe,
+  memoryStaging,
+  sha256Hex,
+} from '@/test-utils/photo-transfer-test-utils';
+import {
   createMigrationJournal,
   migrationJournalKey,
   readProtectedPhotoNames,
@@ -1008,6 +1014,226 @@ describe('PR#42 audit P1 — abort while releaseFavorite is queued on the favori
     // the only persists are the seed toggle and the lane-holder toggle.
     const file = storage.map.get(FAVORITES_KEY)!;
     expect((JSON.parse(file) as string[]).includes(a.id)).toBe(true);
+  });
+});
+
+// ─── Phase 4D.6 integration — photos driver inside the engine harness ─
+// The matrix maps E4D.11(photos)/60/72/75 to BOTH suites: the granular
+// interleavings live in photo-transfer-test.ts; this block proves the
+// driver composes end-to-end inside the engine harness used for the
+// 4D.5 lifecycle (mixed batches, restart recovery, sin-fotos flow).
+
+async function setupPhotos(opts?: {
+  transcode?: ((input: { snapshotRef: string }) => Promise<Uint8Array>) | null;
+}) {
+  const storage = memoryStorage();
+  const backend = new FakeRecipesBackend();
+  const seam = ownerSeam(OWNER);
+  const { api, gate } = gatedApi(backend);
+  const journal = createMigrationJournal(storage, OWNER.userId);
+  const localStore = createLocalRecipeStore(storage);
+  const remoteStore = createRemoteRecipeStore({
+    api,
+    authedRequest: (run) => seam.authedRequest(run),
+    isOwner: seam.isOwner,
+    owner: OWNER,
+    storage,
+  });
+  const favorites = createFavoritesStore(storage);
+  const ms = memoryStaging();
+  const ft = fakeTransfer(backend, ms);
+  const engine = createMigrationEngine({
+    journal,
+    localStore,
+    remoteStore,
+    favorites,
+    storage,
+    isOwner: seam.isOwner,
+    photos: {
+      transfer: ft.transfer,
+      staging: ms.staging,
+      sha256: async (bytes) => sha256Hex(bytes),
+      ...(opts?.transcode ? { transcodeToPng: opts.transcode } : {}),
+    },
+  });
+  await journal.hydrate();
+  await localStore.hydrate();
+  await remoteStore.hydrate();
+  return {
+    storage,
+    backend,
+    seam,
+    journal,
+    localStore,
+    remoteStore,
+    favorites,
+    engine,
+    gate,
+    ms,
+    ft,
+  };
+}
+
+type PhotosHarness = Awaited<ReturnType<typeof setupPhotos>>;
+
+async function restartPhotos(h: PhotosHarness): Promise<PhotosHarness> {
+  const backend = h.backend;
+  const seam = ownerSeam(OWNER);
+  const { api, gate } = gatedApi(backend);
+  const journal = createMigrationJournal(h.storage, OWNER.userId);
+  const localStore = createLocalRecipeStore(h.storage);
+  const remoteStore = createRemoteRecipeStore({
+    api,
+    authedRequest: (run) => seam.authedRequest(run),
+    isOwner: seam.isOwner,
+    owner: OWNER,
+    storage: h.storage,
+  });
+  const favorites = createFavoritesStore(h.storage);
+  const ft = fakeTransfer(backend, h.ms); // the filesystem survives process death
+  const engine = createMigrationEngine({
+    journal,
+    localStore,
+    remoteStore,
+    favorites,
+    storage: h.storage,
+    isOwner: seam.isOwner,
+    photos: {
+      transfer: ft.transfer,
+      staging: h.ms.staging,
+      sha256: async (bytes) => sha256Hex(bytes),
+    },
+  });
+  await journal.hydrate();
+  await localStore.hydrate();
+  await remoteStore.hydrate();
+  return { ...h, seam, journal, localStore, remoteStore, favorites, engine, gate, ft };
+}
+
+async function seedPhotoEntries(
+  h: PhotosHarness,
+  entries: { recipe: LocalRecipe; files: { fileName: string; bytes: Uint8Array }[] }[],
+): Promise<void> {
+  for (const e of entries) {
+    await h.localStore.save(e.recipe);
+    for (const f of e.files) h.ms.originals.set(f.fileName, f.bytes);
+  }
+}
+
+const photoEntryOf = (h: PhotosHarness, seq: number) =>
+  journalDoc(h).run!.entries.find((e) => e.seq === seq)!;
+
+describe('photo transfer integration (E4D.11-photos, E4D.60, E4D.72, E4D.75)', () => {
+  it('E4D.11(photos): a photo recipe migrates end-to-end — transfer, proof, release, done', async () => {
+    const h = await setupPhotos();
+    const a = makePhotoRecipe('A-int', 1);
+    await seedPhotoEntries(h, [a]);
+    await h.favorites.toggleFavorite(a.recipe.id);
+    await h.engine.startMigration();
+
+    expect(photoEntryOf(h, 0).status).toBe('done');
+    const photo = photoEntryOf(h, 0).photos![0]!;
+    expect(photo.state).toBe('registered');
+    // Exactly one generation was ever signed; one upload of the
+    // VERBATIM original bytes (production path — no transcode dep).
+    expect(h.ft.calls.sign).toHaveLength(1);
+    expect(h.ft.calls.upload).toHaveLength(1);
+    expect(Buffer.from(h.ft.calls.upload[0]!.bytes).toString('utf8')).toBe(
+      `jpeg-bytes-of-${a.recipe.id}-photo-0`,
+    );
+    expect(h.ft.calls.register).toHaveLength(1);
+    // The durable proof binds file↔remote completely, persisted in the
+    // guest partition BEFORE the release could commit.
+    const file = JSON.parse(h.storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.migrationPhotoProofs).toHaveLength(1);
+    const proof = file.migrationPhotoProofs[0];
+    expect(proof.fileName).toBe(a.files[0]!.fileName);
+    expect(proof.ownerId).toBe(OWNER.userId);
+    expect(proof.localId).toBe(a.recipe.id);
+    expect(proof.localContentHash).toBe(sha256Hex(a.files[0]!.bytes));
+    expect(proof.uploadContentHash).toBe(sha256Hex(a.files[0]!.bytes));
+    expect(proof.publicId).toBe(h.ft.calls.register[0]!.publicId);
+    expect(typeof proof.generation).toBe('string');
+    // The attempt record and the proof agree exactly.
+    expect(photo.attempts).toHaveLength(1);
+    expect(photo.attempts![0]!.publicId).toBe(proof.publicId);
+    expect(photo.attempts![0]!.uploadContentHash).toBe(proof.uploadContentHash);
+    // Release committed with its receipt; the original bytes are intact.
+    expect(file.recipes).toHaveLength(0);
+    expect(file.releaseReceipts).toHaveLength(1);
+    expect(h.ms.originals.get(a.files[0]!.fileName)).toEqual(a.files[0]!.bytes);
+    // The server copy carries the registered photo subdoc.
+    const serverDoc = [...h.backend.docs.values()][0]!;
+    expect((serverDoc as { photos?: { publicId?: string }[] }).photos?.[0]?.publicId).toBe(
+      proof.publicId,
+    );
+  });
+
+  it('E4D.60 integration: restart mid-reconcile — fresh consent recovers the late landing at the original generation', async () => {
+    const h = await setupPhotos();
+    const a = makePhotoRecipe('A-restart', 1);
+    await seedPhotoEntries(h, [a]);
+    // The register commit lands server-side but the response is lost,
+    // then the process dies before the reconcile probe can run.
+    h.ft.gates.registerUncertainTimes = 1;
+    await h.engine.startMigration();
+    expect(photoEntryOf(h, 0).photos![0]!.state).toBe('register-dispatched');
+    const originalSignCount = h.ft.calls.sign.length;
+
+    const h2 = await restartPhotos(h);
+    // Durable consent never reactivates — the renewal act is explicit.
+    await h2.engine.resumeMigration();
+    await waitFor(() => photoEntryOf(h2, 0).status === 'done');
+    // The probe found the late commit — registered at the ORIGINAL
+    // generation with ZERO extra sign/upload/register dispatches.
+    const photo = photoEntryOf(h2, 0).photos![0]!;
+    expect(photo.state).toBe('registered');
+    expect(photo.attempts).toHaveLength(1);
+    expect(h2.ft.calls.sign.length + originalSignCount).toBe(originalSignCount);
+    const file = JSON.parse(h2.storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.migrationPhotoProofs).toHaveLength(1);
+    expect(file.recipes).toHaveLength(0);
+    expect(h2.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+
+  it('E4D.72 integration: photo transfer impossible + explicit sin-fotos → cleanup/done normally, files intact', async () => {
+    const h = await setupPhotos();
+    const a = makePhotoRecipe('A-fail', 1);
+    await seedPhotoEntries(h, [a]);
+    h.ft.gates.signFailTimes = 10; // signing can never succeed
+    await h.engine.startMigration();
+    const entry = photoEntryOf(h, 0);
+    expect(entry.status).toBe('photos');
+    expect(entry.photos![0]!.state).toBe('pending');
+    expect(entry.photos![0]!.lastError).toBeDefined();
+    // The migration of the recipe itself is NOT rolled back.
+    expect(entry.serverId).toBeDefined();
+    // The explicit act completes the entry without photos.
+    await h.engine.finishWithoutPhotos(0);
+    await waitFor(() => photoEntryOf(h, 0).status === 'done');
+    const file = JSON.parse(h.storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(0);
+    expect(file.migrationPhotoProofs ?? []).toHaveLength(0); // no binding — no proof
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true); // never lost
+  });
+
+  it('E4D.75 integration: abort mid-upload — zero register dispatches, entry held, files intact', async () => {
+    const h = await setupPhotos();
+    const a = makePhotoRecipe('A-abort', 1);
+    await seedPhotoEntries(h, [a]);
+    h.ft.gates.holdUploads = true;
+    const started = h.engine.startMigration();
+    await waitFor(() => h.ft.heldUploads.length === 1);
+    await h.engine.abortMigration();
+    h.ft.heldUploads[0]!.finish('ok');
+    await started.catch(() => {});
+    await waitFor(() => journalDoc(h).run!.abortedAt != null);
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(photoEntryOf(h, 0).status).toBe('photos');
+    const file = JSON.parse(h.storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(1); // local record NEVER released for an aborted run
+    expect(file.migrationPhotoProofs ?? []).toHaveLength(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
 });
 

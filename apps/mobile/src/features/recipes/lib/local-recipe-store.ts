@@ -122,6 +122,26 @@ export interface RecipeStore {
    */
   migrationRelease(id: string, expected: MigrationReleaseExpected): Promise<MigrationReleaseResult>;
   /**
+   * Append one migration photo proof to the guest partition (4D.6, §6)
+   * — serialized through the same write queue as every other mutation
+   * and committed in ONE partition write. Idempotent by proof identity
+   * `{runId, entrySeq, remotePhotoId, publicId}`: a re-drive never
+   * duplicates. Resolves `'appended'`/`'duplicate'` on a confirmed
+   * write; rejects with the store's write guarantees otherwise — a
+   * caller must then treat provenance as unwritten. The remote
+   * implementation rejects `'invalid'` — proofs only exist in the
+   * guest partition.
+   */
+  appendMigrationPhotoProof(
+    proof: MigrationPhotoProof,
+  ): Promise<{ status: 'appended' | 'duplicate' }>;
+  /**
+   * The validated `migrationPhotoProofs[]` currently persisted on this
+   * partition — byte-provenance evidence for the user-initiated
+   * cleanup flow (4D.8). The remote store returns `[]`.
+   */
+  migrationPhotoProofs(): MigrationPhotoProof[];
+  /**
    * The validated `releaseReceipts[]` currently persisted on this
    * partition — deletion-attribution evidence for the migration
    * journal's reconcile (4D.2). A record absent WITHOUT a matching
@@ -144,6 +164,81 @@ export interface ReleaseReceipt {
   localId: string;
   expectedLocalRev: number;
   at: string;
+}
+
+/**
+ * Durable photo-provenance evidence (Phase 4D.6, §6): written inside
+ * the GUEST PARTITION file under the partition lock BEFORE the
+ * migration entry may advance to `cleanup`/`done`. The proof binds —
+ * for one confirmed remote photo — the exact byte association:
+ * `localContentHash` over the immutable snapshot of the ORIGINAL local
+ * bytes and `uploadContentHash` over the exact frozen upload payload
+ * (== localContentHash unless a dev transcode ran). A file without a
+ * durable proof is never disposable (4D.8).
+ */
+export interface MigrationPhotoProof {
+  fileName: string;
+  /** sha256 of the immutable snapshot of the original local bytes. */
+  localContentHash: string;
+  /** sha256 of the exact frozen upload payload bytes. */
+  uploadContentHash: string;
+  ownerId: string;
+  localId: string;
+  /** Server recipe id the photo registered onto. */
+  recipeId: string;
+  /** The photoId on the remote recipe. */
+  remotePhotoId: string;
+  publicId: string;
+  generation: string;
+  runId: string;
+  entrySeq: number;
+  at: string;
+}
+
+/**
+ * Proof fields are validated fully — a malformed proof fails the whole
+ * file closed, like a malformed record (§6: provenance is never
+ * trusted unvalidated).
+ */
+function isValidPhotoProof(value: unknown): value is MigrationPhotoProof {
+  return (
+    isRecordShape(value) &&
+    typeof value.fileName === 'string' &&
+    value.fileName !== '' &&
+    typeof value.localContentHash === 'string' &&
+    /^[0-9a-f]{64}$/.test(value.localContentHash) &&
+    typeof value.uploadContentHash === 'string' &&
+    /^[0-9a-f]{64}$/.test(value.uploadContentHash) &&
+    typeof value.ownerId === 'string' &&
+    value.ownerId !== '' &&
+    typeof value.localId === 'string' &&
+    value.localId.startsWith('local-') &&
+    typeof value.recipeId === 'string' &&
+    value.recipeId !== '' &&
+    typeof value.remotePhotoId === 'string' &&
+    value.remotePhotoId !== '' &&
+    typeof value.publicId === 'string' &&
+    value.publicId !== '' &&
+    typeof value.generation === 'string' &&
+    value.generation !== '' &&
+    typeof value.runId === 'string' &&
+    value.runId !== '' &&
+    typeof value.entrySeq === 'number' &&
+    Number.isInteger(value.entrySeq) &&
+    value.entrySeq >= 0 &&
+    typeof value.at === 'string' &&
+    !Number.isNaN(Date.parse(value.at))
+  );
+}
+
+/** Proof identity — a re-drive never duplicates the same provenance record. */
+function proofMatches(proof: MigrationPhotoProof, candidate: MigrationPhotoProof): boolean {
+  return (
+    proof.runId === candidate.runId &&
+    proof.entrySeq === candidate.entrySeq &&
+    proof.remotePhotoId === candidate.remotePhotoId &&
+    proof.publicId === candidate.publicId
+  );
 }
 
 /** The fence a migration release checks before deleting (4D.1 subset). */
@@ -224,6 +319,7 @@ interface StoredFile {
   version: number;
   recipes: unknown[];
   releaseReceipts?: unknown[];
+  migrationPhotoProofs?: unknown[];
 }
 
 function isRecordShape(value: unknown): value is Record<string, unknown> {
@@ -334,9 +430,11 @@ function receiptBinds(
  * wrong shape, invalid records) can prove neither that a write landed
  * nor that it failed.
  */
-function parseStoredRecipes(
-  raw: string,
-): { recipes: LocalRecipe[]; releaseReceipts: ReleaseReceipt[] } | null {
+function parseStoredRecipes(raw: string): {
+  recipes: LocalRecipe[];
+  releaseReceipts: ReleaseReceipt[];
+  migrationPhotoProofs: MigrationPhotoProof[];
+} | null {
   try {
     const parsed = JSON.parse(raw) as StoredFile;
     if (
@@ -351,13 +449,19 @@ function parseStoredRecipes(
       // whole file closed (a receipt is never trusted unvalidated).
       (parsed.releaseReceipts != null &&
         (!Array.isArray(parsed.releaseReceipts) ||
-          !parsed.releaseReceipts.every(isValidReleaseReceipt)))
+          !parsed.releaseReceipts.every(isValidReleaseReceipt))) ||
+      // Proofs are validated fully too — provenance is never trusted
+      // unvalidated (§6).
+      (parsed.migrationPhotoProofs != null &&
+        (!Array.isArray(parsed.migrationPhotoProofs) ||
+          !parsed.migrationPhotoProofs.every(isValidPhotoProof)))
     ) {
       return null;
     }
     return {
       recipes: parsed.recipes as LocalRecipe[],
       releaseReceipts: (parsed.releaseReceipts ?? []) as ReleaseReceipt[],
+      migrationPhotoProofs: (parsed.migrationPhotoProofs ?? []) as MigrationPhotoProof[],
     };
   } catch {
     return null;
@@ -380,7 +484,12 @@ function parseStoredRecipes(
 export async function readGuestPartitionFile(storage: {
   getItem(key: string): Promise<string | null>;
 }): Promise<
-  | { status: 'ready'; recipes: LocalRecipe[]; releaseReceipts: ReleaseReceipt[] }
+  | {
+      status: 'ready';
+      recipes: LocalRecipe[];
+      releaseReceipts: ReleaseReceipt[];
+      migrationPhotoProofs: MigrationPhotoProof[];
+    }
   | { status: 'empty' }
   | { status: 'unreadable' }
 > {
@@ -393,7 +502,12 @@ export async function readGuestPartitionFile(storage: {
   if (raw == null) return { status: 'empty' };
   const parsed = parseStoredRecipes(raw);
   if (parsed == null) return { status: 'unreadable' };
-  return { status: 'ready', recipes: parsed.recipes, releaseReceipts: parsed.releaseReceipts };
+  return {
+    status: 'ready',
+    recipes: parsed.recipes,
+    releaseReceipts: parsed.releaseReceipts,
+    migrationPhotoProofs: parsed.migrationPhotoProofs,
+  };
 }
 
 export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): RecipeStore {
@@ -411,6 +525,9 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
   // Durable deletion-attribution evidence — persisted alongside the
   // records in the SAME file so removal+receipt is ONE atomic write.
   let receipts: ReleaseReceipt[] = [];
+  // Durable photo-provenance evidence (4D.6) — same file, same write
+  // serialization; a proof never exists without the partition write.
+  let proofs: MigrationPhotoProof[] = [];
   // The exact bytes of the last confirmed persisted state — null when
   // the known state is "no file" (empty hydration, before any write).
   // Reconciliation is byte-exact: only what we provably know counts.
@@ -418,8 +535,17 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
   // Serializes every mutation — ordering guaranteed under concurrency.
   let queue: Promise<void> = Promise.resolve();
 
-  function serialize(recipes: LocalRecipe[], releaseReceipts: ReleaseReceipt[] = receipts): string {
-    const payload: StoredFile = { version: STORAGE_VERSION, recipes, releaseReceipts };
+  function serialize(
+    recipes: LocalRecipe[],
+    releaseReceipts: ReleaseReceipt[] = receipts,
+    migrationPhotoProofs: MigrationPhotoProof[] = proofs,
+  ): string {
+    const payload: StoredFile = {
+      version: STORAGE_VERSION,
+      recipes,
+      releaseReceipts,
+      migrationPhotoProofs,
+    };
     return JSON.stringify(payload);
   }
 
@@ -447,8 +573,10 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
     authorize?: () => void,
     /** Receipt set to persist — defaults to the current one. */
     nextReceipts: ReleaseReceipt[] = receipts,
+    /** Proof set to persist — defaults to the current one. */
+    nextProofs: MigrationPhotoProof[] = proofs,
   ): Promise<void> {
-    const expectedRaw = serialize(candidate, nextReceipts);
+    const expectedRaw = serialize(candidate, nextReceipts, nextProofs);
     await withPartitionLock(GUEST_PARTITION_KEY, async () => {
       // A newer store generation claimed the partition — this persist
       // is skipped entirely: a stale generation's write may never
@@ -595,6 +723,7 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         }
         cache = parsedFile.recipes;
         receipts = parsedFile.releaseReceipts;
+        proofs = parsedFile.migrationPhotoProofs;
         writeAllowed = true;
         writesBlocked = false;
         lastConfirmedRaw = raw;
@@ -704,6 +833,42 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
     releaseReceipts() {
       // Copies — callers never mutate the committed evidence.
       return receipts.map((r) => ({ ...r }));
+    },
+
+    migrationPhotoProofs() {
+      return proofs.map((p) => ({ ...p }));
+    },
+
+    appendMigrationPhotoProof(proof) {
+      const guardError = guardWrites();
+      if (guardError) return Promise.reject(guardError);
+      if (!isValidPhotoProof(proof)) {
+        return Promise.reject(
+          new LocalRecipeStoreError('invalid', 'photo proof fails validation — never persisted'),
+        );
+      }
+      const run = queue.then(async () => {
+        const queueGuard = guardWrites();
+        if (queueGuard) throw queueGuard;
+        // Idempotent by identity — a re-drive after a crash between the
+        // partition write and the journal marking never duplicates.
+        if (proofs.some((p) => proofMatches(p, proof))) {
+          return { status: 'duplicate' as const };
+        }
+        const nextProofs = [...proofs, { ...proof }];
+        // The proof rides the SAME serialized partition write every
+        // other mutation uses — the candidate carries the current
+        // recipes/receipts verbatim, so a proof append can never
+        // clobber concurrent record state.
+        await persistCandidate(cache, undefined, receipts, nextProofs);
+        proofs = nextProofs;
+        return { status: 'appended' as const };
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
     },
 
     migrationRelease(id, expected) {

@@ -16,6 +16,8 @@ const noPendingWrites = {
   discardPendingWrite: () => Promise.resolve(),
   migrationRelease: () => Promise.reject(new Error('not a local store')),
   releaseReceipts: () => [],
+  appendMigrationPhotoProof: () => Promise.reject(new Error('not a local store')),
+  migrationPhotoProofs: () => [],
 };
 
 // expo-router — screens exercise real navigation via mocks.

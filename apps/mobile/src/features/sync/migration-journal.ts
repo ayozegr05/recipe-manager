@@ -118,6 +118,12 @@ export interface MigrationPhoto {
   registeredGeneration?: string;
   publicId?: string;
   generation?: string;
+  /**
+   * Per-photo failure evidence (4D.6): transport failure, unsupported
+   * format, provenance break or attempt-cap exhaustion — the photo
+   * stays `pending`, never blocks the recipe, never loses the file.
+   */
+  lastError?: { code: string; at: number };
 }
 
 export interface MigrationEntry {
@@ -344,7 +350,11 @@ function isValidPhoto(v: unknown): v is MigrationPhoto {
       (Array.isArray(v.attempts) && v.attempts.length <= 3 && v.attempts.every(isValidAttempt))) &&
     (v.registeredGeneration == null || typeof v.registeredGeneration === 'string') &&
     (v.publicId == null || typeof v.publicId === 'string') &&
-    (v.generation == null || typeof v.generation === 'string')
+    (v.generation == null || typeof v.generation === 'string') &&
+    (v.lastError == null ||
+      (isRec(v.lastError) &&
+        typeof v.lastError.code === 'string' &&
+        typeof v.lastError.at === 'number'))
   );
 }
 

@@ -1,0 +1,830 @@
+// Deterministic uuids + real SHA-256 content hashes — the per-suite
+// convention shared with migration-journal/create-intents tests.
+let mockUuid = 0;
+jest.mock('expo-crypto', () => {
+  const actual = jest.requireActual('expo-crypto');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- jest.mock factories cannot use imports
+  const { createHash, randomFillSync } = require('crypto');
+  const fill = (n: number) => {
+    const b = new Uint8Array(n);
+    randomFillSync(b);
+    return b;
+  };
+  return {
+    ...actual,
+    randomUUID: () => `uuid-${++mockUuid}`,
+    getRandomBytes: (n: number) => fill(n),
+    getRandomBytesAsync: async (n: number) => fill(n),
+    digestStringAsync: async (_algorithm: string, data: string) =>
+      createHash('sha256').update(data).digest('hex'),
+  };
+});
+
+import { FakeRecipesBackend, memoryStorage, ownerSeam } from '@/test-utils/fake-recipes-backend';
+import { createMigrationJournal } from '../migration-journal';
+import type { MigrationEngine, MigrationPhotoDeps } from '../migration-engine';
+import { createMigrationEngine } from '../migration-engine';
+import type { LocalRecipe } from '../../recipes/data/local-recipe';
+import {
+  createLocalRecipeStore,
+  LOCAL_RECIPES_STORAGE_KEY,
+  type RecipeStore,
+} from '../../recipes/lib/local-recipe-store';
+import {
+  createRemoteRecipeStore,
+  type RemoteOwner,
+  type RemoteRecipeStore,
+} from '../../recipes/lib/remote-recipe-store';
+import { createFavoritesStore } from '../../recipes/lib/favorites-store';
+import type { CallOptions, RecipesApi } from '../../recipes/lib/sync-client';
+
+/**
+ * Phase 4D.6 — photo transfer for the migration engine (design §6).
+ * Deterministic coverage of the sign→upload→register lifecycle with
+ * per-step authorization, attempt binding, late-register reconcile,
+ * byte provenance end-to-end, dev transcode compatibility, abort
+ * interleavings and restart recovery — promise gates/barriers only,
+ * never real timers.
+ */
+
+const OWNER: RemoteOwner = { gen: 1, sid: 'sidA', userId: 'aaaaaaaaaaaaaaaaaaaaaaaa' };
+
+import {
+  bytesOf,
+  fakeTransfer,
+  makePhotoRecipe,
+  memoryStaging,
+  sha256Hex,
+  type FakeTransfer,
+  type MemoryStaging,
+} from '@/test-utils/photo-transfer-test-utils';
+
+interface Harness {
+  storage: ReturnType<typeof memoryStorage>;
+  backend: FakeRecipesBackend;
+  seam: ReturnType<typeof ownerSeam>;
+  journal: ReturnType<typeof createMigrationJournal>;
+  localStore: RecipeStore;
+  remoteStore: RemoteRecipeStore;
+  favorites: ReturnType<typeof createFavoritesStore>;
+  engine: MigrationEngine;
+  ft: FakeTransfer;
+  ms: MemoryStaging;
+}
+
+async function setup(opts?: {
+  transcode?: ((input: { snapshotRef: string }) => Promise<Uint8Array>) | null;
+  now?: () => number;
+}): Promise<Harness> {
+  const storage = memoryStorage();
+  const backend = new FakeRecipesBackend();
+  const seam = ownerSeam(OWNER);
+  const api: RecipesApi = {
+    list: (b, o) => backend.list(b, o),
+    syncHead: (b, o) => backend.syncHead(b, o),
+    changes: (b, s, o) => backend.changes(b, s, o),
+    get: (b, id, o) => backend.get(b, id, o),
+    create: (b, body, o) => backend.create(b, body, o as CallOptions),
+    update: (b, id, body, o) => backend.update(b, id, body, o),
+    remove: (b, id, o) => backend.remove(b, id, o),
+  };
+  const journal = createMigrationJournal(storage, OWNER.userId);
+  const localStore = createLocalRecipeStore(storage);
+  const remoteStore = createRemoteRecipeStore({
+    api,
+    authedRequest: (run) => seam.authedRequest(run),
+    isOwner: seam.isOwner,
+    owner: OWNER,
+    storage,
+  });
+  const favorites = createFavoritesStore(storage);
+  const ms = memoryStaging();
+  const ft = fakeTransfer(backend, ms);
+  const photosDeps: MigrationPhotoDeps = {
+    transfer: ft.transfer,
+    staging: ms.staging,
+    sha256: async (bytes) => sha256Hex(bytes),
+    ...(opts?.transcode ? { transcodeToPng: opts.transcode } : {}),
+    ...(opts?.now ? { now: opts.now } : {}),
+  };
+  const engine = createMigrationEngine({
+    journal,
+    localStore,
+    remoteStore,
+    favorites,
+    storage,
+    isOwner: seam.isOwner,
+    photos: photosDeps,
+  });
+  await journal.hydrate();
+  await localStore.hydrate();
+  await remoteStore.hydrate();
+  return { storage, backend, seam, journal, localStore, remoteStore, favorites, engine, ft, ms };
+}
+
+/** Process-death simulation — same storage/backend, fresh instances. */
+async function restart(h: Harness): Promise<Harness> {
+  const backend = h.backend;
+  const seam = ownerSeam(OWNER);
+  const api: RecipesApi = {
+    list: (b, o) => backend.list(b, o),
+    syncHead: (b, o) => backend.syncHead(b, o),
+    changes: (b, s, o) => backend.changes(b, s, o),
+    get: (b, id, o) => backend.get(b, id, o),
+    create: (b, body, o) => backend.create(b, body, o as CallOptions),
+    update: (b, id, body, o) => backend.update(b, id, body, o),
+    remove: (b, id, o) => backend.remove(b, id, o),
+  };
+  const journal = createMigrationJournal(h.storage, OWNER.userId);
+  const localStore = createLocalRecipeStore(h.storage);
+  const remoteStore = createRemoteRecipeStore({
+    api,
+    authedRequest: (run) => seam.authedRequest(run),
+    isOwner: seam.isOwner,
+    owner: OWNER,
+    storage: h.storage,
+  });
+  const favorites = createFavoritesStore(h.storage);
+  const ms = h.ms; // the filesystem survives process death
+  const ft = fakeTransfer(backend, ms);
+  const engine = createMigrationEngine({
+    journal,
+    localStore,
+    remoteStore,
+    favorites,
+    storage: h.storage,
+    isOwner: seam.isOwner,
+    photos: {
+      transfer: ft.transfer,
+      staging: ms.staging,
+      sha256: async (bytes) => sha256Hex(bytes),
+    },
+  });
+  await journal.hydrate();
+  await localStore.hydrate();
+  await remoteStore.hydrate();
+  return { ...h, seam, journal, localStore, remoteStore, favorites, engine, ft };
+}
+
+async function seed(
+  h: Harness,
+  entries: { recipe: LocalRecipe; files: { fileName: string; bytes: Uint8Array }[] }[],
+): Promise<void> {
+  for (const e of entries) {
+    await h.localStore.save(e.recipe);
+    for (const f of e.files) h.ms.originals.set(f.fileName, f.bytes);
+  }
+}
+
+const journalDoc = (h: Harness) => h.journal.snapshot().doc!;
+const entryOf = (h: Harness, seq: number) => journalDoc(h).run!.entries.find((e) => e.seq === seq)!;
+const photoOf = (h: Harness, seq: number, photoId: string) =>
+  entryOf(h, seq).photos!.find((p) => p.photoId === photoId)!;
+const localFileOf = (h: Harness) => JSON.parse(h.storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+
+async function waitFor(cond: () => boolean, ticks = 200): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    if (cond()) return;
+    await new Promise((r) => setImmediate(r));
+  }
+  throw new Error('waitFor timed out');
+}
+
+beforeEach(() => {
+  mockUuid = 0;
+});
+
+// ─── Happy path + provenance (E4D.11-photos, §6 step 1–4) ───────────
+
+describe('photo transfer happy path + provenance binding', () => {
+  it('sign→upload→register completes: entry done, proof durable with exact byte binding', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    await h.engine.startMigration();
+
+    const entry = entryOf(h, 0);
+    expect(entry.status).toBe('done');
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('registered');
+
+    // The provider received EXACTLY the original bytes (no transcode).
+    const [serverDoc] = [...h.backend.docs.values()];
+    const subdoc = serverDoc.photos.find((p) => p.id === `${a.recipe.id}-p1`)!;
+    const assetBytes = h.backend.providerAssets.get(subdoc.publicId)!;
+    expect(Buffer.from(assetBytes).equals(Buffer.from(a.files[0]!.bytes))).toBe(true);
+
+    // The durable proof binds original-hash == upload-hash (no transform).
+    const proofs = localFileOf(h).migrationPhotoProofs ?? [];
+    expect(proofs).toHaveLength(1);
+    const proof = proofs[0];
+    expect(proof.fileName).toBe(a.files[0]!.fileName);
+    expect(proof.localContentHash).toBe(sha256Hex(a.files[0]!.bytes));
+    expect(proof.uploadContentHash).toBe(sha256Hex(a.files[0]!.bytes));
+    expect(proof.ownerId).toBe(OWNER.userId);
+    expect(proof.localId).toBe(a.recipe.id);
+    expect(proof.recipeId).toBe(serverDoc.id);
+    expect(proof.remotePhotoId).toBe(`${a.recipe.id}-p1`);
+    expect(proof.publicId).toBe(subdoc.publicId);
+    expect(proof.runId).toBe(journalDoc(h).run!.id);
+    expect(proof.entrySeq).toBe(0);
+
+    // The local record is released only AFTER the register confirmed.
+    expect(localFileOf(h).recipes).toHaveLength(0);
+    // The original file bytes are untouched on disk.
+    expect(h.ms.originals.get(a.files[0]!.fileName)).toBe(a.files[0]!.bytes);
+    // Staging blobs discarded once the attempt resolved.
+    expect(h.ms.blobs.size).toBe(0);
+  });
+
+  it('E4D.11: multi-photo — baseRev advances off each echo, registers fence on the new rev', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 2);
+    await seed(h, [a]);
+    await h.engine.startMigration();
+
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(h.ft.calls.register).toHaveLength(2);
+    const [first, second] = h.ft.calls.register;
+    // The first register fences on the create echo rev; the second on
+    // the first register's echo rev — strictly advancing (§6).
+    expect(second!.baseRev).toBeGreaterThan(first!.baseRev);
+    const proofs = localFileOf(h).migrationPhotoProofs ?? [];
+    expect(proofs).toHaveLength(2);
+  });
+
+  it('E4D.72: production path (no transcode dep) sends the original JPEG bytes verbatim', async () => {
+    const h = await setup(); // no transcode — the production configuration
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    await h.engine.startMigration();
+    expect(entryOf(h, 0).status).toBe('done');
+    const upload = h.ft.calls.upload[0]!;
+    expect(Buffer.from(upload.bytes).equals(Buffer.from(a.files[0]!.bytes))).toBe(true);
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    const attempt = photo.attempts!.find((x) => x.publicId === photo.publicId)!;
+    expect(attempt.uploadContentHash).toBe(attempt.localContentHash);
+  });
+});
+
+// ─── Format compatibility (E4D.71, E4D.72) ───────────────────────────
+
+describe('dev transcode compatibility (E4D.71/E4D.72)', () => {
+  it('E4D.71: transcode active — PNG payload uploaded, JPEG original untouched, hashes diverge honestly', async () => {
+    let harness: Harness | null = null;
+    harness = await setup({
+      transcode: async ({ snapshotRef }) => {
+        const staged = await harness!.ms.staging.readStaged(snapshotRef);
+        return bytesOf(`PNG:${Buffer.from(staged!).toString('utf8')}`);
+      },
+    });
+    const h = harness;
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    await h.engine.startMigration();
+    expect(entryOf(h, 0).status).toBe('done');
+    const upload = h.ft.calls.upload[0]!;
+    const uploadedText = Buffer.from(upload.bytes).toString('utf8');
+    expect(uploadedText.startsWith('PNG:')).toBe(true);
+    // The original file is byte-identical — never modified.
+    expect(Buffer.from(h.ms.originals.get(a.files[0]!.fileName)!).toString('utf8')).toBe(
+      `jpeg-bytes-of-${a.recipe.id}-photo-0`,
+    );
+    const proofs = localFileOf(h).migrationPhotoProofs ?? [];
+    expect(proofs[0].localContentHash).toBe(sha256Hex(a.files[0]!.bytes));
+    expect(proofs[0].uploadContentHash).not.toBe(proofs[0].localContentHash);
+    expect(proofs[0].uploadContentHash).toBe(sha256Hex(upload.bytes));
+  });
+
+  it('E4D.71: transcode failure — photo pending + unsupported-format, recipe migrates, file intact', async () => {
+    const h = await setup({
+      transcode: async () => {
+        throw new Error('manipulator unavailable');
+      },
+    });
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    await h.engine.startMigration();
+    // The recipe create is NOT rolled back — entry holds in photos.
+    expect([...h.backend.docs.values()]).toHaveLength(1);
+    expect(entryOf(h, 0).status).toBe('photos');
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('pending');
+    expect(photo.lastError?.code).toBe('unsupported-format');
+    // Zero upload/register traffic for these bytes.
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    // The local record + file are fully intact.
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    // "Finalizar sin fotos" proceeds normally (E4D.72).
+    await h.engine.finishWithoutPhotos(0);
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+  });
+});
+
+// ─── Upload/register failure + uncertainty (E4D.43, E4D.44) ─────────
+
+describe('failure honesty (E4D.43/E4D.44)', () => {
+  it('E4D.43: upload transport failure — photo pending, entry photos, create NOT rolled back', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.uploadFailTimes = 1;
+    await h.engine.startMigration();
+    expect([...h.backend.docs.values()]).toHaveLength(1); // recipe stays
+    expect(entryOf(h, 0).status).toBe('photos');
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('pending');
+    expect(photo.lastError?.code).toBe('upload-uncertain');
+    expect(h.ft.calls.register).toHaveLength(0);
+    // Local record + file intact; no proof minted.
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+  });
+
+  it('E4D.43: a later drive recovers after the transient failure', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.uploadFailTimes = 1;
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('pending');
+    await h.engine.drive();
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(localFileOf(h).migrationPhotoProofs).toHaveLength(1);
+  });
+
+  it('E4D.44: register response lost — probe finds the subdoc → registered, zero extra register', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerUncertainTimes = 1;
+    await h.engine.startMigration();
+    // The commit landed server-side; the journal holds register-dispatched.
+    expect(entryOf(h, 0).status).toBe('photos');
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('register-dispatched');
+    expect(h.ft.calls.register).toHaveLength(1);
+    const [serverDoc] = [...h.backend.docs.values()];
+    expect(serverDoc.photos).toHaveLength(1);
+
+    await h.engine.drive();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(entryOf(h, 0).status).toBe('done');
+    // Exactly ONE register ever dispatched — the probe attributed the landing.
+    expect(h.ft.calls.register).toHaveLength(1);
+    expect(localFileOf(h).migrationPhotoProofs).toHaveLength(1);
+  });
+
+  it('E4D.44: probe absent — re-sign fresh generation and complete normally', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // The register NEVER lands server-side (network failure before commit).
+    h.ft.gates.registerFailWith = 'network';
+    await h.engine.startMigration();
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('register-dispatched');
+    expect([...h.backend.docs.values()][0]!.photos).toHaveLength(0);
+
+    h.ft.gates.registerFailWith = null;
+    await h.engine.drive();
+    expect(entryOf(h, 0).status).toBe('done');
+    // Two signs (original + re-sign), two registers total.
+    expect(h.ft.calls.sign.length).toBeGreaterThanOrEqual(2);
+    expect(h.ft.calls.register).toHaveLength(2);
+    // The second register carries a DIFFERENT generation.
+    expect(h.ft.calls.register[0]!.publicId).not.toBe(h.ft.calls.register[1]!.publicId);
+  });
+});
+
+// ─── Late registration + orphan assets (E4D.60, E4D.47) ─────────────
+
+describe('late registration reconcile (E4D.60/E4D.47)', () => {
+  it('E4D.60: re-GET sees the original late commit — registered at ORIGINAL generation, zero extra dispatch', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Response lost — but the commit lands LATE (after the first probe).
+    h.ft.gates.registerFailWith = 'network';
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    const originalPublicId = h.ft.calls.register[0]!.publicId;
+    h.ft.gates.registerFailWith = null;
+
+    // The original register commits LATE — server-side, behind the
+    // client's back — but only after the first probe will miss it.
+    // Simulate: commit manually via the backend before the re-sign's
+    // re-GET (the second probe). We interleave by hooking the FIRST
+    // getRecipe to still show absent, then land the commit.
+    const originalGet = h.ft.transfer.getRecipe;
+    let gets = 0;
+    h.ft.transfer.getRecipe = async (input) => {
+      gets += 1;
+      if (gets === 2) {
+        // The late commit lands between the first probe and the re-GET.
+        const [doc] = [...h.backend.docs.values()];
+        const grants = h.backend.photoGrants.get(doc.id) ?? [];
+        const grant = grants.find((g) => g.publicId === originalPublicId);
+        if (grant) grant.status = 'pending'; // never retired in this interleaving-free world
+        h.backend.providerAssets.set(originalPublicId, bytesOf('x'));
+        // Force-register server-side as the original generation.
+        doc.photos.push({
+          id: `${a.recipe.id}-p1`,
+          url: 'https://provider.test/assets/x',
+          publicId: originalPublicId,
+          provider: 'local',
+        });
+        doc.rev += 1;
+      }
+      return originalGet(input);
+    };
+
+    await h.engine.drive();
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('registered');
+    expect(photo.registeredGeneration).toBe(originalPublicId.split('/').pop());
+    // Zero register dispatches beyond the original one.
+    expect(h.ft.calls.register).toHaveLength(1);
+    expect(entryOf(h, 0).status).toBe('done');
+  });
+
+  it('E4D.60b: foreign publicId on the subdoc — entry review, never overwritten', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerFailWith = 'network';
+    await h.engine.startMigration();
+    h.ft.gates.registerFailWith = null;
+    // A FOREIGN generation owns the photoId server-side.
+    const [doc] = [...h.backend.docs.values()];
+    doc.photos.push({
+      id: `${a.recipe.id}-p1`,
+      url: 'https://provider.test/assets/foreign',
+      publicId: `recipme/aaaaaaaaaaaaaaaaaaaaaaaa/${doc.id}/${a.recipe.id}-p1/gen-foreign`,
+      provider: 'local',
+    });
+    await h.engine.drive();
+    expect(entryOf(h, 0).status).toBe('review');
+    expect(entryOf(h, 0).lastError?.code).toBe('foreign-photo-subdoc');
+    // The foreign subdoc is untouched; the local record survives.
+    expect(doc.photos[0]!.publicId).toContain('gen-foreign');
+    expect(localFileOf(h).recipes).toHaveLength(1);
+  });
+
+  it('E4D.47: signed-uploaded-never-registered orphan stays unreferenced; re-sign retires the grant', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Upload lands, register never dispatches (abort-free failure).
+    h.ft.gates.registerFailWith = 'network';
+    await h.engine.startMigration();
+    const firstPublicId = h.ft.calls.register[0]!.publicId;
+    expect(h.backend.providerAssets.has(firstPublicId)).toBe(true);
+    h.ft.gates.registerFailWith = null;
+    await h.engine.drive();
+    expect(entryOf(h, 0).status).toBe('done');
+    // The first generation's grant was retired by the re-sign — it can
+    // never re-register: a direct replay hits PHOTO_GENERATION_RETIRED.
+    const [doc] = [...h.backend.docs.values()];
+    const grants = h.backend.photoGrants.get(doc.id) ?? [];
+    const first = grants.find((g) => g.publicId === firstPublicId);
+    expect(first == null || first.status !== 'pending').toBe(true);
+    expect(() =>
+      h.backend.registerPhoto(doc.id, {
+        photoId: `${a.recipe.id}-p1`,
+        publicId: firstPublicId,
+        baseRev: doc.rev,
+      }),
+    ).toThrow();
+  });
+
+  it('E4D.61: repeated PHOTO_GENERATION_RETIRED — attempt cap reached, no infinite re-sign', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Force every register to hit RETIRED by pre-retiring grants.
+    const realSign = h.ft.transfer.sign;
+    h.ft.transfer.sign = async (input) => {
+      const grant = await realSign(input);
+      const grants = h.backend.photoGrants.get(input.recipeId) ?? [];
+      for (const g of grants) if (g.publicId === grant.publicId) g.status = 'retired';
+      return grant;
+    };
+    await h.engine.startMigration();
+    // Never a hot retry loop: each drive produces exactly ONE sign —
+    // the attempt cap is reached across drives, never in a spin.
+    expect(h.ft.calls.sign).toHaveLength(1);
+    await h.engine.drive();
+    expect(h.ft.calls.sign).toHaveLength(2);
+    await h.engine.drive();
+    expect(h.ft.calls.sign).toHaveLength(3);
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('pending');
+    expect(photo.lastError?.code).toBe('attempts-exhausted');
+    expect(entryOf(h, 0).status).toBe('photos');
+    // A further drive does not sign again — the loop is bounded.
+    await h.engine.drive();
+    expect(h.ft.calls.sign).toHaveLength(3);
+  });
+});
+
+// ─── Authorization interleavings (E4D.75, E4D.76) ───────────────────
+
+describe('per-step authorization + abort (E4D.75/E4D.76)', () => {
+  it('E4D.75: abort between sign and upload — zero upload/register, photo stays journaled', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Hold the upload so the abort lands while it is in-flight-waiting.
+    h.ft.gates.holdUploads = true;
+    const started = h.engine.startMigration();
+    await waitFor(() => h.ft.heldUploads.length === 1);
+    // Abort BEFORE the upload completes — the signal detaches the waiter.
+    await h.engine.abortMigration();
+    await waitFor(() => entryOf(h, 0).status === 'photos');
+    // Release the underlying operation — the bytes land server-side.
+    h.ft.heldUploads[0]!.finish('ok');
+    await started.catch(() => {});
+    await waitFor(() => journalDoc(h).run!.abortedAt != null);
+    // ZERO register dispatches for the revoked run.
+    expect(h.ft.calls.register).toHaveLength(0);
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('pending');
+    // Local record + file intact; entry NEVER auto-cleans for an aborted run.
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    expect(entryOf(h, 0).status).toBe('photos');
+  });
+
+  it('E4D.76: abort mid-upload — bytes still land; reconcile records evidence, never cleanup', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.holdUploads = true;
+    const started = h.engine.startMigration();
+    await waitFor(() => h.ft.heldUploads.length === 1);
+    const uploadPublicId = h.ft.heldUploads[0]!.input.fields.public_id!;
+    await h.engine.abortMigration();
+    // The detached upload completes server-side AFTER the abort.
+    h.ft.heldUploads[0]!.finish('ok');
+    await started.catch(() => {});
+    await waitFor(() => journalDoc(h).run!.abortedAt != null);
+    // The bytes landed but zero register went out — the asset is an
+    // unreferenced orphan; the entry stays photos, record+files intact.
+    expect(h.backend.providerAssets.has(uploadPublicId)).toBe(true);
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    // The post-abort hold is total for THIS run — resume is refused;
+    // recovery is a NEW explicit run (4D.5 doctrine), which completes.
+    await expect(h.engine.resumeMigration()).rejects.toMatchObject({
+      name: 'MigrationJournalError',
+    });
+    expect(entryOf(h, 0).status).toBe('photos');
+    h.ft.gates.holdUploads = false; // the new run's transfers flow freely
+    const again = await h.engine.startMigration();
+    expect(again.status).toBe('started');
+    expect(journalDoc(h).run!.entries.some((e) => e.status === 'done')).toBe(true);
+  });
+
+  it('E4D.76b: post-abort reconcile records the late landing as evidence — entry never advances', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Register response lost — the commit lands server-side; the photo
+    // holds register-dispatched, then the user aborts.
+    h.ft.gates.registerUncertainTimes = 1;
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    await h.engine.abortMigration();
+    // A post-abort drive may probe (read-only) — the landing is
+    // journaled as TRUTH but the entry never leaves photos and no
+    // cleanup ever runs for the aborted run.
+    await h.engine.drive();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(1);
+    expect(h.ft.calls.register).toHaveLength(1); // zero re-dispatch
+  });
+
+  it('E4D.75c: veto on the reconcile re-sign — zero sign traffic for a revoked run', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerFailWith = 'network';
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    const signsBefore = h.ft.calls.sign.length;
+    await h.engine.abortMigration();
+    h.ft.gates.registerFailWith = null;
+    await h.engine.drive();
+    // The probe is read-only and allowed, but the re-sign is a WRITE —
+    // vetoed absolutely for the revoked run.
+    expect(h.ft.calls.sign).toHaveLength(signsBefore);
+    expect(h.ft.calls.upload).toHaveLength(1); // only the original
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+  });
+
+  it('E4D.75b: abort between upload and register — zero register dispatches', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Interleave: abort exactly after the upload completes, before the
+    // register authorize gate — use a hook on the upload transport.
+    const realUpload = h.ft.transfer.upload;
+    h.ft.transfer.upload = async (input) => {
+      await realUpload(input);
+      await h.engine.abortMigration();
+    };
+    await h.engine.startMigration();
+    expect(h.ft.calls.register).toHaveLength(0);
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('pending');
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(localFileOf(h).recipes).toHaveLength(1);
+  });
+});
+
+// ─── Byte substitution (§6 provenance) ───────────────────────────────
+
+describe('byte provenance under substitution', () => {
+  it('source-byte substitution after staging — migration binds the SNAPSHOT bytes, not the mutated file', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Substitute the original bytes mid-flight: the snapshot was staged
+    // from the ORIGINAL content, so the upload/proof must bind that.
+    const realSign = h.ft.transfer.sign;
+    h.ft.transfer.sign = async (input) => {
+      const grant = await realSign(input);
+      // The user re-imports/replaces the photo file bytes NOW.
+      h.ms.originals.set(a.files[0]!.fileName, bytesOf('substituted-bytes'));
+      return grant;
+    };
+    await h.engine.startMigration();
+    expect(entryOf(h, 0).status).toBe('done');
+    const upload = h.ft.calls.upload[0]!;
+    // The uploaded bytes are the ORIGINAL ones, not the substitution.
+    expect(Buffer.from(upload.bytes).toString('utf8')).toBe(`jpeg-bytes-of-${a.recipe.id}-photo-0`);
+    const proof = localFileOf(h).migrationPhotoProofs[0];
+    expect(proof.localContentHash).toBe(sha256Hex(a.files[0]!.bytes));
+    expect(proof.localContentHash).not.toBe(sha256Hex(bytesOf('substituted-bytes')));
+  });
+
+  it('upload-payload tampering before the handoff — provenance break, no proof, file retained', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Tamper the staged payload BEFORE the drive reaches the upload.
+    const realSign = h.ft.transfer.sign;
+    h.ft.transfer.sign = async (input) => {
+      const grant = await realSign(input);
+      for (const key of [...h.ms.blobs.keys()]) {
+        if (key.startsWith('mgu') || key.startsWith('mgs')) {
+          h.ms.blobs.set(key, bytesOf('evil-payload'));
+        }
+      }
+      return grant;
+    };
+    await h.engine.startMigration();
+    // Zero upload traffic — the pre-handoff re-hash caught the break.
+    expect(h.ft.calls.upload).toHaveLength(0);
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.lastError?.code).toBe('provenance-undemonstrable');
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+    expect(localFileOf(h).recipes).toHaveLength(1);
+  });
+
+  it('upload-payload tampering mid-read — the post-upload re-hash refuses provenance', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.tamperPayloadAfterRead = true;
+    await h.engine.startMigration();
+    // The transport read happened, but the end-state differs — the
+    // association cannot be demonstrated: no proof, photo retained.
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.lastError?.code).toBe('provenance-undemonstrable');
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(localFileOf(h).recipes).toHaveLength(1);
+  });
+});
+
+// ─── Proof ordering + restart recovery (§6, E4D.44) ─────────────────
+
+describe('proof persistence ordering + restart recovery', () => {
+  it('proof write failure — the photo NEVER marks registered and the entry never advances', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    const realAppend = h.localStore.appendMigrationPhotoProof;
+    let failOnce = true;
+    h.localStore.appendMigrationPhotoProof = (proof) => {
+      if (failOnce) {
+        failOnce = false;
+        return Promise.reject(new Error('partition write failed'));
+      }
+      return realAppend.call(h.localStore, proof);
+    };
+    await h.engine.startMigration();
+    // The register landed server-side but no proof is durable — the
+    // entry must NOT reach cleanup/done.
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    // Recovery: the reconcile redrives — proof lands, then registered.
+    await h.engine.drive();
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(localFileOf(h).migrationPhotoProofs).toHaveLength(1);
+    // Exactly one register — the reconcile never re-dispatched.
+    expect(h.ft.calls.register).toHaveLength(1);
+  });
+
+  it('the proof is durable BEFORE the entry may reach cleanup', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Observe the ordering: at the moment the entry first leaves
+    // `photos` the partition file must already carry the proof.
+    let proofPresentAtCleanup = false;
+    const realUpdate = h.journal.updateEntry;
+    h.journal.updateEntry = (runId, seq, patch, opts) => {
+      if (patch.status === 'cleanup') {
+        const file = localFileOf(h);
+        proofPresentAtCleanup = (file.migrationPhotoProofs ?? []).length === 1;
+      }
+      return realUpdate.call(h.journal, runId, seq, patch, opts);
+    };
+    await h.engine.startMigration();
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(proofPresentAtCleanup).toBe(true);
+  });
+
+  it('restart with register-dispatched — recovery reconciles by exact attempt identity', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerUncertainTimes = 1;
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+
+    // Process death — fresh instances over the same storage; staging survives.
+    const h2 = await restart(h);
+    // Zero automatic traffic before the explicit resume.
+    expect(h2.ft.calls.register).toHaveLength(0);
+    await h2.engine.resumeMigration();
+    expect(entryOf(h2, 0).status).toBe('done');
+    expect(localFileOf(h2).migrationPhotoProofs).toHaveLength(1);
+    // Zero NEW registers across the restart — the probe attributed.
+    expect(h.ft.calls.register.length + h2.ft.calls.register.length).toBe(1);
+  });
+
+  it('restart after proof write but before registered marking — dedupe, no duplicate proof', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Crash injection: block the journal write that marks registered.
+    const realUpdate = h.journal.updateEntry;
+    let blockOnce = true;
+    h.journal.updateEntry = (runId, seq, patch, opts) => {
+      const photosPatch = patch.photos as { state?: string }[] | undefined;
+      if (blockOnce && photosPatch?.some((p) => p.state === 'registered')) {
+        blockOnce = false;
+        throw Object.assign(new Error('process death'), { name: 'CrashError' });
+      }
+      return realUpdate.call(h.journal, runId, seq, patch, opts);
+    };
+    await h.engine.startMigration().catch(() => {});
+    // The proof landed; the journal still shows register-dispatched.
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(1);
+    const h2 = await restart(h);
+    await h2.engine.resumeMigration();
+    expect(entryOf(h2, 0).status).toBe('done');
+    // Still exactly ONE proof — identity dedupe, never duplicated.
+    expect(localFileOf(h2).migrationPhotoProofs).toHaveLength(1);
+  });
+});
+
+// ─── Protected missing file (§13 risk table) ─────────────────────────
+
+describe('protected file missing at the photo stage', () => {
+  it('entry → review, never silently sin fotos, nothing deleted', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ms.originals.delete(a.files[0]!.fileName); // foreign/manual deletion
+    await h.engine.startMigration();
+    expect(entryOf(h, 0).status).toBe('review');
+    expect(entryOf(h, 0).lastError?.code).toBe('protected-photo-missing');
+    expect(h.ft.calls.sign).toHaveLength(0);
+    expect(localFileOf(h).recipes).toHaveLength(1);
+  });
+});

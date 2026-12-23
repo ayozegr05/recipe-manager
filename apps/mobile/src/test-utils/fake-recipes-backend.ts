@@ -117,6 +117,102 @@ export class FakeRecipesBackend implements RecipesApi {
     this.signCalls.push(recipeId);
   }
 
+  // ── 4B/4D.6 photo lifecycle — mirrors photos.service.ts semantics ──
+  /** Provider-side byte captures — the fake transport writes here. */
+  readonly providerAssets = new Map<string, Uint8Array>();
+  /** Pending/retired generation grants per recipe — sign allocates, register consumes. */
+  readonly photoGrants = new Map<
+    string,
+    { photoId: string; generation: string; publicId: string; status: 'pending' | 'retired' }[]
+  >();
+  private nextGeneration = 1;
+  readonly photoCalls = { sign: 0, register: 0 };
+  /** Test hook — a register that commits server-side but whose response
+   *  never arrives is the late-landing scenario; tests flip this to
+   *  hold the response while the commit already happened. */
+
+  /**
+   * Full sign semantics (photos.service signPhotoUpload): retires
+   * older pending grants for the same photoId, allocates a fresh
+   * generation — bookkeeping only: NEVER rev/updatedAt/seq/event.
+   */
+  signPhotoGrant(
+    recipeId: string,
+    photoId: string,
+  ): { url: string; fields: Record<string, string>; publicId: string; generation: string } {
+    const doc = this.docs.get(recipeId);
+    if (!doc) throw new ApiError(404, 'RECIPE_NOT_FOUND', undefined, {});
+    if (doc.deletedAt != null) throw new ApiError(410, 'RECIPE_GONE', undefined, {});
+    this.photoCalls.sign += 1;
+    const grants = this.photoGrants.get(recipeId) ?? [];
+    for (const g of grants) {
+      if (g.photoId === photoId && g.status === 'pending') g.status = 'retired';
+    }
+    const generation = `gen-${this.nextGeneration++}`;
+    const publicId = `recipme/aaaaaaaaaaaaaaaaaaaaaaaa/${recipeId}/${photoId}/${generation}`;
+    grants.push({ photoId, generation, publicId, status: 'pending' });
+    this.photoGrants.set(recipeId, grants);
+    return {
+      url: 'https://provider.test/upload',
+      fields: { public_id: publicId, signature: 'fake-signature', timestamp: '1' },
+      publicId,
+      generation,
+    };
+  }
+
+  /**
+   * Full register semantics (photos.service registerPhoto): grant
+   * eligibility re-proven at commit, provider verify, replay/409/RETIRED
+   * discrimination exactly as the real service.
+   */
+  registerPhoto(
+    recipeId: string,
+    payload: { photoId: string; publicId: string; baseRev: number },
+  ): { recipe: Recipe; replayed: boolean } {
+    this.photoCalls.register += 1;
+    const doc = this.docs.get(recipeId);
+    if (!doc) throw new ApiError(404, 'RECIPE_NOT_FOUND', undefined, {});
+    if (doc.deletedAt != null) throw new ApiError(410, 'RECIPE_GONE', undefined, {});
+    const existing = doc.photos.find((p) => p.id === payload.photoId);
+    if (existing) {
+      if (existing.publicId === payload.publicId) {
+        return { recipe: this.publicDoc(doc), replayed: true };
+      }
+      throw new ApiError(409, 'RECIPE_VERSION_CONFLICT', undefined, {
+        recipe: this.publicDoc(doc),
+      });
+    }
+    const grants = this.photoGrants.get(recipeId) ?? [];
+    const grant = grants.find(
+      (g) =>
+        g.photoId === payload.photoId && g.publicId === payload.publicId && g.status === 'pending',
+    );
+    if (!grant) throw new ApiError(409, 'PHOTO_GENERATION_RETIRED', undefined, {});
+    // Provider verify — the asset must exist for this exact publicId.
+    if (!this.providerAssets.has(payload.publicId)) {
+      throw new ApiError(422, 'PHOTO_UPLOAD_INVALID', undefined, {});
+    }
+    if (doc.rev !== payload.baseRev) {
+      throw new ApiError(409, 'RECIPE_VERSION_CONFLICT', undefined, {
+        recipe: this.publicDoc(doc),
+      });
+    }
+    doc.photos.push({
+      id: payload.photoId,
+      url: `https://provider.test/assets/${payload.publicId}`,
+      publicId: payload.publicId,
+      provider: 'local',
+    } as Recipe['photos'][number]);
+    this.photoGrants.set(
+      recipeId,
+      grants.filter((g) => g !== grant),
+    );
+    doc.rev += 1;
+    doc.updatedAt = this.iso();
+    this.commit('upsert', doc);
+    return { recipe: this.publicDoc(doc), replayed: false };
+  }
+
   /** Expire every feed event below the given seq (TTL pruning). */
   pruneEvents(belowSeq: number): void {
     this.pruneBefore = Math.max(this.pruneBefore, belowSeq);
