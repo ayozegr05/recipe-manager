@@ -1,3 +1,46 @@
+// E4D.100 instrumentation hooks — the partition-lock wrapper below
+// delegates transparently unless armed, so every other test in this
+// file exercises unchanged behavior.
+const mockLockProbe = {
+  armed: false,
+  acquisitions: 0,
+  reentryAttempts: [] as string[],
+  executing: new Set<string>(),
+};
+jest.mock('../../sync/storage-partitions', () => {
+  const real = jest.requireActual<typeof import('../../sync/storage-partitions')>(
+    '../../sync/storage-partitions',
+  );
+  return {
+    ...real,
+    withPartitionLock: jest.fn((key: string, run: () => Promise<unknown>) => {
+      if (!mockLockProbe.armed) return real.withPartitionLock(key, run);
+      mockLockProbe.acquisitions++;
+      // A re-entry attempt: the acquisition is invoked while another
+      // operation is still EXECUTING inside this non-reentrant lock —
+      // it would deadlock (chained behind the outer's unsettled run),
+      // so the attempt itself is the defect.
+      if (mockLockProbe.executing.has(key)) mockLockProbe.reentryAttempts.push(key);
+      return real.withPartitionLock(key, async () => {
+        mockLockProbe.executing.add(key);
+        try {
+          return await run();
+        } finally {
+          mockLockProbe.executing.delete(key);
+        }
+      });
+    }),
+  };
+});
+
+// Retention-first tripwire (4D.4): nothing in the guest store may ever
+// delete photo files — if a future change wires physical deletion into
+// the store it must surface through this seam.
+const mockDeletePhotoFile = jest.fn();
+jest.mock('@/features/recipes/lib/recipe-photos', () => ({
+  deletePhotoFile: (name: string) => mockDeletePhotoFile(name),
+}));
+
 import {
   createLocalRecipeStore,
   GUEST_PARTITION_KEY,
@@ -1060,5 +1103,133 @@ describe('Phase 4D.1 — guest-store create/edit split + migration release', () 
     await expect(store.save(validRecipe('local-b'))).rejects.toThrow('hydration failed');
     // The file is never clobbered on a failed hydration.
     expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBe(stored);
+  });
+});
+
+describe('E4D.100 — migrationRelease: one lock acquisition, zero file deletion (4D.4)', () => {
+  beforeEach(() => {
+    mockLockProbe.armed = true;
+    mockLockProbe.acquisitions = 0;
+    mockLockProbe.reentryAttempts = [];
+    mockLockProbe.executing.clear();
+    mockDeletePhotoFile.mockClear();
+  });
+
+  afterEach(() => {
+    mockLockProbe.armed = false;
+  });
+
+  it('instrumented: exactly one partition-lock acquisition per release, no re-entry attempt', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a')); // committed at localRev 1
+
+    mockLockProbe.acquisitions = 0; // count only the release operation
+    storage.setItem.mockClear();
+
+    const result = await store.migrationRelease('local-a', {
+      expectedLocalRev: 1,
+      authorize: () => true,
+      receipt: receipt('local-a', 1),
+    });
+    expect(result).toEqual({ released: 'released' });
+    // Exactly ONE acquisition for the whole operation — the record
+    // removal + receipt write ride the same lock hold (§7.1 atomic);
+    // a nested acquisition would deadlock this non-reentrant lock.
+    expect(mockLockProbe.acquisitions).toBe(1);
+    expect(mockLockProbe.reentryAttempts).toEqual([]);
+    // The operation completes — proof against the deadlock a re-entry
+    // would cause — and the single write carries removal AND receipt.
+    const writes = storage.setItem.mock.calls.filter(([k]) => k === LOCAL_RECIPES_STORAGE_KEY);
+    expect(writes).toHaveLength(1);
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(0);
+    expect(file.releaseReceipts).toHaveLength(1);
+    expect(file.releaseReceipts[0]).toMatchObject({ localId: 'local-a', expectedLocalRev: 1 });
+    // ZERO file deletion — the record's photos are never the store's
+    // business (retention-first, Rev 4D.5).
+    expect(mockDeletePhotoFile).not.toHaveBeenCalled();
+  });
+
+  it('a release HELD by revoked authorization performs zero lock acquisitions and zero writes', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    mockLockProbe.acquisitions = 0;
+    storage.setItem.mockClear();
+
+    const result = await store.migrationRelease('local-a', {
+      expectedLocalRev: 1,
+      authorize: () => false,
+      receipt: receipt('local-a', 1),
+    });
+    expect(result).toEqual({ released: 'held' });
+    expect(mockLockProbe.acquisitions).toBe(0);
+    expect(storage.setItem).not.toHaveBeenCalled();
+    expect(mockDeletePhotoFile).not.toHaveBeenCalled();
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(1);
+  });
+
+  it('a release of a photo-carrying record never touches the photo-file seam', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    const withPhoto = {
+      ...validRecipe('local-a'),
+      photos: [{ id: 'p1', fileName: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg' }],
+      coverPhotoId: 'p1',
+    };
+    await store.save(withPhoto);
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1),
+      }),
+    ).resolves.toEqual({ released: 'released' });
+    expect(mockDeletePhotoFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('E4D.95 — ordinary remove vs held migration obligation (4D.4 seam integration)', () => {
+  it('a user-removed recipe photo under a HELD obligation stays covered — reference removal only', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    const withPhoto = {
+      ...validRecipe('local-a'),
+      photos: [{ id: 'p1', fileName: '11111111-2222-4333-8444-555555555555.jpg' }],
+      coverPhotoId: 'p1',
+    };
+    await store.save(withPhoto);
+
+    // The user removes the record — the store drops the record only,
+    // zero file effects (retention-first).
+    mockDeletePhotoFile.mockClear();
+    await store.remove('local-a');
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(0);
+    expect(mockDeletePhotoFile).not.toHaveBeenCalled();
+
+    // The keep-set predicate with the HELD obligation journaled: the
+    // now-unreferenced file is orphan-but-protected — covered, never
+    // eligible for deletion until the obligation resolves (the
+    // journal-side proof lives in migration-journal-test).
+    const { computePhotoKeepSet } = jest.requireActual<{
+      computePhotoKeepSet(input: {
+        references: Iterable<string>;
+        protectedNames: ReadonlySet<string> | 'unresolvable';
+      }): { status: 'ok'; keep: ReadonlySet<string> } | { status: 'unresolvable' };
+    }>('@/features/recipes/lib/recipe-photos');
+    const keepSet = computePhotoKeepSet({
+      references: [], // the record is gone — zero live references
+      protectedNames: new Set(['11111111-2222-4333-8444-555555555555.jpg']), // the HELD obligation
+    });
+    expect(keepSet.status).toBe('ok');
+    if (keepSet.status !== 'ok') throw new Error('unreachable');
+    expect(keepSet.keep.has('11111111-2222-4333-8444-555555555555.jpg')).toBe(true);
   });
 });

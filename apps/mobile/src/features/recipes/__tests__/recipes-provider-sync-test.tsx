@@ -241,8 +241,12 @@ describe('E4C.8 — favorites split by record kind', () => {
     expect(save).toHaveBeenCalledTimes(1);
     expect((save.mock.calls[0]![0] as SyncedRecipe).favorite).toBe(true);
     expect((save.mock.calls[0]![0] as SyncedRecipe).id).toBe(synced.id);
-    // Never written to the local id set.
-    expect(await AsyncStorage.getItem('@recipme/demo-favorites')).not.toContain(synced.id);
+    // Never written to the local id set — and with the lock-serialized
+    // write-through seam, the key may not exist at all until a demo
+    // toggle happens; either way the synced id is absent.
+    expect((await AsyncStorage.getItem('@recipme/demo-favorites')) ?? '[]').not.toContain(
+      synced.id,
+    );
 
     // Demo — local id set only, no lane write.
     save.mockClear();

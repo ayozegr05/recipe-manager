@@ -60,7 +60,8 @@ jest.mock('@/features/recipes/lib/recipe-photos', () => ({
   capturePhotoFromCamera: () => mockCapture(),
   persistPickedPhoto: (a: { uri: string }) => mockPersist(a),
   deletePhotoFile: (name: string) => mockDeleteFile(name),
-  cleanupOrphanPhotos: jest.fn(),
+  releaseDraftPhoto: jest.fn(),
+  registerDraftPhoto: jest.fn(),
   createId: () => `test-${Math.random().toString(36).slice(2)}`,
 }));
 // eslint-disable-next-line @typescript-eslint/no-require-imports

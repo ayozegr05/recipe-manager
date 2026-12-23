@@ -43,7 +43,8 @@ jest.mock('expo-router', () => ({
 const mockDeleteFile = jest.fn();
 jest.mock('@/features/recipes/lib/recipe-photos', () => ({
   deletePhotoFile: (name: string) => mockDeleteFile(name),
-  cleanupOrphanPhotos: jest.fn(),
+  releaseDraftPhoto: jest.fn(),
+  registerDraftPhoto: jest.fn(),
   createId: () => `test-${Math.random().toString(36).slice(2)}`,
 }));
 

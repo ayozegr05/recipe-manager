@@ -1074,3 +1074,94 @@ export function createMigrationJournal(
 }
 
 export type MigrationJournal = ReturnType<typeof createMigrationJournal>;
+
+// ─── Photo protection seam (Phase 4D.4, §7.2) ────────────────────────
+
+/**
+ * Terminal entry statuses — their photos need no obligation protection:
+ * `done` resolves the obligation; `review`/`conflicted`/`deferred` all
+ * preserve the local record verbatim, so its files stay referenced by
+ * the record itself. Every other status is a non-terminal obligation —
+ * including entries of an ABORTED run (a committed deletion authorizes
+ * nothing further; the obligation holds until explicitly resolved).
+ */
+const TERMINAL_ENTRY_STATUSES = new Set<MigrationEntryStatus>([
+  'done',
+  'review',
+  'conflicted',
+  'deferred',
+]);
+
+export type ProtectedPhotoNames =
+  | { status: 'ok'; names: ReadonlySet<string> }
+  | {
+      /**
+       * Protection state cannot be established — a journal is missing-
+       * mid-read, unparsable, malformed or storage/enumeration failed.
+       * The caller must treat deletion as DISABLED (eligibility ∅):
+       * unknown state is never proof a file is disposable.
+       */
+      status: 'unresolvable';
+    };
+
+/** Enumerable storage surface — AsyncStorage-shaped, injectable for tests. */
+export interface JournalEnumerationStorage {
+  getItem(key: string): Promise<string | null>;
+  getAllKeys(): Promise<readonly string[]>;
+}
+
+/**
+ * `readProtectedPhotoNames` — the union of photo file names covered by
+ * NON-TERMINAL migration obligations across ALL device journals
+ * (every owner — a signed-out owner's obligations still protect).
+ *
+ * Fail-closed: ANY journal key that fails to read or parse — or an
+ * enumeration failure — makes the whole result `'unresolvable'`; a
+ * partial union is never presented as complete (E4D.90/97). Each
+ * journal is validated with the same fail-closed validator the journal
+ * store itself uses; a doc naming a different owner under its key is
+ * corrupt and also unresolvable.
+ */
+export async function readProtectedPhotoNames(
+  storage: JournalEnumerationStorage,
+): Promise<ProtectedPhotoNames> {
+  let keys: readonly string[];
+  try {
+    keys = await storage.getAllKeys();
+  } catch {
+    return { status: 'unresolvable' };
+  }
+  const journalKeys = keys.filter(
+    (k) => k.startsWith(MIGRATION_JOURNAL_PREFIX) && k.endsWith('/v1'),
+  );
+  const names = new Set<string>();
+  for (const key of journalKeys) {
+    const ownerId = key.slice(MIGRATION_JOURNAL_PREFIX.length, -'/v1'.length);
+    let raw: string | null;
+    try {
+      raw = await storage.getItem(key);
+    } catch {
+      return { status: 'unresolvable' };
+    }
+    // A key that enumerates but reads back null vanished mid-scan —
+    // state is unknown, never proof of anything.
+    if (raw == null) return { status: 'unresolvable' };
+    let doc: MigrationJournalFile | null;
+    try {
+      doc = validateJournalFile(JSON.parse(raw));
+    } catch {
+      doc = null;
+    }
+    if (doc == null || doc.ownerId !== ownerId) return { status: 'unresolvable' };
+    if (doc.run == null) continue;
+    for (const entry of doc.run.entries) {
+      if (TERMINAL_ENTRY_STATUSES.has(entry.status)) continue;
+      for (const photo of entry.photos ?? []) {
+        if (typeof photo.fileName === 'string' && photo.fileName !== '') {
+          names.add(photo.fileName);
+        }
+      }
+    }
+  }
+  return { status: 'ok', names };
+}

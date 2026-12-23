@@ -13,8 +13,12 @@ import { RECIPE_PHOTOS_DIR } from '../data/local-recipe';
  *    `manipulateAsync` also bakes EXIF orientation into the pixels.
  *  - Stored records keep only the FILE NAME (relative reference) — the
  *    absolute document path is resolved at render time.
- *  - Cleanup is best-effort and never throws into the save flow; an
- *    orphaned file is harmless, a lost referenced file is not.
+ *  - **Retention-first (Phase 4D.4, Rev 4D.5 product decision):** no
+ *    automatic physical deletion exists anywhere — the hydrate-time
+ *    orphan sweep is retired and `deletePhotoFile` is pure
+ *    reference-removal. The only physical deleter is the
+ *    user-initiated "Manage local photos" flow (4D.8); unknown or
+ *    unverifiable provenance is NEVER disposable.
  */
 
 export const PHOTO_MAX_EDGE_PX = 1600;
@@ -77,77 +81,134 @@ export async function capturePhotoFromCamera(): Promise<PhotoPickOutcome> {
   }
 }
 
+// ── Protection registries (Phase 4D.4, §7.2 + Rev 4D.4r1) ────────────
+//
+// In-memory BY DESIGN: a crash empties them, and a committed reference
+// is rediscovered from persisted state — the registries only ever ADD
+// protection for files whose reference is not (yet) durable. Writer
+// ordering: register inflight → write bytes → draft-lifetime
+// protection → reference persisted in-lock → unregister only on a
+// confirmed outcome; an ambiguous outcome lands in `uncertainFiles`.
+const inflightFiles = new Set<string>();
+const uncertainFiles = new Set<string>();
+const draftPhotoNames = new Set<string>();
+
+/** Copies — callers never mutate the registries. */
+export function photoProtectionRegistries(): {
+  inflight: ReadonlySet<string>;
+  uncertain: ReadonlySet<string>;
+  draft: ReadonlySet<string>;
+} {
+  return {
+    inflight: new Set(inflightFiles),
+    uncertain: new Set(uncertainFiles),
+    draft: new Set(draftPhotoNames),
+  };
+}
+
+/** A file an open draft holds is never eligible for deletion (§7.2). */
+export function registerDraftPhoto(fileName: string): void {
+  draftPhotoNames.add(fileName);
+}
+
+/** Draft lifetime ended for this file — committed or abandoned. */
+export function releaseDraftPhoto(fileName: string): void {
+  draftPhotoNames.delete(fileName);
+}
+
 /**
  * Normalize + persist one picked asset. Returns the stored file name
  * (relative reference inside `recipe-photos/`).
+ *
+ * Writer ordering (4D.4r1): the file is registered `inflight` BEFORE
+ * its bytes are written; on success the registration moves to
+ * `draftPhotoNames` — the only caller is the draft editor, and the
+ * draft protects the file for its whole lifetime (released on
+ * save-commit or discard-resolve via `deletePhotoFile`/`releaseDraftPhoto`).
+ * On failure the registration drops; if the partial artifact could not
+ * be removed the file is `uncertain` — retained until a fresh read
+ * resolves it, never assumed disposable.
  */
 export async function persistPickedPhoto(asset: ImagePicker.ImagePickerAsset): Promise<string> {
   const dir = ensurePhotoDirectory();
   const fileName = `${Crypto.randomUUID()}.jpg`;
-  const longest = Math.max(asset.width, asset.height);
-  const actions =
-    longest > PHOTO_MAX_EDGE_PX
-      ? [
-          {
-            resize:
-              asset.width >= asset.height
-                ? { width: PHOTO_MAX_EDGE_PX }
-                : { height: PHOTO_MAX_EDGE_PX },
-          },
-        ]
-      : [];
-  const rendered = await manipulateAsync(asset.uri, actions, {
-    compress: PHOTO_JPEG_QUALITY,
-    format: SaveFormat.JPEG,
-  });
-  const target = new File(dir, fileName);
+  inflightFiles.add(fileName);
   try {
-    new File(rendered.uri).copy(target);
-  } catch (error) {
-    // A failed copy may leave a partial file behind — remove it so the
-    // aborted write can never be mistaken for a complete photo.
+    const longest = Math.max(asset.width, asset.height);
+    const actions =
+      longest > PHOTO_MAX_EDGE_PX
+        ? [
+            {
+              resize:
+                asset.width >= asset.height
+                  ? { width: PHOTO_MAX_EDGE_PX }
+                  : { height: PHOTO_MAX_EDGE_PX },
+            },
+          ]
+        : [];
+    const rendered = await manipulateAsync(asset.uri, actions, {
+      compress: PHOTO_JPEG_QUALITY,
+      format: SaveFormat.JPEG,
+    });
+    const target = new File(dir, fileName);
     try {
-      if (target.exists) target.delete();
-    } catch {
-      // Unremovable artifact — cleanupOrphanPhotos reaps it later.
+      new File(rendered.uri).copy(target);
+    } catch (error) {
+      // A failed copy may leave a partial file behind — remove it so the
+      // aborted write can never be mistaken for a complete photo.
+      try {
+        if (target.exists) target.delete();
+      } catch {
+        // Unremovable artifact in unknown state — uncertain, retained.
+        uncertainFiles.add(fileName);
+      }
+      throw error;
     }
-    throw error;
-  }
-  return fileName;
-}
-
-/** Best-effort delete — a cleanup failure must not break the flow. */
-export function deletePhotoFile(fileName: string): void {
-  try {
-    const file = new File(photoDirectory(), fileName);
-    if (file.exists) file.delete();
-  } catch {
-    // Orphaned file — acceptable; never compromise recipe data.
+    // Confirmed write — the draft pipeline owns the file now.
+    draftPhotoNames.add(fileName);
+    return fileName;
+  } finally {
+    inflightFiles.delete(fileName);
   }
 }
 
 /**
- * Remove every file under `recipe-photos/` not in `keep`. Only files
- * matching the stored naming scheme are touched. Best-effort.
+ * Pure REFERENCE-removal (Rev 4D.4/4D.5): NEVER deletes the physical
+ * file — migration and ordinary paths perform zero file deletion. The
+ * writer-level draft protection is released: the caller declares this
+ * reference abandoned, so the file becomes an ordinary orphan —
+ * RETAINED on disk until the user-initiated cleanup flow (4D.8);
+ * files without a durable proof are never disposable.
  */
-export function cleanupOrphanPhotos(keep: ReadonlySet<string>): void {
-  try {
-    const dir = photoDirectory();
-    if (!dir.exists) return;
-    for (const entry of dir.list()) {
-      if (
-        entry instanceof File &&
-        /^[\w.-]+\.jpe?g$/i.test(entry.name ?? '') &&
-        !keep.has(entry.name)
-      ) {
-        try {
-          entry.delete();
-        } catch {
-          // Skip this orphan; continue with the rest.
-        }
-      }
-    }
-  } catch {
-    // Directory unreadable — leave everything in place.
-  }
+export function deletePhotoFile(fileName: string): void {
+  draftPhotoNames.delete(fileName);
+}
+
+/**
+ * The keep-set computation (§7.2 predicate — the part 4D.4 owns):
+ * `referenced ∪ protected ∪ inflight ∪ draft ∪ uncertain`. This is a
+ * COMPUTATION seam only — nothing in 4D.4 deletes; the user-initiated
+ * flow (4D.8) additionally requires durable `photoProofs[]` and remote
+ * verification before any file may leave.
+ *
+ * Fail-closed: unresolvable protection state (missing/corrupt journal,
+ * unreadable storage) propagates as `'unresolvable'` — a partial
+ * keep-set is NEVER presented as complete, so downstream deletion
+ * stays disabled (zero deletions on unknown state).
+ */
+export type PhotoKeepSet = { status: 'ok'; keep: ReadonlySet<string> } | { status: 'unresolvable' };
+
+export function computePhotoKeepSet(input: {
+  /** File names referenced by the FRESH persisted collection. */
+  references: Iterable<string>;
+  /** Non-terminal journal obligations — or `'unresolvable'`. */
+  protectedNames: ReadonlySet<string> | 'unresolvable';
+}): PhotoKeepSet {
+  if (input.protectedNames === 'unresolvable') return { status: 'unresolvable' };
+  const keep = new Set<string>(input.references);
+  for (const name of input.protectedNames) keep.add(name);
+  for (const name of inflightFiles) keep.add(name);
+  for (const name of uncertainFiles) keep.add(name);
+  for (const name of draftPhotoNames) keep.add(name);
+  return { status: 'ok', keep };
 }

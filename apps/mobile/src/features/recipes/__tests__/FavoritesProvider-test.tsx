@@ -144,7 +144,7 @@ describe('FavoritesProvider', () => {
     });
   });
 
-  it('keeps session state when the storage write fails', async () => {
+  it('a failed storage write does NOT apply the toggle — state is a view of durable state', async () => {
     await render(
       <FavoritesProvider>
         <Probe />
@@ -157,7 +157,13 @@ describe('FavoritesProvider', () => {
       Promise.reject(new Error('disk full')),
     );
     await fireEvent.press(screen.getByTestId('toggle'));
-    // Session state applies despite the persistence failure.
-    await waitFor(() => expect(screen.getByTestId('a').props.children).toBe('true'));
+    // Fail-closed (4D.4, §7.3): the mutation never became durable, so
+    // the in-memory set — a VIEW of durable state, never its writer —
+    // must not show it. An optimistic application would be invisible
+    // to releaseFavorite's fresh read inside the lock and could be
+    // silently lost (P2-01/P2-02).
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByTestId('a').props.children).toBe('false');
+    expect(await AsyncStorage.getItem(FAVORITES_KEY)).toBeNull();
   });
 });

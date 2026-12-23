@@ -164,7 +164,7 @@ describe('RecipesProvider', () => {
     expect(await AsyncStorage.getItem(LOCAL_RECIPES_STORAGE_KEY)).toBe('{corrupt!!');
   });
 
-  it('reaps orphaned photo files after a clean hydration — keeps stored refs', async () => {
+  it('retention-first: hydration NEVER reaps orphaned photo files (sweep retired, Rev 4D.5)', async () => {
     const stored = {
       ...makeLocalRecipe('local-1', 'Con foto'),
       photos: [{ id: 'p', fileName: KEEP_PHOTO }],
@@ -178,8 +178,10 @@ describe('RecipesProvider', () => {
     mockFiles.set(`doc/recipe-photos/${ORPHAN_PHOTO}`, 'x');
     await mount();
     await waitFor(() => expect(ctx.status).toBe('ready'));
+    // Referenced AND orphaned alike survive — physical deletion exists
+    // only in the user-initiated "Manage local photos" flow (4D.8).
     expect(mockFiles.has(`doc/recipe-photos/${KEEP_PHOTO}`)).toBe(true);
-    expect(mockFiles.has(`doc/recipe-photos/${ORPHAN_PHOTO}`)).toBe(false);
+    expect(mockFiles.has(`doc/recipe-photos/${ORPHAN_PHOTO}`)).toBe(true);
   });
 
   it('never runs destructive cleanup after a failed hydration', async () => {
@@ -241,7 +243,7 @@ describe('RecipesProvider', () => {
     expect(ctx.getRecipe('local-1')?.title).toBe('Mía');
   });
 
-  it('deletes only the photo files no remaining recipe references', async () => {
+  it('retention-first: removing a recipe deletes NO photo file — referenced or not', async () => {
     const SHARED = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg';
     const OWN = '11111111-2222-4333-8444-555555555555.jpg';
     const a = {
@@ -272,9 +274,13 @@ describe('RecipesProvider', () => {
     await act(async () => {
       await ctx.removeLocalRecipe('local-a');
     });
-    // SHARED still referenced by local-b — kept; OWN was exclusive — gone.
+    // SHARED still referenced by local-b; OWN became an unreferenced
+    // orphan — BOTH retained physically (Rev 4D.5: only the 4D.8 user
+    // flow may ever delete; reference removal is not deletion).
     expect(mockFiles.has(`doc/recipe-photos/${SHARED}`)).toBe(true);
-    expect(mockFiles.has(`doc/recipe-photos/${OWN}`)).toBe(false);
+    expect(mockFiles.has(`doc/recipe-photos/${OWN}`)).toBe(true);
+    // The reference itself is gone — the record is removed.
+    expect(ctx.localRecipes.map((r) => r.id)).toEqual(['local-b']);
   });
 
   it('keeps a single coherent collection under concurrent save + remove', async () => {
@@ -304,7 +310,7 @@ describe('RecipesProvider', () => {
     expect(ctx.localRecipes.map((r) => r.id)).toEqual(['local-c', 'local-d']);
   });
 
-  it('reaps a dropped photo on edit only when no confirmed recipe shares it', async () => {
+  it('retention-first: a photo dropped on edit is never physically deleted — shared or exclusive', async () => {
     const SHARED = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg';
     const OWN = '11111111-2222-4333-8444-555555555555.jpg';
     const a = {
@@ -330,8 +336,9 @@ describe('RecipesProvider', () => {
     mockFiles.set(`doc/recipe-photos/${OWN}`, 'x');
     await mount(store);
     await waitFor(() => expect(ctx.status).toBe('ready'));
-    // Edit A to keep only the shared photo — the exclusive file is
-    // reaped, the shared one survives because B still references it.
+    // Edit A to keep only the shared photo. The exclusive file's
+    // reference is dropped, but retention-first means BOTH bytes stay
+    // on disk — the orphan is only ever deleted by the 4D.8 user flow.
     await act(async () => {
       await ctx.saveLocalRecipe({
         ...a,
@@ -340,7 +347,13 @@ describe('RecipesProvider', () => {
       });
     });
     expect(mockFiles.has(`doc/recipe-photos/${SHARED}`)).toBe(true);
-    expect(mockFiles.has(`doc/recipe-photos/${OWN}`)).toBe(false);
+    expect(mockFiles.has(`doc/recipe-photos/${OWN}`)).toBe(true);
+    // The dropped reference itself is gone from the confirmed record.
+    expect(
+      ctx.localRecipes
+        .find((r) => r.id === 'local-a')
+        ?.photos?.map((p) => ('fileName' in p ? p.fileName : null)),
+    ).toEqual([SHARED]);
   });
 
   it('keeps photo files when the removal outcome is uncertain', async () => {

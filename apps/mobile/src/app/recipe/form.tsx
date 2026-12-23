@@ -45,6 +45,7 @@ import {
   deletePhotoFile,
   persistPickedPhoto,
   pickPhotosFromGallery,
+  releaseDraftPhoto,
 } from '@/features/recipes/lib/recipe-photos';
 import { StepIndicator } from '@/features/recipes/components/editor/StepIndicator';
 import { GeneralInfoStep } from '@/features/recipes/components/editor/GeneralInfoStep';
@@ -466,6 +467,13 @@ export default function RecipeFormScreen() {
       uncertainWriteRef.current = false;
       pendingIdRef.current = null;
       const backToDetail = sourceRecipe != null;
+      // The draft lifetime ended with a confirmed commit — draft-level
+      // photo protection lifts for every file of the session: files in
+      // the record are protected by the reference itself, abandoned
+      // ones became ordinary orphans above (retained, §7.2).
+      draft.photos.forEach((p) => {
+        if (p.fileName != null) releaseDraftPhoto(p.fileName);
+      });
       clearDraft();
       // Navigate via the SAVED record — a remote save returns the
       // server id, which replaces the local draft id in the collection.

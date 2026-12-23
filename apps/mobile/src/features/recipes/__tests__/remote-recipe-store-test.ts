@@ -1318,6 +1318,7 @@ describe('R5 — durable intents, stale generations, retry revalidation', () => 
         return storage.getItem(k);
       },
       setItem: storage.setItem,
+      getAllKeys: storage.getAllKeys,
     };
     const s1 = makeStore(backend, gated, OWNER_A);
     await s1.store.hydrate();
