@@ -611,7 +611,32 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         const fav = await favorites.releaseFavorite(
           entry.localId,
           entry.favoriteAtSnapshot ?? false,
+          {
+            // Re-evaluated INSIDE the favorites lock at the persist
+            // position — an abort landing while this step queued behind
+            // another favorites operation vetoes there, never here.
+            authorize: (op) => {
+              void op;
+              return authorizeOp('release-favorite', run.id, entry.seq);
+            },
+          },
         );
+        if (fav === 'held') {
+          // Vetoed at the persist position — the abort (or revocation)
+          // won the race for the lock. record-only: the entry HELDS in
+          // cleanup for explicit recovery, the membership is intact.
+          const snap2 = journal.snapshot();
+          const abortLanded2 = snap2.doc?.run?.abortedAt != null || snap2.abortRequested;
+          await journal
+            .updateEntry(
+              run.id,
+              entry.seq,
+              { lastObservedOutcome: abortLanded2 ? 'released-before-abort' : 'released' },
+              {},
+            )
+            .catch(() => {});
+          return;
+        }
         if (fav === 'removed' || fav === 'unchanged') {
           await transitionOrEvidence(run.id, entry.seq, { status: 'done' }, 'done-after-abort');
         } else if (fav === 'changed') {

@@ -41,7 +41,11 @@ import {
   type RemoteOwner,
   type RemoteRecipeStore,
 } from '../../recipes/lib/remote-recipe-store';
-import { createFavoritesStore } from '../../recipes/lib/favorites-store';
+import {
+  createFavoritesStore,
+  FAVORITES_KEY,
+  type FavoritesStore,
+} from '../../recipes/lib/favorites-store';
 import { draftToRecipe, emptyDraft } from '../../recipes/lib/recipe-draft';
 import { mutableWireFields, recipeContentHash } from '../../recipes/lib/sync-client';
 import type { CallOptions, RecipesApi } from '../../recipes/lib/sync-client';
@@ -911,6 +915,99 @@ describe('fences (E4D.50, E4D.80)', () => {
       }),
     ).rejects.toMatchObject({ reason: 'no-pending' });
     expect(h.backend.calls.create).toBe(creates);
+  });
+});
+
+describe('PR#42 audit P1 — abort while releaseFavorite is queued on the favorites lock', () => {
+  it('abort landing mid-queue vetoes at the persist position: membership intact, entry HELD in cleanup, never done', async () => {
+    // Custom harness: favorites-key writes are gated + the favorites
+    // store is spied so the release enqueue is observable.
+    const base = memoryStorage();
+    const favGate = { hold: false, waiters: [] as Array<() => void> };
+    const storage = {
+      ...base,
+      setItem: async (key: string, value: string) => {
+        if (key === FAVORITES_KEY && favGate.hold) {
+          await new Promise<void>((r) => favGate.waiters.push(r));
+        }
+        return base.setItem(key, value);
+      },
+    };
+    const backend = new FakeRecipesBackend();
+    const seam = ownerSeam(OWNER);
+    const { api, gate } = gatedApi(backend);
+    const journal = createMigrationJournal(storage as never, OWNER.userId);
+    const localStore = createLocalRecipeStore(storage as never);
+    const remoteStore = createRemoteRecipeStore({
+      api,
+      authedRequest: (run) => seam.authedRequest(run),
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage: storage as never,
+    });
+    const realFavorites = createFavoritesStore(storage as never);
+    const invoked = { release: false };
+    const favorites: FavoritesStore = {
+      readFavorites: () => realFavorites.readFavorites(),
+      toggleFavorite: (id) => realFavorites.toggleFavorite(id),
+      releaseFavorite: (id, expected, opts) => {
+        invoked.release = true;
+        return realFavorites.releaseFavorite(id, expected, opts);
+      },
+    };
+    const engine = createMigrationEngine({
+      journal,
+      localStore,
+      remoteStore,
+      favorites,
+      storage,
+      isOwner: seam.isOwner,
+    });
+    await journal.hydrate();
+    await localStore.hydrate();
+    await remoteStore.hydrate();
+
+    const a = makeLocalRecipe('A');
+    await localStore.save(a);
+    await realFavorites.toggleFavorite(a.id);
+
+    // Hold the favorites lane: an unrelated toggle blocks at its write.
+    favGate.hold = true;
+    const laneHolder = realFavorites.toggleFavorite('other-id');
+    await waitFor(() => favGate.waiters.length > 0);
+
+    // Drive with creates held, then release — the pipeline flows to the
+    // favorite step, which queues BEHIND the lane holder.
+    gate.holdCreates = true;
+    const started = engine.startMigration();
+    await waitFor(() => gate.createCalls.length === 1);
+    gate.holdCreates = false;
+    gate.createWaiters.forEach((w) => w());
+    // Wait until the release step is observably enqueued on the lane.
+    await waitFor(() => invoked.release, 400);
+
+    // THE ABORT lands now — while releaseFavorite waits on the lock.
+    await engine.abortMigration();
+
+    // Release the lane: the toggle persists, then the release takes its
+    // position and RE-EVALUATES authorization inside the lock — vetoed.
+    favGate.hold = false;
+    favGate.waiters.forEach((w) => w());
+    await laneHolder;
+    await started;
+
+    const entry = entryOf({ journal } as never, 0);
+    // The record deletion committed honestly (before the abort) — but
+    // the favorite step NEVER ran: membership intact, entry HELD.
+    expect(entry.status).toBe('cleanup');
+    expect(entry.status).not.toBe('done');
+    expect(entry.lastObservedOutcome).toBe('released-before-abort');
+    const favs = await realFavorites.readFavorites();
+    expect(favs.status === 'ok' && favs.set.has(a.id)).toBe(true);
+    // The favorites file was never rewritten without the membership —
+    // the only persists are the seed toggle and the lane-holder toggle.
+    const file = storage.map.get(FAVORITES_KEY)!;
+    expect((JSON.parse(file) as string[]).includes(a.id)).toBe(true);
   });
 });
 
