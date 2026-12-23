@@ -1233,3 +1233,129 @@ describe('E4D.95 — ordinary remove vs held migration obligation (4D.4 seam int
     expect(keepSet.keep.has('11111111-2222-4333-8444-555555555555.jpg')).toBe(true);
   });
 });
+
+describe('Phase 4D.5 — release abort/uncertain interleavings (E4D.25, E4D.81, E4D.83)', () => {
+  it('E4D.25 — same-timestamp edit with bumped localRev still mismatches the fence', async () => {
+    // The compare is purely revision-based — never timestamp-based: an
+    // edit carrying the SAME updatedAt but a bumped localRev is still a
+    // newer revision the release must never destroy.
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    const base = validRecipe('local-a');
+    await store.save(base); // rev 1
+    const edited = await store.save({ ...validRecipe('local-a'), title: 'Edit', localRev: 1 });
+    // The fence never consults timestamps — only the revision matters.
+    expect('localRev' in edited && edited.localRev).toBe(2);
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1),
+      }),
+    ).resolves.toEqual({ released: 'edited' });
+    expect(JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!).recipes).toHaveLength(1);
+  });
+
+  it('E4D.81 — authorization is RE-INVOKED inside the partition lock: a revocation before setItem vetoes, zero write', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    // First invocation (compare boundary) passes; any RE-INVOCATION
+    // vetoes — if the implementation skipped the in-lock re-check the
+    // release would commit and this test would fail.
+    let calls = 0;
+    const authorize = () => {
+      calls += 1;
+      return calls === 1;
+    };
+    const before = storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!;
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize,
+        receipt: receipt('local-a', 1),
+      }),
+    ).resolves.toEqual({ released: 'held' });
+    // Zero deletion: the persisted bytes are byte-identical, no receipt.
+    expect(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)).toBe(before);
+    expect(calls).toBeGreaterThan(1);
+  });
+
+  it('E4D.83 — ambiguous release write: rejection never produces a deletion claim; re-entry reconciles by receipt', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    // The write REJECTS outright — nothing committed, no receipt. The
+    // release rejects honestly (never a false 'released').
+    storage.setItem.mockRejectedValueOnce(new Error('fs gone'));
+    storage.getItem.mockRejectedValueOnce(new Error('read gone too'));
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1),
+      }),
+    ).rejects.toMatchObject({ name: 'LocalRecipeStoreError' });
+    // The record either survives or the state is unknown — but the
+    // store never reported a deletion it could not prove.
+    // Recovery: writes stay blocked honestly (fail-closed), zero silent
+    // state transitions.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1),
+      }),
+    ).rejects.toMatchObject({ name: 'LocalRecipeStoreError' });
+  });
+
+  it('E4D.83/87 — a release write that LANDED but reported failure reconciles to released with its receipt durable', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      storage.map.set(key, value);
+      throw new Error('bridge error after flush');
+    });
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1),
+      }),
+    ).resolves.toEqual({ released: 'released' });
+    const file = JSON.parse(storage.map.get(LOCAL_RECIPES_STORAGE_KEY)!);
+    expect(file.recipes).toHaveLength(0);
+    expect(file.releaseReceipts).toHaveLength(1);
+    expect(file.releaseReceipts[0].localId).toBe('local-a');
+    // Idempotent re-entry: absent + matching receipt → released.
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1),
+      }),
+    ).resolves.toEqual({ released: 'released' });
+  });
+
+  it('E4D.88 — absent WITHOUT a matching receipt is never claimed: released=absent', async () => {
+    const storage = fakeStorage();
+    const store = createLocalRecipeStore(storage);
+    await store.hydrate();
+    await store.save(validRecipe('local-a'));
+    await store.save(validRecipe('local-b'));
+    // Remove through the ORDINARY path — no migration receipt exists.
+    await store.remove('local-a');
+    await expect(
+      store.migrationRelease('local-a', {
+        expectedLocalRev: 1,
+        authorize: () => true,
+        receipt: receipt('local-a', 1),
+      }),
+    ).resolves.toEqual({ released: 'absent' });
+  });
+});

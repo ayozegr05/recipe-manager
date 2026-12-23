@@ -153,6 +153,15 @@ export interface MigrationEntry {
   settlement?: Settlement;
   photos?: MigrationPhoto[];
   lastError?: { code: string; at: number };
+  /**
+   * Evidence-only annotation (§7.1/§10, 4D.3r5) — journaled when a
+   * late/committed outcome is observed but the entry must NOT advance
+   * (post-abort hold, uncertain release boundary):
+   * `'released'`/`'released-before-abort'`/`'release-uncertain'`/
+   * `'create-echo-after-abort'`/… — it updates what the user sees,
+   * NEVER performs a transition by itself.
+   */
+  lastObservedOutcome?: string;
 }
 
 export interface MigrationRun {
@@ -374,7 +383,8 @@ function isValidEntry(v: unknown): v is MigrationEntry {
     (v.lastError == null ||
       (isRec(v.lastError) &&
         typeof v.lastError.code === 'string' &&
-        typeof v.lastError.at === 'number'))
+        typeof v.lastError.at === 'number')) &&
+    (v.lastObservedOutcome == null || typeof v.lastObservedOutcome === 'string')
   );
 }
 

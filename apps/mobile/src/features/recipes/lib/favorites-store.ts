@@ -46,8 +46,13 @@ export interface FavoritesStorage {
  *   bytes stay intact until the user resolves the situation
  *   explicitly; `'unchanged'` is NEVER reported for unverifiable
  *   state.
+ * - `'held'` — the authorization predicate vetoed the removal at the
+ *   persist position (e.g. an abort landing while this release waited
+ *   on the lock): NOTHING is written, the membership stays intact and
+ *   the entry must hold in `cleanup` for explicit recovery — NEVER
+ *   reported as `done`/`unchanged`.
  */
-export type ReleaseFavoriteResult = 'removed' | 'unchanged' | 'changed' | 'unresolvable';
+export type ReleaseFavoriteResult = 'removed' | 'unchanged' | 'changed' | 'unresolvable' | 'held';
 
 /**
  * Fresh read of the persisted membership — distinguishes a valid
@@ -82,8 +87,19 @@ export interface FavoritesStore {
    * (`favoriteAtSnapshot`). Evaluated against the FRESH set inside
    * the same serialized lock every toggle uses: a mismatch means a
    * user toggle raced the release and wins — nothing is removed.
+   *
+   * `authorize` is REQUIRED, synchronous and fail-closed: it is
+   * (re)evaluated INSIDE the lock immediately before the removal
+   * persists. Only the exact boolean `true` allows the write — a
+   * missing/non-function predicate, `false`, a throw or any other
+   * result vetoes to `'held'`: an abort landing while this release
+   * waited on the lock can never ride the stale pre-check.
    */
-  releaseFavorite(localId: string, expectedMember: boolean): Promise<ReleaseFavoriteResult>;
+  releaseFavorite(
+    localId: string,
+    expectedMember: boolean,
+    opts: { authorize: (op: 'release-favorite') => boolean },
+  ): Promise<ReleaseFavoriteResult>;
 }
 
 /**
@@ -107,6 +123,38 @@ function parseFavorites(
   if (!Array.isArray(parsed)) return { status: 'unresolvable' };
   if (!parsed.every((v) => typeof v === 'string')) return { status: 'unresolvable' };
   return { status: 'ok', set: new Set(parsed) };
+}
+
+/**
+ * A thenable verdict violates the synchronous authorize contract — it
+ * can never authorize anything (the veto is already decided). But a
+ * later rejection must not surface as an unhandledRejection: attach a
+ * consuming handler WITHOUT awaiting or trusting any settlement.
+ * Every step is guarded — a defective thenable (throwing `then`
+ * getter, throwing call) can never escape this sweep, and no
+ * resolution path here ever feeds back into the authorization
+ * decision.
+ */
+function consumeInvalidThenable(value: unknown): void {
+  try {
+    if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+      // Read `.then` exactly ONCE — a stateful getter could hand out a
+      // real method first and throw (or return something else) on a
+      // second access. The captured method is invoked with the correct
+      // receiver inside the same protection: a throwing getter or a
+      // throwing call never escapes, and a later resolution never
+      // feeds back into any authorization decision.
+      const then = (value as { then?: unknown }).then;
+      if (typeof then === 'function') {
+        then.call(value, undefined, () => {
+          // Rejection consumed — the veto already stands regardless.
+        });
+      }
+    }
+  } catch {
+    // A thenable so defective that even inspection throws — nothing
+    // further can be consumed; the veto already stands.
+  }
 }
 
 /** Read inside the lock — a storage failure is unresolvable too. */
@@ -172,7 +220,11 @@ export function createFavoritesStore(
       });
     },
 
-    releaseFavorite(localId: string, expectedMember: boolean): Promise<ReleaseFavoriteResult> {
+    releaseFavorite(
+      localId: string,
+      expectedMember: boolean,
+      opts: { authorize: (op: 'release-favorite') => boolean },
+    ): Promise<ReleaseFavoriteResult> {
       return serialize(async () => {
         // The fence is evaluated at the persist position — a toggle
         // that landed first is visible here and wins (§7.3 P2-01).
@@ -186,6 +238,31 @@ export function createFavoritesStore(
         const set = read.set;
         if (set.has(localId) !== expectedMember) return 'changed';
         if (!expectedMember) return 'unchanged'; // never was a favorite — nothing to drop
+        // Authorization is RE-EVALUATED here — inside the lock,
+        // synchronously, immediately before the removal persists and
+        // with no await in between: an abort landing while this
+        // release queued behind another operation revokes the in-memory
+        // handle synchronously, so the verdict read here can never be
+        // the stale pre-queue one. Only exact `true` may proceed —
+        // missing, false, a throw or any other result vetoes. A
+        // thenable violates the synchronous contract: it NEVER
+        // authorizes (a later resolution is meaningless), but its
+        // rejection is consumed so a buggy caller cannot crash the
+        // process with an unhandledRejection.
+        let authorized: boolean;
+        try {
+          const verdict =
+            typeof opts?.authorize === 'function' ? opts.authorize('release-favorite') : undefined;
+          if (verdict === true) {
+            authorized = true;
+          } else {
+            authorized = false;
+            consumeInvalidThenable(verdict);
+          }
+        } catch {
+          authorized = false;
+        }
+        if (!authorized) return 'held';
         set.delete(localId);
         await persist(set);
         return 'removed';

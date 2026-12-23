@@ -73,6 +73,14 @@ export interface LocalRecipe {
    * create. `localRev ?? 0` normalization makes absent read as 0.
    */
   localRev?: number;
+  /**
+   * Migration review flag (Phase 4D.5, §7.5): set when the migration's
+   * compare-and-delete found this record EDITED past its snapshot —
+   * the local copy was kept deliberately ("tenías una edición más
+   * reciente — se conservó la copia local"). Never auto-cleared; the
+   * user resolves the duplicate copies explicitly.
+   */
+  migrationReview?: true;
   createdAt: string;
   updatedAt: string;
 }
@@ -348,6 +356,7 @@ export function validateStoredRecipe(value: unknown): LocalRecipe | null {
         // persisted records always carry >= 1 (the store rewrites it),
         // and a stored 0 reads identically to absent under `?? 0`.
         value.localRev < 0)) ||
+    (value.migrationReview != null && value.migrationReview !== true) ||
     !isValidIsoDate(value.createdAt) ||
     !isValidIsoDate(value.updatedAt)
   ) {
