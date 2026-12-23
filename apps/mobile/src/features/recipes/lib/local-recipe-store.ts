@@ -364,6 +364,38 @@ function parseStoredRecipes(
   }
 }
 
+/**
+ * Fresh re-read of the guest partition file (Phase 4D.5, §5 step 1) —
+ * the migration engine's snapshot publication must never trust a stale
+ * hydrated copy. Pure read+parse, NO lock acquisition and NO mutation:
+ * callers must hold the guest partition lock (`withPartitionLock(
+ * GUEST_PARTITION_KEY)`) for the read→publish interleaving discipline
+ * — invoked outside the lock it is just a racy read.
+ *
+ * Discriminated result: `'empty'` (no file — provably nothing stored),
+ * `'ready'` (validated records+receipts), `'unreadable'` (missing,
+ * unparseable or malformed bytes — unknown state, never proof of
+ * anything: fail closed).
+ */
+export async function readGuestPartitionFile(storage: {
+  getItem(key: string): Promise<string | null>;
+}): Promise<
+  | { status: 'ready'; recipes: LocalRecipe[]; releaseReceipts: ReleaseReceipt[] }
+  | { status: 'empty' }
+  | { status: 'unreadable' }
+> {
+  let raw: string | null;
+  try {
+    raw = await storage.getItem(LOCAL_RECIPES_STORAGE_KEY);
+  } catch {
+    return { status: 'unreadable' };
+  }
+  if (raw == null) return { status: 'empty' };
+  const parsed = parseStoredRecipes(raw);
+  if (parsed == null) return { status: 'unreadable' };
+  return { status: 'ready', recipes: parsed.recipes, releaseReceipts: parsed.releaseReceipts };
+}
+
 export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): RecipeStore {
   /** This generation's claim on the guest partition — set at hydrate. */
   const writerToken = createPartitionClaim('local-store-writer');
