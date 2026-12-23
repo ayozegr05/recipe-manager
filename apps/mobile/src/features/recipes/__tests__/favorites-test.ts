@@ -170,3 +170,117 @@ describe('favorites seam — serialized lock discipline (E4D.70)', () => {
     expect(await readIds(base)).toEqual(['fine']);
   });
 });
+
+describe('favorites seam — unresolvable persisted state (audit P1: fail-closed parse)', () => {
+  let base: Storage;
+  let store: FavoritesStore;
+
+  beforeEach(() => {
+    base = memoryStorage();
+    store = createFavoritesStore(base);
+  });
+
+  const CORRUPT_CASES: [string, string][] = [
+    ['unparseable JSON', 'not-json{'],
+    ['truncated array', '["a", "b"'],
+    ['non-array object', '{"a":true}'],
+    ['bare scalar', '42'],
+    ['array with a numeric element', '["a",42]'],
+    ['array with a null element', '["a",null]'],
+    ['array with an object element', '[{"id":"a"}]'],
+  ];
+
+  it.each(CORRUPT_CASES)(
+    '%s → toggle rejects, ZERO writes, stored bytes intact',
+    async (_label, bytes) => {
+      base.map.set(KEY, bytes);
+      base.setKeys.length = 0;
+
+      await expect(store.toggleFavorite('a')).rejects.toMatchObject({
+        name: 'FavoritesStoreError',
+        reason: 'unresolvable',
+      });
+      // Zero writes — the unreadable payload is never overwritten by a
+      // guessed "empty" set; bytes survive byte-identical.
+      expect(base.setKeys).toEqual([]);
+      expect(base.map.get(KEY)).toBe(bytes);
+      // And the membership is unchanged either way: a second attempt —
+      // for the inverse direction — fails identically.
+      await expect(store.toggleFavorite('zzz')).rejects.toMatchObject({
+        reason: 'unresolvable',
+      });
+      expect(base.map.get(KEY)).toBe(bytes);
+    },
+  );
+
+  it.each(CORRUPT_CASES)(
+    '%s → releaseFavorite reports unresolvable, NEVER unchanged — zero writes',
+    async (_label, bytes) => {
+      base.map.set(KEY, bytes);
+      base.setKeys.length = 0;
+
+      // Membership unverifiable: the release must claim nothing — not
+      // 'removed', not 'unchanged', not 'changed'.
+      for (const expected of [true, false]) {
+        const result = await store.releaseFavorite('local-1', expected);
+        expect(result).toBe('unresolvable');
+      }
+      expect(base.setKeys).toEqual([]);
+      expect(base.map.get(KEY)).toBe(bytes);
+    },
+  );
+
+  it('a storage read failure inside the lock is unresolvable too — zero writes', async () => {
+    const failing = {
+      ...base,
+      getItem: async () => {
+        throw new Error('io read failure');
+      },
+    };
+    const flaky = createFavoritesStore(failing);
+    await expect(flaky.toggleFavorite('a')).rejects.toMatchObject({ reason: 'unresolvable' });
+    await expect(flaky.releaseFavorite('local-1', true)).resolves.toBe('unresolvable');
+    expect(base.setKeys).toEqual([]);
+  });
+
+  it('readFavorites exposes the distinction — unresolvable vs valid empty', async () => {
+    base.map.set(KEY, 'corrupt{');
+    expect(await store.readFavorites()).toEqual({ status: 'unresolvable' });
+
+    // Valid empty states — absent key and an empty array — are 'ok'.
+    const absent = memoryStorage();
+    const absentStore = createFavoritesStore(absent);
+    const absentRead = await absentStore.readFavorites();
+    expect(absentRead.status).toBe('ok');
+    if (absentRead.status === 'ok') expect(absentRead.set.size).toBe(0);
+
+    base.map.set(KEY, '[]');
+    const emptyRead = await store.readFavorites();
+    expect(emptyRead.status).toBe('ok');
+    if (emptyRead.status === 'ok') expect(emptyRead.set.size).toBe(0);
+  });
+
+  it('control: valid payloads keep working — toggle and release unaffected', async () => {
+    seed(base, ['local-1']);
+    // Toggle still serializes and persists on healthy bytes.
+    const after = await store.toggleFavorite('a');
+    expect([...after].sort()).toEqual(['a', 'local-1']);
+    // Release still fences and removes.
+    expect(await store.releaseFavorite('local-1', true)).toBe('removed');
+    expect(await readIds(base)).toEqual(['a']);
+    // And a valid EMPTY payload ('[]') is not confused with corruption.
+    base.map.set(KEY, '[]');
+    expect(await store.releaseFavorite('ghost', false)).toBe('unchanged');
+  });
+
+  it('state heals explicitly: overwriting the corrupt bytes with a valid payload restores operation', async () => {
+    base.map.set(KEY, 'corrupt{');
+    await expect(store.toggleFavorite('a')).rejects.toMatchObject({ reason: 'unresolvable' });
+    // The explicit resolution path — the user (or a recovery flow)
+    // rewrites the payload deliberately; the seam then operates on
+    // verified state again. The seam itself NEVER performs this write.
+    base.map.set(KEY, JSON.stringify(['b']));
+    const after = await store.toggleFavorite('a');
+    expect([...after].sort()).toEqual(['a', 'b']);
+  });
+});

@@ -40,12 +40,37 @@ export interface FavoritesStorage {
  *   snapshot expectation: a toggle raced the release — NOTHING is
  *   removed, the newer preference is preserved (entry → `review` +
  *   `favoriteChanged`).
+ * - `'unresolvable'` — the persisted payload could not be read or is
+ *   malformed: NOTHING is written and no verdict is claimed. The
+ *   migration engine must route the entry to `review` — the stored
+ *   bytes stay intact until the user resolves the situation
+ *   explicitly; `'unchanged'` is NEVER reported for unverifiable
+ *   state.
  */
-export type ReleaseFavoriteResult = 'removed' | 'unchanged' | 'changed';
+export type ReleaseFavoriteResult = 'removed' | 'unchanged' | 'changed' | 'unresolvable';
+
+/**
+ * Fresh read of the persisted membership — distinguishes a valid
+ * empty list from unreadable/malformed bytes. `'unresolvable'` covers
+ * a storage read failure, unparseable JSON, a non-array payload or
+ * any non-string element: the set is unknown, NEVER treated as empty.
+ */
+export type FavoritesRead = { status: 'ok'; set: ReadonlySet<string> } | { status: 'unresolvable' };
+
+/** Typed failure for mutations attempted against unresolvable state. */
+export class FavoritesStoreError extends Error {
+  constructor(
+    public readonly reason: 'unresolvable',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'FavoritesStoreError';
+  }
+}
 
 export interface FavoritesStore {
   /** Fresh persisted membership — never a cached copy. */
-  readFavorites(): Promise<ReadonlySet<string>>;
+  readFavorites(): Promise<FavoritesRead>;
   /**
    * Toggle one id — serialized: fresh read inside the lock, mutate,
    * persist inside the lock. Resolves to the persisted set.
@@ -61,15 +86,41 @@ export interface FavoritesStore {
   releaseFavorite(localId: string, expectedMember: boolean): Promise<ReleaseFavoriteResult>;
 }
 
-function parseFavorites(raw: string | null): Set<string> {
-  if (raw == null) return new Set();
+/**
+ * Fail-closed parse (§7.3): a valid payload is `null` (nothing stored
+ * yet — legitimately empty) or a JSON array of ALL-string elements.
+ * Anything else — unparseable JSON, a non-array shape, ANY element of
+ * a wrong type — is `'unresolvable'`: the membership is unknown and
+ * must never be treated as an empty set, because persisting that
+ * "empty" read would silently destroy the user's stored preferences.
+ */
+function parseFavorites(
+  raw: string | null,
+): { status: 'ok'; set: Set<string> } | { status: 'unresolvable' } {
+  if (raw == null) return { status: 'ok', set: new Set() };
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
-    return new Set(parsed.filter((v): v is string => typeof v === 'string'));
+    parsed = JSON.parse(raw);
   } catch {
-    return new Set();
+    return { status: 'unresolvable' };
   }
+  if (!Array.isArray(parsed)) return { status: 'unresolvable' };
+  if (!parsed.every((v) => typeof v === 'string')) return { status: 'unresolvable' };
+  return { status: 'ok', set: new Set(parsed) };
+}
+
+/** Read inside the lock — a storage failure is unresolvable too. */
+async function readFresh(
+  storage: FavoritesStorage,
+  key: string,
+): Promise<{ status: 'ok'; set: Set<string> } | { status: 'unresolvable' }> {
+  let raw: string | null;
+  try {
+    raw = await storage.getItem(key);
+  } catch {
+    return { status: 'unresolvable' };
+  }
+  return parseFavorites(raw);
 }
 
 export function createFavoritesStore(
@@ -89,8 +140,7 @@ export function createFavoritesStore(
     return run;
   };
 
-  const readFavorites = async (): Promise<ReadonlySet<string>> =>
-    parseFavorites(await storage.getItem(key));
+  const readFavorites = async (): Promise<FavoritesRead> => readFresh(storage, key);
 
   const persist = async (set: ReadonlySet<string>): Promise<void> => {
     await storage.setItem(key, JSON.stringify([...set].sort()));
@@ -102,7 +152,16 @@ export function createFavoritesStore(
     toggleFavorite(id: string): Promise<ReadonlySet<string>> {
       return serialize(async () => {
         // Fresh read INSIDE the lock — never the caller's stale copy.
-        const set = parseFavorites(await storage.getItem(key));
+        const read = await readFresh(storage, key);
+        if (read.status !== 'ok') {
+          // The stored bytes stay INTACT — never overwrite
+          // unverifiable state with a guess, never change membership.
+          throw new FavoritesStoreError(
+            'unresolvable',
+            'persisted favorites are unreadable — mutation refused, stored bytes intact',
+          );
+        }
+        const set = read.set;
         if (set.has(id)) {
           set.delete(id);
         } else {
@@ -117,7 +176,14 @@ export function createFavoritesStore(
       return serialize(async () => {
         // The fence is evaluated at the persist position — a toggle
         // that landed first is visible here and wins (§7.3 P2-01).
-        const set = parseFavorites(await storage.getItem(key));
+        const read = await readFresh(storage, key);
+        if (read.status !== 'ok') {
+          // Membership cannot be verified — claim NOTHING. The engine
+          // routes the entry to review; the stored bytes stay intact
+          // until the user resolves the situation explicitly.
+          return 'unresolvable' as const;
+        }
+        const set = read.set;
         if (set.has(localId) !== expectedMember) return 'changed';
         if (!expectedMember) return 'unchanged'; // never was a favorite — nothing to drop
         set.delete(localId);
