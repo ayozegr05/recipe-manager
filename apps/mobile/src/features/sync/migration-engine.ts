@@ -210,6 +210,12 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     if (!snap.hydrated || snap.quarantined || snap.doc == null) return false;
     if (!snap.liveAuthorization) return false;
     if (snap.abortRequested) return false;
+    // Synchronous terminal veto: abortMigration fires the run controller
+    // BEFORE the journal write commits — a not-yet-dispatched handoff is
+    // vetoed immediately, never with pre-abort authorization (§6).
+    if (runAbort != null && runAbort.runId === runId && runAbort.controller.signal.aborted) {
+      return false;
+    }
     const doc = snap.doc;
     if (doc.consent !== 'accepted' || doc.run == null) return false;
     if (doc.run.id !== runId) return false;
@@ -765,10 +771,13 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
   // BEFORE the entry may advance to cleanup/done.
 
   /** One AbortController per run — abortMigration fires it into every
-   *  in-flight transfer; a resumed run mints a fresh one. */
+   *  in-flight transfer. Once aborted it is NEVER re-minted for the
+   *  same run: abort is terminal (4D.5 doctrine), so a vetoed flow can
+   *  never accidentally dispatch under a fresh signal — any transport
+   *  that somehow still gets called receives the already-aborted one. */
   let runAbort: { runId: string; controller: AbortController } | null = null;
   function photoSignalFor(runId: string): AbortSignal {
-    if (runAbort == null || runAbort.runId !== runId || runAbort.controller.signal.aborted) {
+    if (runAbort == null || runAbort.runId !== runId) {
       runAbort = { runId, controller: new AbortController() };
     }
     return runAbort.controller.signal;
@@ -866,19 +875,56 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
   }
 
   /** Append the signed attempt — evidence of an act already committed
-   *  server-side: unguarded (still run-bound), bounded to the last 3. */
+   *  server-side: unguarded (still run-bound), bounded to the last 3.
+   *  The result is explicit: when the attempt with its snapshotRef/
+   *  uploadRef, hashes, publicId and generation is NOT durably
+   *  journaled the caller must NOT upload/register — no byte of the
+   *  payload may cross the wire without its durable binding (§6). */
   async function appendPhotoAttempt(
     runId: string,
     seq: number,
     photoId: string,
     attempt: NonNullable<MigrationPhoto['attempts']>[number],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const current = freshPhotoOf(runId, seq, photoId);
-    if (current == null) return;
+    if (current == null) return false;
     const photos = (current.entry.photos ?? []).map((p) =>
       p.photoId === photoId ? { ...p, attempts: [...(p.attempts ?? []), attempt].slice(-3) } : p,
     );
-    await journal.updateEntry(runId, seq, { photos }, {}).catch(() => {});
+    try {
+      await journal.updateEntry(runId, seq, { photos }, {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Staging lifecycle (§6): blobs are provenance staging, never kept
+   * copies. They are retained exactly while a journaled attempt may
+   * still need them — a pending reconcile of register-dispatched or a
+   * proof yet to be minted — and discarded best-effort the moment they
+   * can no longer back any registration/proof: unlinked preparations
+   * (veto or sign failure BEFORE the attempt is journaled), confirmed
+   * registrations, and the explicit sin-fotos act. The original recipe
+   * file is NEVER touched here. Writes whose durability is uncertain
+   * keep their blobs — bounded noise over unproven loss.
+   */
+  async function discardPrepBlobs(prep: AttemptPrep): Promise<void> {
+    const depsP = photosDeps!;
+    await depsP.staging.discard(prep.snapshotRef).catch(() => {});
+    if (prep.uploadRef !== prep.snapshotRef) {
+      await depsP.staging.discard(prep.uploadRef).catch(() => {});
+    }
+  }
+
+  async function discardPhotoBlobs(photo: MigrationPhoto): Promise<void> {
+    const depsP = photosDeps!;
+    for (const a of photo.attempts ?? []) {
+      await depsP.staging.discard(a.snapshotRef).catch(() => {});
+      const upRef = a.uploadRef ?? a.snapshotRef;
+      if (upRef !== a.snapshotRef) await depsP.staging.discard(upRef).catch(() => {});
+    }
   }
 
   interface AttemptPrep {
@@ -1044,13 +1090,9 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       { serverRev: recipe.rev },
       { evidenceOnVeto: true },
     );
-    // Attempt resolved — staging blobs are provenance staging, not
-    // kept copies; discard best-effort (orphans are bounded noise).
-    for (const a of photo.attempts ?? []) {
-      const upRef = a.uploadRef ?? a.snapshotRef;
-      await depsP.staging.discard(a.snapshotRef);
-      if (upRef !== a.snapshotRef) await depsP.staging.discard(upRef);
-    }
+    // Attempt resolved — the registration is confirmed and the proof
+    // is durable: the staging blobs can no longer back anything.
+    await discardPhotoBlobs(photo);
   }
 
   /**
@@ -1075,6 +1117,11 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       await markPhotoError(run.id, entry.seq, photoId, 'provenance-undemonstrable');
       return;
     }
+    // Revalidate at the REAL handoff: the async provenance proof above
+    // may span an abort — a not-yet-dispatched upload is vetoed here,
+    // never sent with pre-abort authorization. Only object construction
+    // (no await) stands between this check and the transport call.
+    if (!authorizeOp('photo-upload', run.id, entry.seq)) return;
     try {
       await depsP.transfer.upload({
         url: grant.url,
@@ -1133,6 +1180,11 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     if (dispatched !== 'written') return;
     const freshEntry = freshEntryOf(run.id, entry.seq);
     if (freshEntry == null || freshEntry.serverId == null) return;
+    // Revalidate AFTER the persist boundary: the register-dispatched
+    // write is async and may span an abort — the register must never
+    // dispatch with authorization validated before that write began.
+    // Only synchronous reads stand between this check and the call.
+    if (!authorizeOp('photo-register', run.id, entry.seq)) return;
     try {
       const res = await depsP.transfer.register({
         recipeId: freshEntry.serverId,
@@ -1241,8 +1293,17 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     }
     const prep = await prepareAttempt(run, entry, photo);
     if (prep == null) return;
-    if (entry.serverId == null) return;
-    if (!authorizeOp('photo-sign', run.id, entry.seq)) return;
+    if (entry.serverId == null) {
+      await discardPrepBlobs(prep);
+      return;
+    }
+    if (!authorizeOp('photo-sign', run.id, entry.seq)) {
+      // Vetoed before any attempt references the blobs — they can
+      // never back a registration; discard or every vetoed drive
+      // would accumulate unbounded staging (§6 lifecycle).
+      await discardPrepBlobs(prep);
+      return;
+    }
     let grant: {
       url: string;
       fields: Record<string, string>;
@@ -1256,13 +1317,18 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         signal: photoSignalFor(run.id),
       });
     } catch (e) {
+      // Sign failures do NOT consume the attempt bound — without the
+      // grant the blobs can never back anything, whatever landed
+      // server-side: discard or repeated drives accumulate them
+      // without limit (§6 lifecycle).
+      await discardPrepBlobs(prep);
       if (isAbortError(e)) return;
       await markPhotoError(run.id, entry.seq, photo.photoId, 'sign-failed');
       return;
     }
     // The sign is committed server-side — the attempt is journaled as
     // evidence even if revocation lands right here (unguarded, run-bound).
-    await appendPhotoAttempt(run.id, entry.seq, photo.photoId, {
+    const journaled = await appendPhotoAttempt(run.id, entry.seq, photo.photoId, {
       generation: grant.generation,
       publicId: grant.publicId,
       snapshotRef: prep.snapshotRef,
@@ -1271,6 +1337,14 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       uploadContentHash: prep.uploadContentHash,
       at: depsP.now?.() ?? Date.now(),
     });
+    if (!journaled) {
+      // NO durable attempt — the association snapshotRef/uploadRef ↔
+      // hashes ↔ publicId/generation is not provable: nothing may be
+      // uploaded or registered for this grant. The blobs are KEPT —
+      // the write may have landed uncertainly and a future reconcile
+      // would need them (bounded noise, storage-failure rarity).
+      return;
+    }
     await uploadAndRegister(run, entry, photo.photoId, grant, prep);
   }
 
@@ -1349,6 +1423,13 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     if (!authorizeOp('photo-sign', run.id, entry.seq)) return;
     const prep = await prepareAttempt(run, entry, latest.photo);
     if (prep == null) return;
+    // Revalidate at the REAL handoff: prepareAttempt is async byte-io
+    // and may span an abort — a not-yet-dispatched re-sign is vetoed
+    // here, never sent with pre-preparation authorization (§6).
+    if (!authorizeOp('photo-sign', run.id, entry.seq)) {
+      await discardPrepBlobs(prep);
+      return;
+    }
     let grant: {
       url: string;
       fields: Record<string, string>;
@@ -1362,11 +1443,12 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         signal: photoSignalFor(run.id),
       });
     } catch (e) {
+      await discardPrepBlobs(prep);
       if (isAbortError(e)) return;
       await markPhotoError(run.id, entry.seq, photo.photoId, 'sign-failed');
       return;
     }
-    await appendPhotoAttempt(run.id, entry.seq, photo.photoId, {
+    const journaled = await appendPhotoAttempt(run.id, entry.seq, photo.photoId, {
       generation: grant.generation,
       publicId: grant.publicId,
       snapshotRef: prep.snapshotRef,
@@ -1375,6 +1457,12 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       uploadContentHash: prep.uploadContentHash,
       at: depsP.now?.() ?? Date.now(),
     });
+    if (!journaled) {
+      // No durable attempt binding — the re-sign must not continue as
+      // if the association were available: no re-probe continuation,
+      // no upload/register for this grant (§6).
+      return;
+    }
     let recipe2: { id: string; rev: number; photos: unknown };
     try {
       recipe2 = await depsP.transfer.getRecipe({
@@ -1590,10 +1678,13 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       if (current == null) throw new MigrationEngineError('no-run', 'no run to abort');
       // Detach in-flight photo transfers FIRST — the waiter drops
       // immediately; the underlying bytes may still land server-side
-      // and are reconciled conservatively as evidence (E4D.76).
-      if (runAbort != null && runAbort.runId === current.run.id) {
-        runAbort.controller.abort();
+      // and are reconciled conservatively as evidence (E4D.76). The
+      // controller is minted when missing so the synchronous veto in
+      // authorizeOp covers runs that never touched a photo transfer.
+      if (runAbort == null || runAbort.runId !== current.run.id) {
+        runAbort = { runId: current.run.id, controller: new AbortController() };
       }
+      runAbort.controller.abort();
       await journal.abortRun(current.run.id);
     },
 
@@ -1618,6 +1709,15 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         { status: 'cleanup', lastObservedOutcome: 'finished-without-photos' },
         { requireLiveRun: true, requireAuthz: true },
       );
+      // The photo transfer is abandoned by explicit act — no further
+      // reconcile/register/proof can happen for this entry, so the
+      // staging blobs can no longer back anything: discard them. The
+      // original recipe files are NEVER touched (§7.2).
+      if (photosDeps != null) {
+        for (const photo of entry.photos ?? []) {
+          await discardPhotoBlobs(photo);
+        }
+      }
       await drive();
     },
 

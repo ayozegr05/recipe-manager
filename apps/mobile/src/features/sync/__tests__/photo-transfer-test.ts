@@ -828,3 +828,221 @@ describe('protected file missing at the photo stage', () => {
     expect(localFileOf(h).recipes).toHaveLength(1);
   });
 });
+
+// ─── Audit remediation regressions (P1/P2) ───────────────────────────
+// P1: revalidation at the REAL handoff — abort landing in the async
+// window between the first authorization check and the transport call
+// must veto a not-yet-dispatched sign/upload/register.
+// P2: no byte crosses the wire without its durable attempt binding;
+// staging blobs are retained exactly while a register-dispatched
+// reconcile may need them and discarded once they can back nothing.
+
+describe('P1 — handoff revalidation under abort interleavings', () => {
+  it('abort during the pre-upload provenance proof → zero upload, entry never advances', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Hold every staged-read of the provenance demonstration — the
+    // abort lands inside that async window, AFTER the first authorize.
+    const realRead = h.ms.staging.readStaged;
+    const resolvers: Array<() => void> = [];
+    let gating = true;
+    h.ms.staging.readStaged = ((key: string) => {
+      if (gating) {
+        return new Promise((resolve) => {
+          resolvers.push(() => resolve(realRead(key)));
+        });
+      }
+      return realRead(key);
+    }) as typeof realRead;
+    const started = h.engine.startMigration();
+    await waitFor(() => resolvers.length > 0);
+    expect(h.ft.calls.sign).toHaveLength(1); // sign already dispatched
+    await h.engine.abortMigration();
+    gating = false;
+    resolvers.forEach((r) => r());
+    h.ms.staging.readStaged = realRead;
+    await started.catch(() => {});
+    await waitFor(() => journalDoc(h).run!.abortedAt != null);
+    // The upload was NOT yet dispatched when the abort landed — vetoed.
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+  });
+
+  it('abort while register-dispatched persists → zero register, entry never advances', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // The register-dispatched journal write passes its guards with the
+    // run still alive, then parks INSIDE the storage write — the abort
+    // lands while the persist is in flight; the write commits after.
+    const realSetItem = h.storage.setItem;
+    const realUpdate = h.journal.updateEntry;
+    const resolvers: Array<() => void> = [];
+    let armStorage = false;
+    h.storage.setItem = (async (key: string, value: string) => {
+      if (armStorage) {
+        armStorage = false;
+        await new Promise<void>((r) => resolvers.push(r));
+      }
+      return realSetItem(key, value);
+    }) as typeof realSetItem;
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { state?: string }[] };
+      if (
+        Array.isArray(patch.photos) &&
+        patch.photos.some((p) => p.state === 'register-dispatched')
+      ) {
+        armStorage = true;
+      }
+      return realUpdate(...args);
+    }) as typeof realUpdate;
+    const started = h.engine.startMigration();
+    await waitFor(() => resolvers.length > 0);
+    // The persist is mid-flight — the abort lands NOW. The controller
+    // fires synchronously (the veto), but the abortRun journal write
+    // queues behind the in-flight persist — fire without awaiting,
+    // release the persist, then await.
+    const aborting = h.engine.abortMigration();
+    resolvers.forEach((r) => r());
+    await aborting;
+    h.storage.setItem = realSetItem;
+    h.journal.updateEntry = realUpdate;
+    await started.catch(() => {});
+    await waitFor(() => journalDoc(h).run!.abortedAt != null);
+    // The write committed (it was in flight) but the register was NOT
+    // yet dispatched — revalidation at the handoff vetoes it.
+    expect(h.ft.calls.upload).toHaveLength(1); // upload already landed
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+  });
+
+  it('abort during prepareAttempt on the reconcile re-sign path → zero new sign', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerFailWith = 'network'; // nothing commits — subdoc absent
+    await h.engine.startMigration();
+    h.ft.gates.registerFailWith = null;
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    const signsBefore = h.ft.calls.sign.length;
+    // Hold the original-bytes read of the re-sign preparation.
+    const realRead = h.ms.staging.readOriginalBytes;
+    const resolvers: Array<() => void> = [];
+    let gating = true;
+    h.ms.staging.readOriginalBytes = ((fileName: string) => {
+      if (gating) {
+        return new Promise((resolve) => {
+          resolvers.push(() => resolve(realRead(fileName)));
+        });
+      }
+      return realRead(fileName);
+    }) as typeof realRead;
+    const driving = h.engine.drive();
+    await waitFor(() => resolvers.length > 0);
+    await h.engine.abortMigration();
+    gating = false;
+    resolvers.forEach((r) => r());
+    h.ms.staging.readOriginalBytes = realRead;
+    await driving.catch(() => {});
+    // The preparation completed post-abort but the re-sign was NOT yet
+    // dispatched — vetoed at the revalidated handoff.
+    expect(h.ft.calls.sign).toHaveLength(signsBefore);
+    expect(h.ft.calls.upload).toHaveLength(1); // only the original
+    expect(entryOf(h, 0).status).toBe('photos');
+    // The vetoed preparation was unlinked — its blobs are discarded;
+    // exactly the original attempt's blobs survive for the reconcile.
+    expect(h.ms.blobs.size).toBe(1);
+    expect(localFileOf(h).recipes).toHaveLength(1);
+  });
+});
+
+describe('P2 — durable attempt binding + staging lifecycle', () => {
+  it('attempt journal failure → zero upload/register, no proof, recipe and files intact; later drive recovers', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Fail exactly the first journal write that carries attempt binding.
+    const realUpdate = h.journal.updateEntry;
+    let failed = false;
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { attempts?: unknown[] }[] };
+      if (
+        !failed &&
+        Array.isArray(patch.photos) &&
+        patch.photos.some((p) => (p.attempts?.length ?? 0) > 0)
+      ) {
+        failed = true;
+        throw new Error('storage-write-failed');
+      }
+      return realUpdate(...args);
+    }) as typeof realUpdate;
+    await h.engine.startMigration();
+    h.journal.updateEntry = realUpdate;
+    // The sign dispatched but its attempt is NOT durable — nothing may
+    // continue as if the association were available.
+    expect(h.ft.calls.sign).toHaveLength(1);
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('pending');
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    // The failure is not poison — a later drive re-signs and completes.
+    await h.engine.drive();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(localFileOf(h).migrationPhotoProofs).toHaveLength(1);
+  });
+
+  it('repeated sign failures across drives — staging stays bounded, zero accumulation', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.signFailTimes = 10;
+    await h.engine.startMigration();
+    await h.engine.drive();
+    await h.engine.drive();
+    // Sign failures never consume the attempt bound — each drive
+    // re-prepares; without the lifecycle each one would leak blobs.
+    expect(h.ft.calls.sign.length).toBeGreaterThanOrEqual(3);
+    expect(h.ms.blobs.size).toBe(0);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('pending');
+    expect(localFileOf(h).recipes).toHaveLength(1);
+  });
+
+  it('register-dispatched blobs survive a failed reconcile probe; finishWithoutPhotos discards them', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerUncertainTimes = 1;
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    const blobsWhilePending = h.ms.blobs.size;
+    expect(blobsWhilePending).toBeGreaterThan(0);
+    // A reconcile whose probe fails keeps everything — the blobs may
+    // still back the late landing's proof.
+    h.ft.gates.getFailTimes = 1;
+    await h.engine.drive();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    expect(h.ms.blobs.size).toBe(blobsWhilePending);
+    // The explicit sin-fotos act ends every reconcile possibility —
+    // the blobs can no longer back anything and are discarded. The
+    // original recipe file is NEVER touched.
+    await h.engine.finishWithoutPhotos(0);
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    await waitFor(() => entryOf(h, 0).status === 'done');
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+  });
+});
