@@ -396,3 +396,103 @@ describe('release authorization revalidation inside the lock (PR #42 audit P1)',
     expect(await readIds(base)).toEqual(['local-1']);
   });
 });
+
+describe('invalid authorize verdicts — thenable/absent/false (PR #42 reaudit P2)', () => {
+  let base: Storage;
+
+  beforeEach(() => {
+    base = memoryStorage();
+  });
+
+  async function flushTicks(n = 12): Promise<void> {
+    for (let i = 0; i < n; i += 1) {
+      await new Promise((r) => setImmediate(r));
+    }
+  }
+
+  it('a callback returning a REJECTED Promise → held, zero removal writes, membership intact, no unhandledRejection', async () => {
+    seed(base, ['local-1']);
+    const store2 = createFavoritesStore(base);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const result = await store2.releaseFavorite('local-1', true, {
+        // Contract-violating caller: async verdict that REJECTS later.
+        authorize: (() => Promise.reject(new Error('late revocation'))) as never,
+      });
+      expect(result).toBe('held');
+      // The rejection must be consumed even though the veto stands.
+      await flushTicks();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
+    // Membership fully intact — zero removal persistence of any kind.
+    expect(await readIds(base)).toEqual(['local-1']);
+    // The persisted payload still carries the id — no write removed it.
+    expect(JSON.parse(base.map.get(KEY)!) as string[]).toContain('local-1');
+  });
+
+  it('a callback returning a promise that RESOLVES true later — still never authorizes', async () => {
+    seed(base, ['local-1']);
+    const store2 = createFavoritesStore(base);
+    const result = await store2.releaseFavorite('local-1', true, {
+      authorize: (() => Promise.resolve(true)) as never,
+    });
+    expect(result).toBe('held');
+    await flushTicks();
+    expect(await readIds(base)).toEqual(['local-1']);
+  });
+
+  it('callback absent entirely → held, zero writes, membership intact', async () => {
+    seed(base, ['local-1']);
+    base.setKeys.length = 0;
+    const store2 = createFavoritesStore(base);
+    const result = await store2.releaseFavorite(
+      'local-1',
+      true,
+      undefined as unknown as { authorize: () => boolean },
+    );
+    expect(result).toBe('held');
+    expect(base.setKeys).toEqual([]);
+    expect(await readIds(base)).toEqual(['local-1']);
+  });
+
+  it('callback returning exactly false → held, zero writes, membership intact', async () => {
+    seed(base, ['local-1']);
+    base.setKeys.length = 0;
+    const store2 = createFavoritesStore(base);
+    const result = await store2.releaseFavorite('local-1', true, { authorize: () => false });
+    expect(result).toBe('held');
+    expect(base.setKeys).toEqual([]);
+    expect(await readIds(base)).toEqual(['local-1']);
+  });
+
+  it('a defective thenable whose then getter throws — vetoed without escape', async () => {
+    seed(base, ['local-1']);
+    const store2 = createFavoritesStore(base);
+    const evil = Object.create(null, {
+      then: {
+        get() {
+          throw new Error('defective');
+        },
+      },
+    });
+    const result = await store2.releaseFavorite('local-1', true, {
+      authorize: () => evil as never,
+    });
+    expect(result).toBe('held');
+    expect(await readIds(base)).toEqual(['local-1']);
+  });
+
+  it('positive control: synchronous exact true → removed, membership dropped', async () => {
+    seed(base, ['local-1']);
+    const store2 = createFavoritesStore(base);
+    const result = await store2.releaseFavorite('local-1', true, { authorize: () => true });
+    expect(result).toBe('removed');
+    expect(await readIds(base)).toEqual([]);
+  });
+});

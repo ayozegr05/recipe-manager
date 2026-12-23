@@ -125,6 +125,32 @@ function parseFavorites(
   return { status: 'ok', set: new Set(parsed) };
 }
 
+/**
+ * A thenable verdict violates the synchronous authorize contract — it
+ * can never authorize anything (the veto is already decided). But a
+ * later rejection must not surface as an unhandledRejection: attach a
+ * consuming handler WITHOUT awaiting or trusting any settlement.
+ * Every step is guarded — a defective thenable (throwing `then`
+ * getter, throwing call) can never escape this sweep, and no
+ * resolution path here ever feeds back into the authorization
+ * decision.
+ */
+function consumeInvalidThenable(value: unknown): void {
+  try {
+    if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+      const then = (value as { then?: unknown }).then;
+      if (typeof then === 'function') {
+        (value as Promise<unknown>).then(undefined, () => {
+          // Rejection consumed — the veto already stands regardless.
+        });
+      }
+    }
+  } catch {
+    // A thenable so defective that even inspection throws — nothing
+    // further can be consumed; the veto already stands.
+  }
+}
+
 /** Read inside the lock — a storage failure is unresolvable too. */
 async function readFresh(
   storage: FavoritesStorage,
@@ -212,11 +238,21 @@ export function createFavoritesStore(
         // release queued behind another operation revokes the in-memory
         // handle synchronously, so the verdict read here can never be
         // the stale pre-queue one. Only exact `true` may proceed —
-        // missing, false, a throw or any other result vetoes.
+        // missing, false, a throw or any other result vetoes. A
+        // thenable violates the synchronous contract: it NEVER
+        // authorizes (a later resolution is meaningless), but its
+        // rejection is consumed so a buggy caller cannot crash the
+        // process with an unhandledRejection.
         let authorized: boolean;
         try {
-          authorized =
-            typeof opts?.authorize === 'function' && opts.authorize('release-favorite') === true;
+          const verdict =
+            typeof opts?.authorize === 'function' ? opts.authorize('release-favorite') : undefined;
+          if (verdict === true) {
+            authorized = true;
+          } else {
+            authorized = false;
+            consumeInvalidThenable(verdict);
+          }
         } catch {
           authorized = false;
         }
