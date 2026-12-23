@@ -1000,9 +1000,14 @@ describe('P2 — durable attempt binding + staging lifecycle', () => {
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
     // The failure is not poison — a later drive re-signs and completes.
     await h.engine.drive();
+    await h.engine.drive();
     expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
     expect(entryOf(h, 0).status).toBe('done');
     expect(localFileOf(h).migrationPhotoProofs).toHaveLength(1);
+    // The confirmed-absent resolution discarded the failed attempt's
+    // blobs and the confirmed registration discarded the rest — the
+    // staging is empty, zero orphans.
+    expect(h.ms.blobs.size).toBe(0);
   });
 
   it('repeated sign failures across drives — staging stays bounded, zero accumulation', async () => {
@@ -1044,5 +1049,107 @@ describe('P2 — durable attempt binding + staging lifecycle', () => {
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
     await waitFor(() => entryOf(h, 0).status === 'done');
     expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+  });
+});
+
+describe('P2 — uncertain append resolution by exact identity', () => {
+  it('ambiguous write that DID land → exact-identity recognition, blobs kept until proof, zero orphans at the end', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // The append write COMMITS inside the journal but the caller sees a
+    // throw — the ambiguous-settle interleaving.
+    const realUpdate = h.journal.updateEntry;
+    let armed = true;
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { attempts?: unknown[] }[] };
+      const isAppend =
+        armed &&
+        Array.isArray(patch.photos) &&
+        patch.photos.some((p) => (p.attempts?.length ?? 0) > 0);
+      const out = await realUpdate(...args);
+      if (isAppend) {
+        armed = false;
+        throw new Error('write-outcome-lost'); // the write DID land
+      }
+      return out;
+    }) as typeof realUpdate;
+    await h.engine.startMigration();
+    h.journal.updateEntry = realUpdate;
+    // The uncertain continuation dispatched NO upload/register — but
+    // the exact-identity resolution recognized the durable attempt and
+    // KEPT its blobs (they are tracked by the journaled attempt).
+    expect(h.ft.calls.sign).toHaveLength(1);
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).attempts).toHaveLength(1);
+    expect(h.ms.blobs.size).toBeGreaterThan(0);
+    expect(localFileOf(h).recipes).toHaveLength(1);
+    // Recovery: a fresh drive re-signs (the retired first grant can
+    // never register), completes — and the confirmed registration
+    // discards every journaled attempt's blobs, orphans included.
+    await h.engine.drive();
+    await h.engine.drive();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(localFileOf(h).migrationPhotoProofs).toHaveLength(1);
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+
+  it('journal unreadable during resolution → photo holds, zero repeated attempts, uncertain blobs never discarded', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // The append write never persists (throw before the real write)…
+    const realUpdate = h.journal.updateEntry;
+    let failed = false;
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { attempts?: unknown[] }[] };
+      if (
+        !failed &&
+        Array.isArray(patch.photos) &&
+        patch.photos.some((p) => (p.attempts?.length ?? 0) > 0)
+      ) {
+        failed = true;
+        throw new Error('storage-write-failed');
+      }
+      return realUpdate(...args);
+    }) as typeof realUpdate;
+    // …AND the journal becomes unreadable exactly when the append
+    // failure lands — the uncertainty cannot be resolved either way.
+    const realSnapshot = h.journal.snapshot;
+    h.journal.snapshot = (() => {
+      const snap = realSnapshot.call(h.journal);
+      return failed ? { ...snap, quarantined: true } : snap;
+    }) as typeof realSnapshot;
+    await h.engine.startMigration();
+    h.journal.updateEntry = realUpdate;
+    const blobsWhileUncertain = h.ms.blobs.size;
+    expect(blobsWhileUncertain).toBeGreaterThan(0);
+    const signsAfterFirst = h.ft.calls.sign.length;
+    // Repeated drives while unreadable: the photo HOLDS — zero new
+    // sign/upload/register, and the uncertain blobs are never discarded.
+    await h.engine.drive();
+    await h.engine.drive();
+    expect(h.ft.calls.sign).toHaveLength(signsAfterFirst);
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ms.blobs.size).toBe(blobsWhileUncertain);
+    expect(entryOf(h, 0).status).toBe('photos');
+    // The journal becomes readable again — the resolution confirms the
+    // attempt is ABSENT (the write never landed): exactly its blobs are
+    // discarded and a fresh attempt may proceed.
+    h.journal.snapshot = realSnapshot;
+    await h.engine.drive(); // resolves the binding
+    await h.engine.drive(); // drives the photo cleanly
+    await h.engine.drive();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
 });

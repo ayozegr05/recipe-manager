@@ -927,6 +927,65 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     }
   }
 
+  // ── Uncertain attempt-binding resolution (§6 lifecycle) ───────────
+  // When the append write fails its durability is ambiguous: the write
+  // may have landed (journal write-uncertain) or never persisted. The
+  // photo HOLDS — no new attempts — until the binding is resolved by
+  // exact identity against a fresh journal read:
+  //  - found     → durable after all: the blobs are tracked by the
+  //    journaled attempt and normal driving resumes (the uncertain
+  //    continuation itself never dispatches upload);
+  //  - confirmed absent → the blobs can never be tracked nor back any
+  //    registration: discard exactly them and allow a fresh attempt;
+  //  - unreadable → keep everything, hold, retry resolution on later
+  //    drives. No repeated attempts means no accumulation: every
+  //    staging write is tied to a signed grant, so per photo the total
+  //    is bounded by the attempt cap plus at most one held binding.
+  type AttemptRecord = NonNullable<MigrationPhoto['attempts']>[number];
+  const uncertainBindings = new Map<string, AttemptRecord>();
+
+  function uncertainKey(runId: string, seq: number, photoId: string): string {
+    return `${runId}/${seq}/${photoId}`;
+  }
+
+  function sameAttemptIdentity(a: AttemptRecord, b: AttemptRecord): boolean {
+    return (
+      a.publicId === b.publicId &&
+      a.generation === b.generation &&
+      a.snapshotRef === b.snapshotRef &&
+      (a.uploadRef ?? a.snapshotRef) === (b.uploadRef ?? b.snapshotRef) &&
+      a.localContentHash === b.localContentHash &&
+      a.uploadContentHash === b.uploadContentHash
+    );
+  }
+
+  async function resolveUncertainBinding(
+    run: MigrationRun,
+    entry: MigrationEntry,
+    photoId: string,
+  ): Promise<void> {
+    const key = uncertainKey(run.id, entry.seq, photoId);
+    const binding = uncertainBindings.get(key);
+    if (binding == null) return;
+    const snap = journal.snapshot();
+    const readable =
+      snap.hydrated && !snap.quarantined && snap.doc != null && snap.doc.run?.id === run.id;
+    if (!readable) {
+      // Journal unreadable — the uncertainty is unresolved: hold the
+      // photo, never dispatch new attempts, never discard blobs whose
+      // association is unproven either way.
+      return;
+    }
+    const fresh = freshPhotoOf(run.id, entry.seq, photoId);
+    const found = (fresh?.photo.attempts ?? []).some((a) => sameAttemptIdentity(a, binding));
+    uncertainBindings.delete(key);
+    if (found) return; // durable — tracked by the journaled attempt
+    const depsP = photosDeps!;
+    await depsP.staging.discard(binding.snapshotRef).catch(() => {});
+    const upRef = binding.uploadRef ?? binding.snapshotRef;
+    if (upRef !== binding.snapshotRef) await depsP.staging.discard(upRef).catch(() => {});
+  }
+
   interface AttemptPrep {
     snapshotRef: string;
     uploadRef: string;
@@ -1328,7 +1387,7 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     }
     // The sign is committed server-side — the attempt is journaled as
     // evidence even if revocation lands right here (unguarded, run-bound).
-    const journaled = await appendPhotoAttempt(run.id, entry.seq, photo.photoId, {
+    const attemptRecord: AttemptRecord = {
       generation: grant.generation,
       publicId: grant.publicId,
       snapshotRef: prep.snapshotRef,
@@ -1336,13 +1395,16 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       localContentHash: prep.localContentHash,
       uploadContentHash: prep.uploadContentHash,
       at: depsP.now?.() ?? Date.now(),
-    });
+    };
+    const journaled = await appendPhotoAttempt(run.id, entry.seq, photo.photoId, attemptRecord);
     if (!journaled) {
-      // NO durable attempt — the association snapshotRef/uploadRef ↔
-      // hashes ↔ publicId/generation is not provable: nothing may be
-      // uploaded or registered for this grant. The blobs are KEPT —
-      // the write may have landed uncertainly and a future reconcile
-      // would need them (bounded noise, storage-failure rarity).
+      // The write failed — its durability is ambiguous. NO upload may
+      // dispatch in this continuation; instead resolve the binding by
+      // exact identity against a fresh journal read: durable → blobs
+      // tracked and kept; confirmed absent → blobs discarded; unreadable
+      // → the photo HOLDS (no new attempts) until resolution.
+      uncertainBindings.set(uncertainKey(run.id, entry.seq, photo.photoId), attemptRecord);
+      await resolveUncertainBinding(run, entry, photo.photoId);
       return;
     }
     await uploadAndRegister(run, entry, photo.photoId, grant, prep);
@@ -1448,7 +1510,7 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       await markPhotoError(run.id, entry.seq, photo.photoId, 'sign-failed');
       return;
     }
-    const journaled = await appendPhotoAttempt(run.id, entry.seq, photo.photoId, {
+    const attemptRecord2: AttemptRecord = {
       generation: grant.generation,
       publicId: grant.publicId,
       snapshotRef: prep.snapshotRef,
@@ -1456,11 +1518,16 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       localContentHash: prep.localContentHash,
       uploadContentHash: prep.uploadContentHash,
       at: depsP.now?.() ?? Date.now(),
-    });
+    };
+    const journaled = await appendPhotoAttempt(run.id, entry.seq, photo.photoId, attemptRecord2);
     if (!journaled) {
       // No durable attempt binding — the re-sign must not continue as
       // if the association were available: no re-probe continuation,
-      // no upload/register for this grant (§6).
+      // no upload/register for this grant. Resolve by exact identity:
+      // durable → blobs tracked/kept; confirmed absent → discarded;
+      // unreadable → the photo holds until resolution (§6).
+      uncertainBindings.set(uncertainKey(run.id, entry.seq, photo.photoId), attemptRecord2);
+      await resolveUncertainBinding(run, entry, photo.photoId);
       return;
     }
     let recipe2: { id: string; rev: number; photos: unknown };
@@ -1511,6 +1578,19 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       if (fresh == null || fresh.entry.status !== 'photos') return;
       const { photo } = fresh;
       if (photo.state === 'registered' || photo.state === 'released') continue;
+      // An unresolved attempt-binding uncertainty HOLDS the photo:
+      // resolution runs first — while the journal stays unreadable no
+      // new attempt is ever created, so repeated drives cannot
+      // accumulate staging blobs (§6 lifecycle).
+      if (uncertainBindings.has(uncertainKey(run.id, entry.seq, photoId))) {
+        // Resolution runs first — while the journal stays unreadable no
+        // new attempt is ever created, so repeated drives cannot
+        // accumulate staging blobs. Once resolved (either way) the NEXT
+        // drive drives the photo cleanly from its journaled state —
+        // never mid-loop against state the resolution just changed.
+        await resolveUncertainBinding(run, fresh.entry, photoId);
+        continue;
+      }
       if (photo.lastError != null && TERMINAL_PHOTO_ERRORS.has(photo.lastError.code)) continue;
       if (photo.state === 'register-dispatched') {
         await reconcileRegisterDispatched(run, fresh.entry, photo);
