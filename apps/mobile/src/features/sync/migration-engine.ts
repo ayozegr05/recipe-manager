@@ -1256,7 +1256,16 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     // may span an abort — a not-yet-dispatched upload is vetoed here,
     // never sent with pre-abort authorization. Only object construction
     // (no await) stands between this check and the transport call.
-    if (!authorizeOp('photo-upload', run.id, entry.seq)) return;
+    // The sin-fotos intent is revalidated here too: appendPhotoAttempt
+    // is async and the explicit act may have landed while it was
+    // pending — no upload may leave after that decision, even though
+    // the attempt is already durably journaled (the act resolves it
+    // explicitly before any blob is discarded).
+    if (
+      sinFotosIntents.has(sinFotosKey(run.id, entry.seq)) ||
+      !authorizeOp('photo-upload', run.id, entry.seq)
+    )
+      return;
     try {
       await depsP.transfer.upload({
         url: grant.url,
@@ -1319,7 +1328,15 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     // write is async and may span an abort — the register must never
     // dispatch with authorization validated before that write began.
     // Only synchronous reads stand between this check and the call.
-    if (!authorizeOp('photo-register', run.id, entry.seq)) return;
+    // The sin-fotos intent is revalidated here too: if the explicit
+    // act landed while the register-dispatched write was pending, no
+    // register request may leave — the photo stays register-dispatched
+    // exactly as journaled and the act resolves it explicitly.
+    if (
+      sinFotosIntents.has(sinFotosKey(run.id, entry.seq)) ||
+      !authorizeOp('photo-register', run.id, entry.seq)
+    )
+      return;
     try {
       const res = await depsP.transfer.register({
         recipeId: freshEntry.serverId,
@@ -2035,16 +2052,44 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         if (freshEntry.status !== 'photos') {
           throw new MigrationEngineError('invalid', 'entry is not awaiting its photos');
         }
+        // Explicit terminal resolution of every non-terminal photo in
+        // the SAME durable write as the entry transition: the attempt
+        // blob references become inoperative historical evidence IN
+        // THE JOURNAL before any blob is discarded — the discard below
+        // never leaves a live operative reference dangling at deleted
+        // staging. 'released' is the photo-level terminal state for
+        // "will not be transferred"; the entry outcome records WHY
+        // (explicit user act) and lastError carries the per-photo
+        // evidence. Registered photos keep their state — their proofs
+        // were minted before the registered write landed.
+        const photosResolved = (freshEntry.photos ?? []).map((p) =>
+          p.state === 'registered' || p.state === 'released'
+            ? p
+            : {
+                ...p,
+                state: 'released' as const,
+                lastError: {
+                  code: 'sin-fotos-abandoned',
+                  at: photosDeps?.now?.() ?? Date.now(),
+                },
+              },
+        );
         await journal.updateEntry(
           runId,
           entrySeq,
-          { status: 'cleanup', lastObservedOutcome: 'finished-without-photos' },
+          {
+            status: 'cleanup',
+            lastObservedOutcome: 'finished-without-photos',
+            photos: photosResolved,
+          },
           { requireLiveRun: true, requireAuthz: true },
         );
-        // The photo transfer is abandoned by explicit act — no further
-        // reconcile/register/proof can happen for this entry, so the
-        // staging blobs can no longer back anything: discard them. The
-        // original recipe files are NEVER touched (§7.2).
+        // The photo transfer is abandoned by explicit act and the
+        // abandonment is durably persisted above — no reference can
+        // ever become operative again (a cleanup entry never drives
+        // photos), so the staging blobs can no longer back anything:
+        // discard them. The original recipe files are NEVER touched
+        // (§7.2).
         if (photosDeps != null) {
           for (const photo of freshEntry.photos ?? []) {
             await discardPhotoBlobs(photo);

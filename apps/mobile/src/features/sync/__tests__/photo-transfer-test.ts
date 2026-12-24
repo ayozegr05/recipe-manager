@@ -1822,3 +1822,151 @@ describe('P2 — sin-fotos veto BEFORE the sign handoff (nothing may leave after
     expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
   });
 });
+describe('P1 — sin-fotos intent during the attempt publication (upload/register handoffs vetoed)', () => {
+  const holdAppendWrite = (h: Harness) => {
+    const realUpdate = h.journal.updateEntry;
+    const ctl = { held: false, release: null as null | (() => void) };
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { attempts?: unknown[] }[] };
+      const isAppend =
+        ctl.release == null &&
+        Array.isArray(patch.photos) &&
+        patch.photos.some((ph) => (ph.attempts?.length ?? 0) > 0);
+      if (isAppend) {
+        ctl.held = true;
+        return new Promise((resolve, reject) => {
+          ctl.release = () => {
+            realUpdate(...args).then(resolve, reject);
+          };
+        });
+      }
+      return realUpdate(...args);
+    }) as typeof realUpdate;
+    return ctl;
+  };
+
+  it('initial attempt: finish while appendPhotoAttempt is pending → zero upload/register, coherent resolution', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    const ctl = holdAppendWrite(h);
+    const starting = h.engine.startMigration();
+    await waitFor(() => ctl.held);
+    // sign() already responded (the append only follows it); the blob
+    // is staged; the append write itself is still pending.
+    expect(h.ft.calls.sign).toHaveLength(1);
+    const finishing = h.engine.finishWithoutPhotos(0);
+    ctl.release!(); // the append lands durable AFTER the decision
+    await starting.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // Zero upload/register after the decision — the continuation
+    // revalidated the intent at the upload handoff and vetoed.
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    // The attempt IS durably journaled (the append landed) — but the
+    // finish persisted an explicit terminal resolution BEFORE the
+    // discard: no live operative reference points at deleted staging.
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.attempts ?? []).toHaveLength(1);
+    expect(photo.state).toBe('released');
+    expect(photo.lastError?.code).toBe('sin-fotos-abandoned');
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
+  });
+
+  it('re-sign: finish while the re-sign append is pending → zero NEW upload/register, coherent resolution', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerFailWith = 'network';
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    h.ft.gates.registerFailWith = null;
+    const signsBefore = h.ft.calls.sign.length;
+    const uploadsBefore = h.ft.calls.upload.length;
+    const registersBefore = h.ft.calls.register.length;
+    // Hold the NEXT attempts-carrying write — the re-sign append.
+    const ctl = holdAppendWrite(h);
+    const driving = h.engine.drive();
+    await waitFor(() => ctl.held);
+    // The re-sign itself went out BEFORE the decision — the scenario
+    // holds the append after that response, per the audit.
+    expect(h.ft.calls.sign.length).toBe(signsBefore + 1);
+    const finishing = h.engine.finishWithoutPhotos(0);
+    ctl.release!();
+    await driving.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // Zero NEW upload/register after the decision.
+    expect(h.ft.calls.upload).toHaveLength(uploadsBefore);
+    expect(h.ft.calls.register).toHaveLength(registersBefore);
+    // The re-sign attempt landed durable — and is terminally resolved
+    // with explicit evidence, blobs discarded AFTER the resolution.
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect((photo.attempts ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(photo.state).toBe('released');
+    expect(photo.lastError?.code).toBe('sin-fotos-abandoned');
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
+  });
+
+  it('register-dispatched write held: finish during it → zero register, journal/staging coherent', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Hold the write that publishes register-dispatched.
+    const realUpdate = h.journal.updateEntry;
+    let rdHeld = false;
+    let releaseRd: (() => void) | null = null;
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { state?: string }[] };
+      const isRd =
+        releaseRd == null &&
+        Array.isArray(patch.photos) &&
+        patch.photos.some((ph) => ph.state === 'register-dispatched');
+      if (isRd) {
+        rdHeld = true;
+        return new Promise((resolve, reject) => {
+          releaseRd = () => {
+            realUpdate(...args).then(resolve, reject);
+          };
+        });
+      }
+      return realUpdate(...args);
+    }) as typeof realUpdate;
+    const starting = h.engine.startMigration();
+    await waitFor(() => rdHeld);
+    // The upload already left BEFORE the decision (register-dispatched
+    // only follows it) — the audit scenario freezes the register.
+    expect(h.ft.calls.upload).toHaveLength(1);
+    const finishing = h.engine.finishWithoutPhotos(0);
+    releaseRd!(); // register-dispatched lands durable AFTER the decision
+    await starting.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // ZERO register — the continuation revalidated at the register
+    // handoff and vetoed.
+    expect(h.ft.calls.register).toHaveLength(0);
+    // Coherent resolution: the register-dispatched photo is terminally
+    // resolved in the journal BEFORE its blobs are discarded.
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('released');
+    expect(photo.lastError?.code).toBe('sin-fotos-abandoned');
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
+  });
+});
