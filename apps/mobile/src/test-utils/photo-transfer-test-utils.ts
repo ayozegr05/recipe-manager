@@ -41,8 +41,9 @@ export function memoryStaging() {
       stagedUri(blobKey: string): string {
         return `staging://${blobKey}`;
       },
-      async discard(blobKey: string): Promise<void> {
+      async discard(blobKey: string): Promise<boolean> {
         blobs.delete(blobKey);
+        return true;
       },
       async listStaged(): Promise<readonly string[]> {
         return [...blobs.keys()];

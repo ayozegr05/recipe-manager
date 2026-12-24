@@ -1286,3 +1286,218 @@ describe('P2 — restart-safe staging reconciliation after process death', () =>
     expect(h2.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
 });
+
+// ─── Owner isolation + sweep coordination (audit P1/P2) ─────────────
+
+const OWNER_B: RemoteOwner = { gen: 1, sid: 'sidB', userId: 'bbbbbbbbbbbbbbbbbbbbbbbb' };
+
+/** Same device, different owner — shared storage/backend/staging dir. */
+async function respawnAs(h: Harness, owner: RemoteOwner): Promise<Harness> {
+  const backend = h.backend;
+  const seam = ownerSeam(owner);
+  const api: RecipesApi = {
+    list: (b, o) => backend.list(b, o),
+    syncHead: (b, o) => backend.syncHead(b, o),
+    changes: (b, s, o) => backend.changes(b, s, o),
+    get: (b, id, o) => backend.get(b, id, o),
+    create: (b, body, o) => backend.create(b, body, o as CallOptions),
+    update: (b, id, body, o) => backend.update(b, id, body, o),
+    remove: (b, id, o) => backend.remove(b, id, o),
+  };
+  const journal = createMigrationJournal(h.storage, owner.userId);
+  const localStore = createLocalRecipeStore(h.storage);
+  const remoteStore = createRemoteRecipeStore({
+    api,
+    authedRequest: (run) => seam.authedRequest(run),
+    isOwner: seam.isOwner,
+    owner,
+    storage: h.storage,
+  });
+  const favorites = createFavoritesStore(h.storage);
+  const ms = h.ms; // the filesystem survives — shared device-wide directory
+  const ft = fakeTransfer(backend, ms);
+  const engine = createMigrationEngine({
+    journal,
+    localStore,
+    remoteStore,
+    favorites,
+    storage: h.storage,
+    isOwner: seam.isOwner,
+    photos: {
+      transfer: ft.transfer,
+      staging: ms.staging,
+      sha256: async (bytes) => sha256Hex(bytes),
+    },
+  });
+  await journal.hydrate();
+  await localStore.hydrate();
+  await remoteStore.hydrate();
+  return { ...h, seam, journal, localStore, remoteStore, favorites, engine, ft };
+}
+
+const ownerTagOf = (userId: string) => sha256Hex(bytesOf(userId)).slice(0, 32);
+
+describe('staging sweep — owner isolation, coordination and confirmed discard', () => {
+  it('cross-owner: A register-dispatched blobs survive B\u2019s sweep; A later reconciles to proof', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerUncertainTimes = 1; // commits server-side, response lost
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    const aKeys = [...h.ms.blobs.keys()];
+    expect(aKeys.length).toBeGreaterThan(0);
+
+    // Owner B on the SAME device — same storage, same shared staging
+    // directory. B's sweep enumerates A's blobs but must never discard
+    // them: the keys carry A's durable owner tag.
+    const hb = await respawnAs(h, OWNER_B);
+    await hb.engine.startMigration();
+    for (const key of aKeys) {
+      expect(h.ms.blobs.has(key)).toBe(true);
+    }
+    // Positive control: B's sweep DID run — drivePhotoPending only
+    // signs after the reconciliation passes. (B's register outcome is
+    // irrelevant here: the fake backend dedupes clientId device-wide,
+    // so B's create replays A's doc — the audit scope is the sweep.)
+    expect(hb.ft.calls.sign.length).toBeGreaterThan(0);
+
+    // Back as owner A (process restart): the register-dispatched
+    // reconcile finds the late landing, mints the proof and completes —
+    // exactly because the blobs B spared were still there.
+    const ha = await respawnAs(hb, OWNER);
+    await ha.engine.resumeMigration();
+    expect(photoOf(ha, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(entryOf(ha, 0).status).toBe('done');
+    const proofs = localFileOf(ha).migrationPhotoProofs ?? [];
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]!.ownerId).toBe(OWNER.userId);
+    // A's blobs are all gone once A's registration resolved. (B's own
+    // interrupted migration may legitimately retain its own blobs —
+    // they are journal-referenced in B's unresolved entry.)
+    for (const key of aKeys) {
+      expect(ha.ms.blobs.has(key)).toBe(false);
+    }
+    expect(ha.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+
+  it('coordination: an attempt published DURING listStaged() protects its enumerated blob', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    const orphanKey = `mgs${ownerTagOf(OWNER.userId)}orphanpublish`;
+    h.ms.blobs.set(orphanKey, bytesOf('orphan-bytes'));
+    h.ft.gates.holdUploads = true;
+    const realList = h.ms.staging.listStaged;
+    let published = false;
+    h.ms.staging.listStaged = async () => {
+      const keys = await realList();
+      if (!published) {
+        published = true;
+        // A concurrent continuation durably publishes an attempt for
+        // this enumerated blob MID-enumeration — the sweep's per-key
+        // re-confirmation must see it and spare the blob.
+        const runId = journalDoc(h).run!.id;
+        const entry = entryOf(h, 0);
+        const photos = (entry.photos ?? []).map((p) =>
+          p.photoId === `${a.recipe.id}-p1`
+            ? {
+                ...p,
+                attempts: [
+                  ...(p.attempts ?? []),
+                  {
+                    generation: 'gX',
+                    publicId: 'pubX',
+                    snapshotRef: orphanKey,
+                    uploadRef: orphanKey,
+                    localContentHash: 'lx',
+                    uploadContentHash: 'ux',
+                    at: 0,
+                  },
+                ],
+              }
+            : p,
+        );
+        await h.journal.updateEntry(runId, 0, { photos }, {});
+      }
+      return keys;
+    };
+    const starting = h.engine.startMigration();
+    await waitFor(() => h.ft.heldUploads.length === 1);
+    expect(published).toBe(true);
+    expect(h.ms.blobs.has(orphanKey)).toBe(true);
+    h.ft.heldUploads[0]!.finish('ok');
+    await starting;
+    expect(entryOf(h, 0).status).toBe('done');
+  });
+
+  it('listStaged() failure: zero discards, zero new attempts, frozen across drives until healed', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    const orphanKey = `mgs${ownerTagOf(OWNER.userId)}orphanenum`;
+    h.ms.blobs.set(orphanKey, bytesOf('orphan-bytes'));
+    const realList = h.ms.staging.listStaged;
+    let failEnumeration = true;
+    h.ms.staging.listStaged = async () => {
+      if (failEnumeration) throw new Error('enumeration broken');
+      return realList();
+    };
+    let discardCalls = 0;
+    const realDiscard = h.ms.staging.discard;
+    h.ms.staging.discard = async (k) => {
+      discardCalls += 1;
+      return realDiscard(k);
+    };
+    await h.engine.startMigration();
+    expect(h.ft.calls.sign).toHaveLength(0);
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(discardCalls).toBe(0);
+    expect(h.ms.blobs.has(orphanKey)).toBe(true);
+    // Repeated drives — still frozen, zero accumulation, zero transport.
+    await h.engine.drive();
+    await h.engine.drive();
+    expect(h.ft.calls.sign).toHaveLength(0);
+    expect(h.ms.blobs.size).toBe(1);
+    // Healed — the sweep discards the orphan and the migration completes.
+    failEnumeration = false;
+    await h.engine.drive();
+    await waitFor(() => entryOf(h, 0).status === 'done');
+    expect(h.ms.blobs.size).toBe(0);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(1);
+  });
+
+  it('unconfirmed discard: no new attempts while unresolved — no accumulation, no transport', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    const orphanKey = `mgs${ownerTagOf(OWNER.userId)}orphandiscard`;
+    h.ms.blobs.set(orphanKey, bytesOf('orphan-bytes'));
+    const realDiscard = h.ms.staging.discard;
+    let failDiscards = true;
+    h.ms.staging.discard = async (k) => {
+      if (failDiscards) return false; // outcome uncertain — blob may persist
+      return realDiscard(k);
+    };
+    await h.engine.startMigration();
+    expect(h.ft.calls.sign).toHaveLength(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(h.ms.blobs.size).toBe(1); // the orphan — nothing new staged
+    await h.engine.drive();
+    await h.engine.drive();
+    expect(h.ft.calls.sign).toHaveLength(0);
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(h.ms.blobs.size).toBe(1); // no accumulation while unresolved
+    expect(localFileOf(h).recipes).toHaveLength(1); // recipe intact
+    // Healed — orphan confirmed gone, migration completes, staging empty.
+    failDiscards = false;
+    await h.engine.drive();
+    await waitFor(() => entryOf(h, 0).status === 'done');
+    expect(h.ms.blobs.size).toBe(0);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(1);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+});

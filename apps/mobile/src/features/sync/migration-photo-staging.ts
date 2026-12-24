@@ -65,8 +65,14 @@ export interface MigrationPhotoStaging {
   readStaged(blobKey: string): Promise<Uint8Array | null>;
   /** The file URI the transport multipart handoff reads. */
   stagedUri(blobKey: string): string;
-  /** Best-effort removal once the attempt resolves — never throws. */
-  discard(blobKey: string): Promise<void>;
+  /**
+   * Removal once the attempt resolves — never throws. Resolves `true`
+   * only when the key is CONFIRMED absent (deleted or never written);
+   * `false` when the outcome is uncertain. The engine's orphan
+   * reconciler blocks new attempts while any discard stays
+   * unconfirmed, so a false here can never feed unbounded accumulation.
+   */
+  discard(blobKey: string): Promise<boolean>;
   /**
    * Enumerates every staged blob key — the restart-safe orphan
    * reconciliation input (§6). Throws when the directory cannot be
@@ -107,12 +113,15 @@ export function createMigrationPhotoStaging(): MigrationPhotoStaging {
     },
 
     async discard(blobKey) {
-      if (!isValidBlobKey(blobKey)) return;
+      // An invalid key was never written (stage rejects them) — absent.
+      if (!isValidBlobKey(blobKey)) return true;
       try {
         const file = stagingFile(blobKey);
         if (file.exists) file.delete();
+        return true;
       } catch {
-        // Best-effort — an orphaned staging blob is bounded noise.
+        // Deletion outcome uncertain — the blob may still exist.
+        return false;
       }
     },
 

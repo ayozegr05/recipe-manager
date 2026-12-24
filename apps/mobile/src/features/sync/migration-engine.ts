@@ -136,7 +136,16 @@ export interface MigrationPhotoDeps {
     stage(blobKey: string, bytes: Uint8Array): Promise<void>;
     readStaged(blobKey: string): Promise<Uint8Array | null>;
     stagedUri(blobKey: string): string;
-    discard(blobKey: string): Promise<void>;
+    /**
+     * Removes a staged blob. Resolves `true` only when the key is
+     * CONFIRMED absent (deleted, or never written); `false` when the
+     * outcome is uncertain — implementations must never throw. The
+     * orphan reconciler treats an unconfirmed discard as unresolved
+     * state: no new attempt may be created while it persists, so
+     * staging can never accumulate beyond what signed grants already
+     * wrote (§6 lifecycle).
+     */
+    discard(blobKey: string): Promise<boolean>;
     /**
      * Enumerates every staged blob key — the restart-safe orphan
      * reconciliation input (§6 lifecycle): after process death the
@@ -951,6 +960,57 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
   //    staging write is tied to a signed grant, so per photo the total
   //    is bounded by the attempt cap plus at most one held binding.
   type AttemptRecord = NonNullable<MigrationPhoto['attempts']>[number];
+
+  // ── Owner-isolated staging keys (§6 lifecycle) ────────────────────
+  // The staging directory is shared device-wide, so every blob key
+  // minted here embeds a durable owner tag — sha256(ownerId) truncated
+  // to 32 hex chars (128 bits: the same order of collision resistance
+  // the random key suffix already relies on). The orphan sweep only
+  // ever discards keys carrying THIS owner's tag: a sweep running for
+  // owner B structurally cannot touch owner A's staging whatever the
+  // journal state, across restarts and process death. Keys with any
+  // other shape (foreign, legacy, corrupt) are never discarded either.
+  function utf8Bytes(s: string): Uint8Array {
+    const out: number[] = [];
+    for (let i = 0; i < s.length; i += 1) {
+      let cp = s.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+          i += 1;
+        }
+      }
+      if (cp < 0x80) out.push(cp);
+      else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      else if (cp < 0x10000)
+        out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      else
+        out.push(
+          0xf0 | (cp >> 18),
+          0x80 | ((cp >> 12) & 0x3f),
+          0x80 | ((cp >> 6) & 0x3f),
+          0x80 | (cp & 0x3f),
+        );
+    }
+    return new Uint8Array(out);
+  }
+
+  let cachedOwnerTag: string | null = null;
+  /** sha256(ownerId) truncated — '' when the owner's identity is unknown. */
+  async function stagingOwnerTag(): Promise<string> {
+    if (cachedOwnerTag != null) return cachedOwnerTag;
+    const ownerId = journal.snapshot().doc?.ownerId;
+    if (ownerId == null || ownerId === '') return '';
+    cachedOwnerTag = (await photosDeps!.sha256(utf8Bytes(ownerId))).slice(0, 32);
+    return cachedOwnerTag;
+  }
+
+  function isOwnStagingKey(key: string, tag: string): boolean {
+    if (tag === '') return false;
+    return key.startsWith(`mgs${tag}`) || key.startsWith(`mgu${tag}`);
+  }
+
   const uncertainBindings = new Map<string, AttemptRecord>();
 
   function uncertainKey(runId: string, seq: number, photoId: string): string {
@@ -1030,7 +1090,14 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       );
       return null;
     }
-    const snapshotRef = `mgs${Crypto.randomUUID().replace(/-/g, '')}`;
+    // Owner-tagged keys — the durable isolation the orphan sweep
+    // relies on: foreign sweeps structurally cannot match them.
+    const ownerTag = await stagingOwnerTag();
+    if (ownerTag === '') {
+      await markPhotoError(run.id, entry.seq, photo.photoId, 'staging-failed');
+      return null;
+    }
+    const snapshotRef = `mgs${ownerTag}${Crypto.randomUUID().replace(/-/g, '')}`;
     try {
       await depsP.staging.stage(snapshotRef, originalBytes);
     } catch {
@@ -1053,7 +1120,7 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         return null;
       }
       uploadContentHash = await depsP.sha256(payload);
-      uploadRef = `mgu${Crypto.randomUUID().replace(/-/g, '')}`;
+      uploadRef = `mgu${ownerTag}${Crypto.randomUUID().replace(/-/g, '')}`;
       try {
         await depsP.staging.stage(uploadRef, payload);
       } catch {
@@ -1362,33 +1429,60 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
    */
   async function reconcileStagingBeforeAttempt(run: MigrationRun): Promise<boolean> {
     const depsP = photosDeps!;
-    const snap = journal.snapshot();
-    const readable =
-      snap.hydrated && !snap.quarantined && snap.doc != null && snap.doc.run?.id === run.id;
-    if (!readable) return false;
+    const readableDoc = () => {
+      const snap = journal.snapshot();
+      return snap.hydrated && !snap.quarantined && snap.doc != null && snap.doc.run?.id === run.id
+        ? snap.doc
+        : null;
+    };
+    if (readableDoc() == null) return false;
+    const tag = await stagingOwnerTag();
+    if (tag === '') return false; // owner identity unknown — nothing may be discarded nor created
     let keys: readonly string[];
     try {
       keys = await depsP.staging.listStaged();
     } catch {
       return false; // enumeration uncertain — neither discard nor accumulate
     }
-    const referenced = new Set<string>();
-    for (const e of snap.doc!.run!.entries) {
-      for (const p of e.photos ?? []) {
-        for (const a of p.attempts ?? []) {
-          referenced.add(a.snapshotRef);
-          referenced.add(a.uploadRef ?? a.snapshotRef);
+    let allDiscardsConfirmed = true;
+    for (const key of keys) {
+      // Owner isolation: foreign-owner keys are NEVER candidates, and
+      // neither is anything not provably minted by this owner — a sweep
+      // can only ever discard keys carrying this owner's durable tag.
+      if (!isOwnStagingKey(key, tag)) continue;
+      // Publication coordination: re-confirm against the FRESHEST
+      // journal state immediately before discarding. An attempt
+      // published during the enumeration await — or during an earlier
+      // discard — is visible in this read, and the discard below
+      // initiates in the same synchronous segment as the check (zero
+      // yields between them), so a blob can never vanish between its
+      // durable publication and this review.
+      const doc = readableDoc();
+      if (doc == null) return false; // integrity lost mid-sweep — stop; no attempt either
+      let referenced = false;
+      for (const e of doc!.run!.entries) {
+        for (const p of e.photos ?? []) {
+          for (const a of p.attempts ?? []) {
+            if (a.snapshotRef === key || (a.uploadRef ?? a.snapshotRef) === key) referenced = true;
+          }
         }
       }
+      if (!referenced) {
+        for (const b of uncertainBindings.values()) {
+          if (b.snapshotRef === key || (b.uploadRef ?? b.snapshotRef) === key) referenced = true;
+        }
+      }
+      if (referenced) continue;
+      const confirmed = await depsP.staging.discard(key).catch(() => false);
+      if (!confirmed) {
+        // Discard unconfirmed — the orphan MAY still exist. No new
+        // attempt while the staging state is unresolved: retries
+        // re-run this reconciliation on every later drive, so staging
+        // cannot accumulate beyond what signed grants already wrote.
+        allDiscardsConfirmed = false;
+      }
     }
-    for (const b of uncertainBindings.values()) {
-      referenced.add(b.snapshotRef);
-      referenced.add(b.uploadRef ?? b.snapshotRef);
-    }
-    for (const key of keys) {
-      if (!referenced.has(key)) await depsP.staging.discard(key).catch(() => {});
-    }
-    return true;
+    return allDiscardsConfirmed;
   }
 
   /** Fresh drive of a `pending` photo — prepare, sign, upload, register. */
