@@ -1555,14 +1555,15 @@ describe('staging sweep — owner isolation, coordination and confirmed discard'
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
   it('two instances, same owner: a stale instance’s sweep never discards a blob the live instance published', async () => {
-    // Instance A drives the migration until its first attempt is
-    // durable and the upload is held in flight — then parks forever.
+    // Instance A drives its first pass to completion — the photo
+    // stays pending after a clean sign refusal — and never acts again
+    // until the sweep under test. Its snapshot goes stale from there.
     const hA = await setup();
     const a = makePhotoRecipe('A', 1);
     await seed(hA, [a]);
-    hA.ft.gates.holdUploads = true;
-    const startingA = hA.engine.startMigration();
-    await waitFor(() => hA.ft.heldUploads.length === 1);
+    hA.ft.gates.signFailTimes = 1;
+    await hA.engine.startMigration();
+    expect(entryOf(hA, 0).status).toBe('photos');
     const photoId = `${a.recipe.id}-p1`;
 
     // An orphan blob appears — unreferenced in every snapshot A holds.
@@ -1628,9 +1629,54 @@ describe('staging sweep — owner isolation, coordination and confirmed discard'
     expect(proofs[0]!.publicId).toBe(grant.publicId);
     expect(hB.ms.blobs.size).toBe(0);
     expect(hB.ms.originals.has(a.files[0]!.fileName)).toBe(true);
-
-    // Parked instance A never revives — detach its held upload.
-    hA.ft.heldUploads[0]!.finish('uncertain');
-    await startingA.catch(() => {});
+  });
+  it('drive serialization: a second pass never sweeps nor prepares while the first sits between stage and publication', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.holdUploads = true;
+    // Hold the FIRST sign response — the blobs are already staged but
+    // the attempt is not yet published: the exact vulnerable window.
+    const realSign = h.ft.transfer.sign;
+    let signHeld = false;
+    let releaseSign: (() => void) | null = null;
+    h.ft.transfer.sign = (input) => {
+      if (!signHeld) {
+        signHeld = true;
+        const pending = realSign(input); // dispatched — only the RESPONSE is held
+        return new Promise((resolve, reject) => {
+          releaseSign = () => {
+            pending.then(resolve, reject);
+          };
+        });
+      }
+      return realSign(input);
+    };
+    const starting = h.engine.startMigration();
+    await waitFor(() => signHeld);
+    const x1 = [...h.ms.blobs.keys()][0]!;
+    expect(x1).toBeDefined();
+    // Second concurrent pass over the SAME engine/run — it must queue
+    // behind the first: no sweeping the unpublished blob, no
+    // concurrent preparation.
+    const driving2 = h.engine.drive();
+    for (let i = 0; i < 30; i += 1) await new Promise((r) => setImmediate(r));
+    expect(h.ms.blobs.has(x1)).toBe(true);
+    expect(h.ft.calls.sign).toHaveLength(1);
+    // Release sign — the first pass publishes the durable attempt and
+    // proceeds to completion.
+    releaseSign!();
+    await waitFor(() => h.ft.heldUploads.length === 1);
+    expect(h.ms.blobs.has(x1)).toBe(true);
+    h.ft.heldUploads[0]!.finish('ok');
+    await starting;
+    await driving2.catch(() => {});
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    const proofs = localFileOf(h).migrationPhotoProofs ?? [];
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]!.localContentHash).toBe(sha256Hex(a.files[0]!.bytes));
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
 });

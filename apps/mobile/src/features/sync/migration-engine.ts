@@ -1874,6 +1874,27 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     }
   }
 
+  /**
+   * ONE public pass at a time per engine (§6 lifecycle): a photo flow
+   * stages its blobs BEFORE sign() responds and publishes the attempt
+   * only afterwards — while that response is pending the blobs are not
+   * yet referenced by any durable or in-flight publication, so a
+   * concurrent second pass sweeping orphans could discard them and the
+   * late publication would reference nothing. Serializing the passes
+   * closes the window structurally: no sweep of this engine ever runs
+   * while another pass of this engine sits between stage and
+   * publication. The chain never dies on a failed pass, and no pass
+   * ever enqueues itself — the queue is entered only at the public
+   * surface (start/resume/finish/direct), so lock ordering stays flat
+   * and deadlock-free.
+   */
+  let driveQueue: Promise<unknown> = Promise.resolve();
+  function enqueueDrive(): Promise<void> {
+    const pass = driveQueue.then(() => drive());
+    driveQueue = pass.catch(() => {});
+    return pass;
+  }
+
   return {
     /**
      * "Sincronizar ahora" — THE explicit consent act (E4D.1). Reads the
@@ -1900,7 +1921,7 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         await journal.authorizeRun(run.id);
         return { status: 'started' as const, runId: run.id };
       });
-      if (result.status === 'started') await drive();
+      if (result.status === 'started') await enqueueDrive();
       return result;
     },
 
@@ -1915,7 +1936,7 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       const current = currentRun();
       if (current == null) throw new MigrationEngineError('no-run', 'no run to resume');
       await journal.authorizeRun(current.run.id);
-      await drive();
+      await enqueueDrive();
     },
 
     /** Explicit user abort — unfinished entries hold (§3). */
@@ -1964,11 +1985,11 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
           await discardPhotoBlobs(photo);
         }
       }
-      await drive();
+      await enqueueDrive();
     },
 
     /** Process the batch once — resume driving after external waits. */
-    drive,
+    drive: enqueueDrive,
 
     /** Truthful progress slice for the UI surface (E4D.48 input). */
     progress(): MigrationProgress {
