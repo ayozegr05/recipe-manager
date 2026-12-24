@@ -1041,14 +1041,20 @@ describe('P2 — durable attempt binding + staging lifecycle', () => {
     await h.engine.drive();
     expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
     expect(h.ms.blobs.size).toBe(blobsWhilePending);
-    // The explicit sin-fotos act ends every reconcile possibility —
-    // the blobs can no longer back anything and are discarded. The
-    // original recipe file is NEVER touched.
+    // The explicit sin-fotos act CANNOT claim a false outcome here:
+    // the uncertain register COMMITTED server-side (only the response
+    // was lost). The finish probes the actual landing, recognizes our
+    // exact attempt identity, mints the proof through the normal path
+    // and journals the TRUTH — finished-WITH-photos, never a false
+    // abandonment. Only then are the blobs discarded (their references
+    // inoperative). The original recipe file is NEVER touched.
     await h.engine.finishWithoutPhotos(0);
     expect(h.ms.blobs.size).toBe(0);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
     await waitFor(() => entryOf(h, 0).status === 'done');
-    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(0);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-with-photos');
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(1);
   });
 });
 
@@ -1964,6 +1970,134 @@ describe('P1 — sin-fotos intent during the attempt publication (upload/registe
     expect(photo.state).toBe('released');
     expect(photo.lastError?.code).toBe('sin-fotos-abandoned');
     expect(entryOf(h, 0).status).toBe('done');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
+  });
+});
+describe('P1 — honest finish for register-dispatched uncertainty (no false sin-fotos outcome)', () => {
+  it('register committed server-side, response lost, finish during the request → truth recognized, never false abandonment', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerUncertainTimes = 1; // commits server-side, response lost
+    // Hold the register RESPONSE — finish is invoked mid-request.
+    const realRegister = h.ft.transfer.register;
+    let registerHeld = false;
+    let releaseRegister: (() => void) | null = null;
+    h.ft.transfer.register = (input) => {
+      if (!registerHeld) {
+        registerHeld = true;
+        const pending = realRegister(input);
+        pending.catch(() => {}); // observed — no unhandled rejection while held
+        return new Promise((resolve, reject) => {
+          releaseRegister = () => pending.then(resolve, reject);
+        });
+      }
+      return realRegister(input);
+    };
+    const starting = h.engine.startMigration();
+    await waitFor(() => registerHeld);
+    // The blobs backing the in-flight register are intact — nothing
+    // may be discarded before the outcome is known.
+    expect(h.ms.blobs.size).toBeGreaterThan(0);
+    const finishing = h.engine.finishWithoutPhotos(0);
+    releaseRegister!();
+    await starting.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // The register DID dispatch before the decision — and it LANDED.
+    expect(h.ft.calls.register).toHaveLength(1);
+    // The journal reflects the REAL result: the photo is registered,
+    // the outcome is finished-WITH-photos — never the false claim.
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('registered');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-with-photos');
+    expect(entryOf(h, 0).lastObservedOutcome).not.toBe('finished-without-photos');
+    // The proof was minted through the normal byte-binding path —
+    // only possible because the blobs were retained until evidence.
+    const proofs = localFileOf(h).migrationPhotoProofs ?? [];
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]!.publicId).toBe(photo.publicId);
+    // Only after the truthful resolution are the blobs discarded.
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+
+  it('register outcome unresolvable → entry HELD: no released/done/outcome, blobs intact; resolves once evidence suffices', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerUncertainTimes = 1;
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    const blobsWhilePending = h.ms.blobs.size;
+    expect(blobsWhilePending).toBeGreaterThan(0);
+    // Probes fail — the landing can neither be confirmed nor ruled out.
+    h.ft.gates.getFailTimes = 10;
+    await h.engine.finishWithoutPhotos(0);
+    // HELD — honest non-resolution: entry still in photos, photo still
+    // register-dispatched, NO released, NO done, NO outcome, blobs intact.
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    expect(entryOf(h, 0).lastObservedOutcome ?? null).toBeNull();
+    expect(entryOf(h, 0).lastError?.code).toBe('sin-fotos-held-register-uncertain');
+    expect(h.ms.blobs.size).toBe(blobsWhilePending);
+    // Uncertainty continues — further probes still fail, still held.
+    await h.engine.finishWithoutPhotos(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(h.ms.blobs.size).toBe(blobsWhilePending);
+    // Evidence arrives — a repeated act probes successfully, recognizes
+    // the landing and resolves truthfully.
+    h.ft.gates.getFailTimes = 0;
+    await h.engine.finishWithoutPhotos(0);
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-with-photos');
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(1);
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+
+  it('control: intent before the register handoff still vetoes register and finishes without photos honestly', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Hold the register-dispatched write; the intent lands before the
+    // register handoff — the register is vetoed, NEVER dispatched.
+    const realUpdate = h.journal.updateEntry;
+    let rdHeld = false;
+    let releaseRd: (() => void) | null = null;
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { state?: string }[] };
+      const isRd =
+        releaseRd == null &&
+        Array.isArray(patch.photos) &&
+        patch.photos.some((ph) => ph.state === 'register-dispatched');
+      if (isRd) {
+        rdHeld = true;
+        return new Promise((resolve, reject) => {
+          releaseRd = () => {
+            realUpdate(...args).then(resolve, reject);
+          };
+        });
+      }
+      return realUpdate(...args);
+    }) as typeof realUpdate;
+    const starting = h.engine.startMigration();
+    await waitFor(() => rdHeld);
+    const finishing = h.engine.finishWithoutPhotos(0);
+    releaseRd!();
+    await starting.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // Register vetoed — never dispatched. The probes find nothing
+    // (truthfully — nothing was ever sent), so abandonment is honest.
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('released');
     expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
     expect(h.ms.blobs.size).toBe(0);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);

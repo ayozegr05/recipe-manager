@@ -2052,6 +2052,90 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         if (freshEntry.status !== 'photos') {
           throw new MigrationEngineError('invalid', 'entry is not awaiting its photos');
         }
+        // ── Evidence before resolution ────────────────────────────
+        // A register-dispatched photo may have its register ALREADY
+        // landed server-side (dispatched before the act, response
+        // lost): treating it as abandoned would journal a FALSE
+        // "without photos" outcome and discard blobs a durable
+        // reference still needs. Probe the ACTUAL landing first —
+        // the register of THIS instance is never in flight here (the
+        // serialized pass settled behind the queue), so a double
+        // probe-absent is sufficient evidence of not-landed; a probe
+        // hit with own attempt identity is proof of landing (mint
+        // the proof through the normal path — the blobs are still
+        // present); anything else is UNCERTAIN and holds the entry.
+        // Photos whose register is proven NOT landed by double
+        // probe-absent — abandonable honestly (keyed per photo).
+        const provenNotLanded = new Set<string>();
+        if (photosDeps != null) {
+          for (const photo of freshEntry.photos ?? []) {
+            if (photo.state !== 'register-dispatched' || freshEntry.serverId == null) continue;
+            let absentCount = 0;
+            for (let probe = 0; probe < 2; probe += 1) {
+              let recipe: { id: string; rev: number; photos: unknown };
+              try {
+                recipe = await photosDeps.transfer.getRecipe({
+                  recipeId: freshEntry.serverId,
+                  signal: photoSignalFor(runId),
+                });
+              } catch {
+                break; // probe uncertain — no evidence, the photo holds
+              }
+              const subdoc = photoSubdocPublicId(recipe.photos, photo.photoId);
+              if (subdoc == null) {
+                absentCount += 1;
+                continue; // absent — re-probe once before concluding
+              }
+              if ((photo.attempts ?? []).some((a) => a.publicId === subdoc)) {
+                // OUR late landing — recognize it through the normal
+                // proof-minting path (exact identity, byte binding).
+                await handlePhotoRegistered(runId, entrySeq, photo.photoId, subdoc, recipe);
+              }
+              break; // foreign subdoc or handled — probing ends either way
+            }
+            // Two consecutive probe-absents — with no in-flight
+            // register from this instance (the serialized pass settled
+            // behind the queue) — are sufficient evidence the register
+            // never landed: abandonment is the TRUTH for this photo.
+            if (absentCount >= 2) provenNotLanded.add(photo.photoId);
+          }
+        }
+        // Re-read — the recognition above may have journaled photos
+        // registered (and minted their proofs) just now.
+        const afterProbeRun = currentRun();
+        if (afterProbeRun == null || afterProbeRun.run.id !== runId) {
+          throw new MigrationEngineError('invalid', 'run superseded before the act completed');
+        }
+        const afterProbe = entryOf(afterProbeRun.run, entrySeq);
+        if (afterProbe == null) throw new MigrationEngineError('invalid', 'no such entry');
+        const photosNow = afterProbe.photos ?? [];
+        // Any STILL register-dispatched photo means the landing could
+        // neither be confirmed nor ruled out — the honest resolution
+        // is a HOLD: no released, no done, no finished-without-photos,
+        // no blob discard. The entry stays in photos with durable
+        // evidence for the caller/UI; later probes (drive reconcile or
+        // a repeated act) resolve it once evidence suffices.
+        if (
+          photosNow.some(
+            (pp) => pp.state === 'register-dispatched' && !provenNotLanded.has(pp.photoId),
+          )
+        ) {
+          await journal
+            .updateEntry(
+              runId,
+              entrySeq,
+              {
+                lastError: {
+                  code: 'sin-fotos-held-register-uncertain',
+                  at: photosDeps?.now?.() ?? Date.now(),
+                },
+              },
+              {},
+            )
+            .catch(() => {});
+          await drive();
+          return;
+        }
         // Explicit terminal resolution of every non-terminal photo in
         // the SAME durable write as the entry transition: the attempt
         // blob references become inoperative historical evidence IN
@@ -2062,11 +2146,11 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         // (explicit user act) and lastError carries the per-photo
         // evidence. Registered photos keep their state — their proofs
         // were minted before the registered write landed.
-        const photosResolved = (freshEntry.photos ?? []).map((p) =>
-          p.state === 'registered' || p.state === 'released'
-            ? p
+        const photosResolved = photosNow.map((pp) =>
+          pp.state === 'registered' || pp.state === 'released'
+            ? pp
             : {
-                ...p,
+                ...pp,
                 state: 'released' as const,
                 lastError: {
                   code: 'sin-fotos-abandoned',
@@ -2074,24 +2158,35 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
                 },
               },
         );
+        // The outcome must tell the TRUTH about the remote copy:
+        // 'finished-without-photos' only when NO photo is registered
+        // server-side; when evidence proved landings the outcome
+        // reflects them — never a false abandonment claim.
+        const anyRegistered = photosNow.some((pp) => pp.state === 'registered');
+        const allRegistered =
+          photosNow.length > 0 && photosNow.every((pp) => pp.state === 'registered');
+        const outcome = !anyRegistered
+          ? 'finished-without-photos'
+          : allRegistered
+            ? 'finished-with-photos'
+            : 'finished-partial-photos';
         await journal.updateEntry(
           runId,
           entrySeq,
           {
             status: 'cleanup',
-            lastObservedOutcome: 'finished-without-photos',
+            lastObservedOutcome: outcome,
             photos: photosResolved,
           },
           { requireLiveRun: true, requireAuthz: true },
         );
-        // The photo transfer is abandoned by explicit act and the
-        // abandonment is durably persisted above — no reference can
+        // The resolution is durably persisted above — no reference can
         // ever become operative again (a cleanup entry never drives
         // photos), so the staging blobs can no longer back anything:
         // discard them. The original recipe files are NEVER touched
         // (§7.2).
         if (photosDeps != null) {
-          for (const photo of freshEntry.photos ?? []) {
+          for (const photo of photosNow) {
             await discardPhotoBlobs(photo);
           }
         }
