@@ -1451,19 +1451,20 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       // can only ever discard keys carrying this owner's durable tag.
       if (!isOwnStagingKey(key, tag)) continue;
       // Publication coordination: the final check AND the discard run
-      // INSIDE the journal's write-serialization lane. A mutation
-      // holds the lane until its setItem settles, so once the sweep
-      // acquires it, every publication already queued or dispatched
-      // has fully settled — the snapshot read here is COMPLETE with
-      // respect to all in-flight writes, not merely fresh. A plain
-      // snapshot read outside the lane could miss a publication whose
-      // setItem is still unsettled, discard its blob, and let the late
-      // write land a durable reference to nothing. The lane is not
-      // reentrant: the critical section only reads memory and touches
-      // staging — never a journal mutation.
-      const outcome = await journal.runSerialized(async () => {
-        const doc = readableDoc();
-        if (doc == null) return 'unreadable' as const;
+      // INSIDE the journal's write-serialization lane, consuming the
+      // lane's FRESH validated storage read — never this instance's
+      // in-memory snapshot. That covers both in-flight writes of this
+      // instance (the lane is held until settle) AND publications
+      // already landed by another live instance of the same owner: a
+      // stale instance reading its own old snapshot can never discard
+      // a blob another instance durably published. Claim lost, run
+      // mismatch or unreadable/unconfirmable state fail closed — zero
+      // discards, zero new attempts. The lane is not reentrant: the
+      // critical section never calls a journal mutation.
+      const outcome = await journal.runSerialized(async ({ doc, holdsClaim }) => {
+        if (!holdsClaim || doc == null || doc.run?.id !== run.id) {
+          return 'unreadable' as const;
+        }
         let referenced = false;
         for (const e of doc!.run!.entries) {
           for (const p of e.photos ?? []) {

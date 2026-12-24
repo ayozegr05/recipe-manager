@@ -1554,4 +1554,83 @@ describe('staging sweep — owner isolation, coordination and confirmed discard'
     expect(h.ms.blobs.size).toBe(0);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
+  it('two instances, same owner: a stale instance’s sweep never discards a blob the live instance published', async () => {
+    // Instance A drives the migration until its first attempt is
+    // durable and the upload is held in flight — then parks forever.
+    const hA = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(hA, [a]);
+    hA.ft.gates.holdUploads = true;
+    const startingA = hA.engine.startMigration();
+    await waitFor(() => hA.ft.heldUploads.length === 1);
+    const photoId = `${a.recipe.id}-p1`;
+
+    // An orphan blob appears — unreferenced in every snapshot A holds.
+    // Its bytes ARE the photo bytes so a legitimate proof can later
+    // demonstrate provenance from it.
+    const orphanKey = `mgs${ownerTagOf(OWNER.userId)}orphanstale`;
+    hA.ms.blobs.set(orphanKey, a.files[0]!.bytes);
+
+    // Instance B of the SAME owner on the same device (the restart
+    // that never fully died): hydrating claims the journal partition —
+    // A is now the stale generation, but does not know it.
+    const hB = await respawnAs(hA, OWNER);
+    const entryB = entryOf(hB, 0);
+    const serverId = entryB.serverId!;
+
+    // The landing the published attempt represents: a real grant, the
+    // bytes at the provider, the subdoc committed server-side.
+    const grant = hB.backend.signPhotoGrant(serverId, photoId);
+    hB.backend.providerAssets.set(grant.publicId, a.files[0]!.bytes);
+    const serverDoc = hB.backend.docs.get(serverId)!;
+    hB.backend.registerPhoto(serverId, {
+      photoId,
+      publicId: grant.publicId,
+      baseRev: serverDoc.rev,
+    });
+
+    // B durably publishes the attempt binding the orphan blob — photo
+    // register-dispatched — through its own journal write path.
+    const injected = {
+      generation: grant.generation,
+      publicId: grant.publicId,
+      snapshotRef: orphanKey,
+      uploadRef: orphanKey,
+      localContentHash: sha256Hex(a.files[0]!.bytes),
+      uploadContentHash: sha256Hex(a.files[0]!.bytes),
+      at: 0,
+    };
+    const photosB = (entryB.photos ?? []).map((p) =>
+      p.photoId === photoId
+        ? {
+            ...p,
+            state: 'register-dispatched' as const,
+            attempts: [...(p.attempts ?? []), injected],
+          }
+        : p,
+    );
+    await hB.journal.updateEntry(journalDoc(hB).run!.id, 0, { photos: photosB }, {});
+
+    // NOW the stale instance A runs a sweep: its in-memory snapshot
+    // predates B's publication. The lane coordination must validate
+    // the claim / fresh doc — never trust the stale memory.
+    await hA.engine.drive();
+    expect(hA.ms.blobs.has(orphanKey)).toBe(true);
+
+    // B completes: the reconcile finds the late landing, provenance is
+    // demonstrable exactly because the blob survived, proof is minted,
+    // cleanup proceeds.
+    await hB.engine.resumeMigration();
+    await waitFor(() => entryOf(hB, 0).status === 'done', 400);
+    expect(photoOf(hB, 0, photoId).state).toBe('registered');
+    const proofs = localFileOf(hB).migrationPhotoProofs ?? [];
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]!.publicId).toBe(grant.publicId);
+    expect(hB.ms.blobs.size).toBe(0);
+    expect(hB.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+
+    // Parked instance A never revives — detach its held upload.
+    hA.ft.heldUploads[0]!.finish('uncertain');
+    await startingA.catch(() => {});
+  });
 });
