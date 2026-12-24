@@ -1450,31 +1450,40 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       // neither is anything not provably minted by this owner — a sweep
       // can only ever discard keys carrying this owner's durable tag.
       if (!isOwnStagingKey(key, tag)) continue;
-      // Publication coordination: re-confirm against the FRESHEST
-      // journal state immediately before discarding. An attempt
-      // published during the enumeration await — or during an earlier
-      // discard — is visible in this read, and the discard below
-      // initiates in the same synchronous segment as the check (zero
-      // yields between them), so a blob can never vanish between its
-      // durable publication and this review.
-      const doc = readableDoc();
-      if (doc == null) return false; // integrity lost mid-sweep — stop; no attempt either
-      let referenced = false;
-      for (const e of doc!.run!.entries) {
-        for (const p of e.photos ?? []) {
-          for (const a of p.attempts ?? []) {
-            if (a.snapshotRef === key || (a.uploadRef ?? a.snapshotRef) === key) referenced = true;
+      // Publication coordination: the final check AND the discard run
+      // INSIDE the journal's write-serialization lane. A mutation
+      // holds the lane until its setItem settles, so once the sweep
+      // acquires it, every publication already queued or dispatched
+      // has fully settled — the snapshot read here is COMPLETE with
+      // respect to all in-flight writes, not merely fresh. A plain
+      // snapshot read outside the lane could miss a publication whose
+      // setItem is still unsettled, discard its blob, and let the late
+      // write land a durable reference to nothing. The lane is not
+      // reentrant: the critical section only reads memory and touches
+      // staging — never a journal mutation.
+      const outcome = await journal.runSerialized(async () => {
+        const doc = readableDoc();
+        if (doc == null) return 'unreadable' as const;
+        let referenced = false;
+        for (const e of doc!.run!.entries) {
+          for (const p of e.photos ?? []) {
+            for (const a of p.attempts ?? []) {
+              if (a.snapshotRef === key || (a.uploadRef ?? a.snapshotRef) === key)
+                referenced = true;
+            }
           }
         }
-      }
-      if (!referenced) {
-        for (const b of uncertainBindings.values()) {
-          if (b.snapshotRef === key || (b.uploadRef ?? b.snapshotRef) === key) referenced = true;
+        if (!referenced) {
+          for (const b of uncertainBindings.values()) {
+            if (b.snapshotRef === key || (b.uploadRef ?? b.snapshotRef) === key) referenced = true;
+          }
         }
-      }
-      if (referenced) continue;
-      const confirmed = await depsP.staging.discard(key).catch(() => false);
-      if (!confirmed) {
+        if (referenced) return 'referenced' as const;
+        const confirmed = await depsP.staging.discard(key).catch(() => false);
+        return confirmed ? ('discarded' as const) : ('unconfirmed' as const);
+      });
+      if (outcome === 'unreadable') return false; // integrity lost mid-sweep — no attempt either
+      if (outcome === 'unconfirmed') {
         // Discard unconfirmed — the orphan MAY still exist. No new
         // attempt while the staging state is unresolved: retries
         // re-run this reconciliation on every later drive, so staging

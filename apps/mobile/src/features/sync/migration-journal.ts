@@ -1082,6 +1082,23 @@ export function createMigrationJournal(
     },
 
     /**
+     * Run `fn` inside the journal's write-serialization lane — the
+     * SAME partition lock every mutation passes through. Because a
+     * mutation holds the lane until its `setItem` settles, acquiring
+     * the lane means every publication already queued or dispatched
+     * has fully settled and is reflected in the in-memory doc: a
+     * snapshot read inside `fn` is not merely fresh, it is COMPLETE
+     * with respect to all in-flight writes. This is the coordination
+     * primitive for decisions whose check-and-act must not race a
+     * publication (the migration staging sweep, §6 lifecycle). `fn`
+     * must never call back into journal mutations — the lane is not
+     * reentrant.
+     */
+    async runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+      return withPartitionLock(journalKey, fn);
+    },
+
+    /**
      * Invalidate this generation (logout/supersession): the in-memory
      * authorization handle dies IMMEDIATELY and all later mutations
      * refuse — nothing this instance can do revives the grant.

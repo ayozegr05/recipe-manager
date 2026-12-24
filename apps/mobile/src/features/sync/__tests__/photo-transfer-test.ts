@@ -1500,4 +1500,58 @@ describe('staging sweep — owner isolation, coordination and confirmed discard'
     expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(1);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
+  it('in-flight publication: a setItem held mid-flight publishing the attempt protects its blob from the sweep', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.holdUploads = true;
+    // Hold the journal write that publishes the photo attempt — the
+    // first payload carrying a staging key — with its setItem already
+    // dispatched but unsettled inside the write lane.
+    let writeIsHeld = false;
+    let releaseWrite: (() => void) | null = null;
+    const realSetItem = h.storage.setItem;
+    h.storage.setItem = (key: string, value: string) => {
+      if (key === migrationJournalKey(OWNER.userId) && value.includes('mgs') && !writeIsHeld) {
+        writeIsHeld = true;
+        return new Promise<void>((resolve) => {
+          releaseWrite = () => {
+            realSetItem(key, value).then(resolve, resolve);
+          };
+        });
+      }
+      return realSetItem(key, value);
+    };
+    const starting = h.engine.startMigration();
+    await waitFor(() => writeIsHeld);
+    // Exactly one staged blob exists — the attempt's snapshot (no
+    // transcode in this configuration, uploadRef === snapshotRef).
+    const x1 = [...h.ms.blobs.keys()][0]!;
+    expect(x1).toBeDefined();
+    // A second concurrent drive reaches the sweep while the publication
+    // is still in flight. The lane coordination must serialize the
+    // check+discard BEHIND the unsettled write — never ahead of it.
+    h.ft.gates.signFailTimes = 1; // drive 1 already signed — keeps the second pass noiseless
+    const driving2 = h.engine.drive();
+    for (let i = 0; i < 30; i += 1) await new Promise((r) => setImmediate(r));
+    // Release the publication — the append lands durable, then the
+    // sweep's serialized review sees the reference.
+    releaseWrite!();
+    await waitFor(() => h.ft.heldUploads.length === 1);
+    // The blob survived the sweep — it backs the durable attempt whose
+    // upload is now in flight.
+    expect(h.ms.blobs.has(x1)).toBe(true);
+    h.ft.heldUploads[0]!.finish('ok');
+    await starting;
+    await driving2.catch(() => {});
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // The published attempt completed its register+proof — exactly
+    // because its blob was still there when provenance was demonstrated.
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    const proofs = localFileOf(h).migrationPhotoProofs ?? [];
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]!.localContentHash).toBe(sha256Hex(a.files[0]!.bytes));
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
 });
