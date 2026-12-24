@@ -61,12 +61,17 @@ export function fakeTransfer(backend: FakeRecipesBackend, ms: MemoryStaging) {
     uploadUncertainTimes: 0,
     registerUncertainTimes: 0,
     registerFailWith: null as null | 'network',
+    deferRegisterCommitTimes: 0,
     signFailTimes: 0,
     getFailTimes: 0,
     /** Test hook — when set, the upload fake tampers the staged blob
      *  AFTER reading its bytes (a concurrent-writer interleaving). */
     tamperPayloadAfterRead: false,
   };
+  /** Server-still-processing simulation: the client gets a timeout
+   *  NOW, but the commit only lands when the test releases it — the
+   *  late-landing race the probes cannot rule out. */
+  const deferredRegisterCommits: (() => void)[] = [];
   const heldUploads: {
     input: { fields: Record<string, string> };
     finish: (mode: 'ok' | 'uncertain') => void;
@@ -164,6 +169,19 @@ export function fakeTransfer(backend: FakeRecipesBackend, ms: MemoryStaging) {
       if (gates.registerFailWith === 'network') {
         throw new ApiNetworkError(); // nothing proven either way
       }
+      if (gates.deferRegisterCommitTimes > 0) {
+        gates.deferRegisterCommitTimes -= 1;
+        // The server is STILL PROCESSING: timeout for the client now,
+        // the commit lands only when the test flushes it.
+        deferredRegisterCommits.push(() => {
+          backend.registerPhoto(input.recipeId, {
+            photoId: input.photoId,
+            publicId: input.publicId,
+            baseRev: input.baseRev,
+          });
+        });
+        throw new ApiTimeoutError(5000);
+      }
       const result = backend.registerPhoto(input.recipeId, {
         photoId: input.photoId,
         publicId: input.publicId,
@@ -187,7 +205,7 @@ export function fakeTransfer(backend: FakeRecipesBackend, ms: MemoryStaging) {
       return out.recipe;
     },
   };
-  return { transfer, gates, heldUploads, calls };
+  return { transfer, gates, heldUploads, calls, deferredRegisterCommits };
 }
 export type FakeTransfer = ReturnType<typeof fakeTransfer>;
 

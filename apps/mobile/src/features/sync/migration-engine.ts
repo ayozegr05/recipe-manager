@@ -1303,7 +1303,14 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       return;
     }
     // ── register ──────────────────────────────────────────────────
-    if (!authorizeOp('photo-register', run.id, entry.seq)) return;
+    // The sin-fotos intent vetoes BEFORE the register-dispatched write
+    // too: with no dispatch ever following, that state would be a lie
+    // — the photo simply stays pending (truthfully never-dispatched).
+    if (
+      sinFotosIntents.has(sinFotosKey(run.id, entry.seq)) ||
+      !authorizeOp('photo-register', run.id, entry.seq)
+    )
+      return;
     // Persist BEFORE dispatch — strict guard: a veto means zero
     // dispatch and zero state change (nothing landed to evidence).
     const dispatched = await writePhotoState(
@@ -1335,8 +1342,33 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     if (
       sinFotosIntents.has(sinFotosKey(run.id, entry.seq)) ||
       !authorizeOp('photo-register', run.id, entry.seq)
-    )
+    ) {
+      if (sinFotosIntents.has(sinFotosKey(run.id, entry.seq))) {
+        // The register was NEVER dispatched for this attempt — proven
+        // in THIS runtime at the real handoff (the intent was already
+        // set when the continuation arrived here). Restore the truth
+        // durably: the register-dispatched write above is superseded
+        // by never-dispatched evidence a later finish can rely on.
+        // If THIS write cannot land the photo stays register-dispatched
+        // and the finish HOLDS — conservative, honest.
+        await writePhotoState(
+          run.id,
+          entry.seq,
+          photoId,
+          (p) => ({
+            ...p,
+            state: 'pending',
+            lastError: {
+              code: 'sin-fotos-register-never-dispatched',
+              at: depsP.now?.() ?? Date.now(),
+            },
+          }),
+          {},
+          { evidenceOnVeto: true },
+        );
+      }
       return;
+    }
     try {
       const res = await depsP.transfer.register({
         recipeId: freshEntry.serverId,
@@ -2064,40 +2096,32 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         // hit with own attempt identity is proof of landing (mint
         // the proof through the normal path — the blobs are still
         // present); anything else is UNCERTAIN and holds the entry.
-        // Photos whose register is proven NOT landed by double
-        // probe-absent — abandonable honestly (keyed per photo).
-        const provenNotLanded = new Set<string>();
+        // Positive recognition ONLY: a probe hit with own attempt
+        // identity recognizes the landing through the normal
+        // proof-minting path. An ABSENT probe is NOT terminality
+        // evidence — the server may still be processing the register
+        // and commit after any number of probes. Without a server-side
+        // signal proving the request can no longer land (none is
+        // probeable through this seam), the uncertainty is irreducible:
+        // the photo HOLDS.
         if (photosDeps != null) {
           for (const photo of freshEntry.photos ?? []) {
             if (photo.state !== 'register-dispatched' || freshEntry.serverId == null) continue;
-            let absentCount = 0;
-            for (let probe = 0; probe < 2; probe += 1) {
-              let recipe: { id: string; rev: number; photos: unknown };
-              try {
-                recipe = await photosDeps.transfer.getRecipe({
-                  recipeId: freshEntry.serverId,
-                  signal: photoSignalFor(runId),
-                });
-              } catch {
-                break; // probe uncertain — no evidence, the photo holds
-              }
-              const subdoc = photoSubdocPublicId(recipe.photos, photo.photoId);
-              if (subdoc == null) {
-                absentCount += 1;
-                continue; // absent — re-probe once before concluding
-              }
-              if ((photo.attempts ?? []).some((a) => a.publicId === subdoc)) {
-                // OUR late landing — recognize it through the normal
-                // proof-minting path (exact identity, byte binding).
-                await handlePhotoRegistered(runId, entrySeq, photo.photoId, subdoc, recipe);
-              }
-              break; // foreign subdoc or handled — probing ends either way
+            let recipe: { id: string; rev: number; photos: unknown };
+            try {
+              recipe = await photosDeps.transfer.getRecipe({
+                recipeId: freshEntry.serverId,
+                signal: photoSignalFor(runId),
+              });
+            } catch {
+              continue; // probe uncertain — no evidence, the photo holds
             }
-            // Two consecutive probe-absents — with no in-flight
-            // register from this instance (the serialized pass settled
-            // behind the queue) — are sufficient evidence the register
-            // never landed: abandonment is the TRUTH for this photo.
-            if (absentCount >= 2) provenNotLanded.add(photo.photoId);
+            const subdoc = photoSubdocPublicId(recipe.photos, photo.photoId);
+            if (subdoc != null && (photo.attempts ?? []).some((a) => a.publicId === subdoc)) {
+              // OUR late landing — recognize it through the normal
+              // proof-minting path (exact identity, byte binding).
+              await handlePhotoRegistered(runId, entrySeq, photo.photoId, subdoc, recipe);
+            }
           }
         }
         // Re-read — the recognition above may have journaled photos
@@ -2115,11 +2139,7 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         // no blob discard. The entry stays in photos with durable
         // evidence for the caller/UI; later probes (drive reconcile or
         // a repeated act) resolve it once evidence suffices.
-        if (
-          photosNow.some(
-            (pp) => pp.state === 'register-dispatched' && !provenNotLanded.has(pp.photoId),
-          )
-        ) {
+        if (photosNow.some((pp) => pp.state === 'register-dispatched')) {
           await journal
             .updateEntry(
               runId,

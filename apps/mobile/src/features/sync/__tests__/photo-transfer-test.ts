@@ -1782,7 +1782,11 @@ describe('P2 — sin-fotos veto BEFORE the sign handoff (nothing may leave after
     let releasePrep: (() => void) | null = null;
     const h = await setup({
       transcode: ({ snapshotRef }) => {
-        if (!armed) return Promise.resolve(bytesOf(`png-${snapshotRef}`));
+        // Hold exactly once — later preparations (e.g. the hold path's
+        // inline drive probing the reconcile again) pass through.
+        if (!armed || releasePrep != null) {
+          return Promise.resolve(bytesOf(`png-${snapshotRef}`));
+        }
         prepHeld = true;
         return new Promise<Uint8Array>((resolve) => {
           releasePrep = () => resolve(bytesOf('png-resign'));
@@ -1811,19 +1815,22 @@ describe('P2 — sin-fotos veto BEFORE the sign handoff (nothing may leave after
     releasePrep!();
     await driving.catch(() => {});
     await finishing;
-    await waitFor(() => entryOf(h, 0).status === 'done', 400);
     // ZERO new sign/upload/register after the decision.
     expect(h.ft.calls.sign).toHaveLength(signsBefore);
     expect(h.ft.calls.upload).toHaveLength(uploadsBefore);
     expect(h.ft.calls.register).toHaveLength(registersBefore);
     // No new durable attempt for the vetoed re-preparation.
     expect(photoOf(h, 0, `${a.recipe.id}-p1`).attempts ?? []).toHaveLength(attemptsBefore);
-    // Correct sin-fotos outcome; staging fully resolved (the original
-    // register-dispatched blobs discarded by the act, the vetoed
-    // preparation's by the veto); original intact; zero proofs.
-    expect(entryOf(h, 0).status).toBe('done');
-    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
-    expect(h.ms.blobs.size).toBe(0);
+    // HONEST HOLD: the first register WAS dispatched and its outcome is
+    // irreducibly uncertain (probe-absent proves nothing — the server
+    // may still be processing). No false finished-without-photos, no
+    // release, no discard — the entry waits in photos with durable
+    // evidence; the uncertain register's blobs are retained.
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    expect(entryOf(h, 0).lastObservedOutcome ?? null).toBeNull();
+    expect(entryOf(h, 0).lastError?.code).toBe('sin-fotos-held-register-uncertain');
+    expect(h.ms.blobs.size).toBeGreaterThan(0);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
     expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
   });
@@ -1908,19 +1915,20 @@ describe('P1 — sin-fotos intent during the attempt publication (upload/registe
     ctl.release!();
     await driving.catch(() => {});
     await finishing;
-    await waitFor(() => entryOf(h, 0).status === 'done', 400);
     // Zero NEW upload/register after the decision.
     expect(h.ft.calls.upload).toHaveLength(uploadsBefore);
     expect(h.ft.calls.register).toHaveLength(registersBefore);
-    // The re-sign attempt landed durable — and is terminally resolved
-    // with explicit evidence, blobs discarded AFTER the resolution.
+    // The re-sign attempt landed durable — but the FIRST register was
+    // dispatched with its outcome irreducibly uncertain: the photo
+    // stays register-dispatched in an honest HOLD — no released, no
+    // done, no outcome, no discard, durable evidence for the UI.
     const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
     expect((photo.attempts ?? []).length).toBeGreaterThanOrEqual(2);
-    expect(photo.state).toBe('released');
-    expect(photo.lastError?.code).toBe('sin-fotos-abandoned');
-    expect(entryOf(h, 0).status).toBe('done');
-    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
-    expect(h.ms.blobs.size).toBe(0);
+    expect(photo.state).toBe('register-dispatched');
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(entryOf(h, 0).lastObservedOutcome ?? null).toBeNull();
+    expect(entryOf(h, 0).lastError?.code).toBe('sin-fotos-held-register-uncertain');
+    expect(h.ms.blobs.size).toBeGreaterThan(0);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
     expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
   });
@@ -2098,6 +2106,98 @@ describe('P1 — honest finish for register-dispatched uncertainty (no false sin
     // (truthfully — nothing was ever sent), so abandonment is honest.
     expect(h.ft.calls.register).toHaveLength(0);
     expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('released');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
+  });
+});
+describe('P1 — probe-absent is NOT terminality evidence (irreducible register uncertainty holds)', () => {
+  it('server still processing: probes absent, then late commit — never false sin-fotos, never released, blobs kept while uncertain', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // The register request IS dispatched; the client gets a timeout
+    // while the fake server is STILL PROCESSING — the commit lands
+    // only when the test flushes it.
+    h.ft.gates.deferRegisterCommitTimes = 1;
+    await h.engine.startMigration();
+    expect(h.ft.calls.register).toHaveLength(1);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    const blobsWhileUncertain = h.ms.blobs.size;
+    expect(blobsWhileUncertain).toBeGreaterThan(0);
+    // The act — probes answer ABSENT (the server has not committed
+    // yet). Absence proves NOTHING: the entry must HOLD.
+    await h.engine.finishWithoutPhotos(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    expect(entryOf(h, 0).lastObservedOutcome ?? null).toBeNull();
+    expect(entryOf(h, 0).lastError?.code).toBe('sin-fotos-held-register-uncertain');
+    expect(h.ms.blobs.size).toBe(blobsWhileUncertain);
+    // Repeated acts with repeated absent probes — still held, never a
+    // false resolution, blobs still intact.
+    await h.engine.finishWithoutPhotos(0);
+    expect(entryOf(h, 0).status).toBe('photos');
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    expect(entryOf(h, 0).lastObservedOutcome ?? null).toBeNull();
+    expect(h.ms.blobs.size).toBe(blobsWhileUncertain);
+    // NOW the server commits the register — the late landing the
+    // absent probes could not rule out. A repeated act probes, finds
+    // OUR exact attempt identity and recognizes the TRUTH.
+    for (const commit of h.ft.deferredRegisterCommits.splice(0)) commit();
+    await h.engine.finishWithoutPhotos(0);
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect(photo.state).toBe('registered');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-with-photos');
+    expect(entryOf(h, 0).lastObservedOutcome).not.toBe('finished-without-photos');
+    expect(photo.state).not.toBe('released');
+    // The proof binds the exact bytes — possible only because the
+    // blobs were retained through the whole uncertain window.
+    expect(localFileOf(h).migrationPhotoProofs ?? []).toHaveLength(1);
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+
+  it('control — proven never-dispatched (veto at the register handoff) DOES finish without photos', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Hold the register-dispatched write; the intent lands before the
+    // register handoff — the register is vetoed and NEVER dispatched,
+    // which the runtime proves at the handoff itself.
+    const realUpdate = h.journal.updateEntry;
+    let rdHeld = false;
+    let releaseRd: (() => void) | null = null;
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { state?: string }[] };
+      const isRd =
+        releaseRd == null &&
+        Array.isArray(patch.photos) &&
+        patch.photos.some((ph) => ph.state === 'register-dispatched');
+      if (isRd) {
+        rdHeld = true;
+        return new Promise((resolve, reject) => {
+          releaseRd = () => {
+            realUpdate(...args).then(resolve, reject);
+          };
+        });
+      }
+      return realUpdate(...args);
+    }) as typeof realUpdate;
+    const starting = h.engine.startMigration();
+    await waitFor(() => rdHeld);
+    const finishing = h.engine.finishWithoutPhotos(0);
+    releaseRd!();
+    await starting.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // The register never left the device — abandoning is the TRUTH.
+    expect(h.ft.calls.register).toHaveLength(0);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('released');
+    expect(entryOf(h, 0).status).toBe('done');
     expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
     expect(h.ms.blobs.size).toBe(0);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
