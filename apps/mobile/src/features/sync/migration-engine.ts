@@ -1546,8 +1546,17 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       await markPhotoError(run.id, entry.seq, photo.photoId, 'sign-failed');
       return;
     }
-    // The sign is committed server-side — the attempt is journaled as
-    // evidence even if revocation lands right here (unguarded, run-bound).
+    // The sign is committed server-side — but an explicit sin-fotos
+    // act meanwhile vetoes EVERYTHING before publication: no durable
+    // attempt may reference blobs that act will discard, and no
+    // upload/register may follow the decision. Exactly like a vetoed
+    // sign, the unprepared grant can never back anything — discard.
+    if (sinFotosIntents.has(sinFotosKey(run.id, entry.seq))) {
+      await discardPrepBlobs(prep);
+      return;
+    }
+    // The attempt is journaled as evidence even if revocation lands
+    // right here (unguarded, run-bound).
     const attemptRecord: AttemptRecord = {
       generation: grant.generation,
       publicId: grant.publicId,
@@ -1674,6 +1683,12 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       await discardPrepBlobs(prep);
       if (isAbortError(e)) return;
       await markPhotoError(run.id, entry.seq, photo.photoId, 'sign-failed');
+      return;
+    }
+    // The explicit sin-fotos act vetoes the re-sign continuation
+    // identically — before any publication or transport.
+    if (sinFotosIntents.has(sinFotosKey(run.id, entry.seq))) {
+      await discardPrepBlobs(prep);
       return;
     }
     const attemptRecord2: AttemptRecord = {
@@ -1888,6 +1903,22 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
    * surface (start/resume/finish/direct), so lock ordering stays flat
    * and deadlock-free.
    */
+  /**
+   * Explicit "finalizar sin fotos" intent — recorded SYNCHRONOUSLY at
+   * invocation, exactly like the abort controller: the durable
+   * transition is serialized behind earlier passes and cannot possibly
+   * land in time, so in-flight photo continuations consult this
+   * in-memory intent and veto BEFORE publishing or dispatching
+   * anything. Run-scoped; never cleared — a stale intent can only ever
+   * hold a photo flow for an entry the user already abandoned (safe
+   * direction), and the serialized operation performs the authoritative
+   * fresh validation regardless.
+   */
+  const sinFotosIntents = new Set<string>();
+  function sinFotosKey(runId: string, seq: number): string {
+    return `${runId}/${seq}`;
+  }
+
   let driveQueue: Promise<unknown> = Promise.resolve();
   function enqueueDrive(): Promise<void> {
     const pass = driveQueue.then(() => drive());
@@ -1970,22 +2001,47 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       if (entry.status !== 'photos') {
         throw new MigrationEngineError('invalid', 'entry is not awaiting its photos');
       }
-      await journal.updateEntry(
-        current.run.id,
-        entrySeq,
-        { status: 'cleanup', lastObservedOutcome: 'finished-without-photos' },
-        { requireLiveRun: true, requireAuthz: true },
-      );
-      // The photo transfer is abandoned by explicit act — no further
-      // reconcile/register/proof can happen for this entry, so the
-      // staging blobs can no longer back anything: discard them. The
-      // original recipe files are NEVER touched (§7.2).
-      if (photosDeps != null) {
-        for (const photo of entry.photos ?? []) {
-          await discardPhotoBlobs(photo);
+      // The intent is recorded SYNCHRONOUSLY: an in-flight photo
+      // continuation (staged, sign pending, attempt unpublished) vetoes
+      // before publishing or dispatching — the durable transition below
+      // is serialized behind earlier passes and cannot land in time.
+      sinFotosIntents.add(sinFotosKey(current.run.id, entrySeq));
+      // The WHOLE operation — fresh validation, journal transition,
+      // blob resolution/discard and the subsequent driving — is one
+      // serialized pass: it can never interleave with a drive's
+      // stage-to-publication window and misidentify in-preparation
+      // blobs. The trailing drive runs INLINE inside this pass — an
+      // already-queued operation never re-enqueues itself.
+      const runId = current.run.id;
+      const op = driveQueue.then(async () => {
+        const fresh = currentRun();
+        if (fresh == null || fresh.run.id !== runId) {
+          throw new MigrationEngineError('invalid', 'run superseded before the act completed');
         }
-      }
-      await enqueueDrive();
+        const freshEntry = entryOf(fresh.run, entrySeq);
+        if (freshEntry == null) throw new MigrationEngineError('invalid', 'no such entry');
+        if (freshEntry.status !== 'photos') {
+          throw new MigrationEngineError('invalid', 'entry is not awaiting its photos');
+        }
+        await journal.updateEntry(
+          runId,
+          entrySeq,
+          { status: 'cleanup', lastObservedOutcome: 'finished-without-photos' },
+          { requireLiveRun: true, requireAuthz: true },
+        );
+        // The photo transfer is abandoned by explicit act — no further
+        // reconcile/register/proof can happen for this entry, so the
+        // staging blobs can no longer back anything: discard them. The
+        // original recipe files are NEVER touched (§7.2).
+        if (photosDeps != null) {
+          for (const photo of freshEntry.photos ?? []) {
+            await discardPhotoBlobs(photo);
+          }
+        }
+        await drive();
+      });
+      driveQueue = op.catch(() => {});
+      return op;
     },
 
     /** Process the batch once — resume driving after external waits. */

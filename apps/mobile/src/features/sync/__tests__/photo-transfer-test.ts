@@ -1679,4 +1679,51 @@ describe('staging sweep — owner isolation, coordination and confirmed discard'
     expect(h.ms.blobs.size).toBe(0);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
+  it('finishWithoutPhotos mid-sign: no upload/register after the decision, no dangling durable reference', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    // Hold the first sign RESPONSE — blobs staged, attempt unpublished.
+    const realSign = h.ft.transfer.sign;
+    let signHeld = false;
+    let releaseSign: (() => void) | null = null;
+    h.ft.transfer.sign = (input) => {
+      if (!signHeld) {
+        signHeld = true;
+        const pending = realSign(input); // dispatched — only the RESPONSE is held
+        return new Promise((resolve, reject) => {
+          releaseSign = () => {
+            pending.then(resolve, reject);
+          };
+        });
+      }
+      return realSign(input);
+    };
+    const starting = h.engine.startMigration();
+    await waitFor(() => signHeld);
+    const x1 = [...h.ms.blobs.keys()][0]!;
+    expect(x1).toBeDefined();
+    // The explicit sin-fotos act while the pass is still pending.
+    const finishing = h.engine.finishWithoutPhotos(0);
+    // NOW release sign — the continuation must veto before publishing.
+    releaseSign!();
+    await starting.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // Zero transport after the decision.
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    // The correct sin-fotos outcome — entry done, outcome recorded.
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
+    // No durable attempt references the discarded in-preparation blob.
+    const photo = photoOf(h, 0, `${a.recipe.id}-p1`);
+    expect((photo.attempts ?? []).some((att) => att.snapshotRef === x1)).toBe(false);
+    expect((photo.attempts ?? []).some((att) => (att.uploadRef ?? '') === x1)).toBe(false);
+    // Staging fully resolved, original intact, zero proofs.
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
+    expect(localFileOf(h).recipes).toHaveLength(0);
+  });
 });
