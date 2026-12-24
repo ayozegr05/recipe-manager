@@ -44,6 +44,9 @@ export function memoryStaging() {
       async discard(blobKey: string): Promise<void> {
         blobs.delete(blobKey);
       },
+      async listStaged(): Promise<readonly string[]> {
+        return [...blobs.keys()];
+      },
     } as MigrationPhotoDeps['staging'],
   };
 }

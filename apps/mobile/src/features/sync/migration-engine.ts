@@ -137,6 +137,15 @@ export interface MigrationPhotoDeps {
     readStaged(blobKey: string): Promise<Uint8Array | null>;
     stagedUri(blobKey: string): string;
     discard(blobKey: string): Promise<void>;
+    /**
+     * Enumerates every staged blob key — the restart-safe orphan
+     * reconciliation input (§6 lifecycle): after process death the
+     * journal is the only durable truth, and any key not referenced by
+     * a journaled attempt (nor held by a live uncertain binding) can
+     * never back a registration again. Never discarded while journal
+     * integrity is unknown.
+     */
+    listStaged(): Promise<readonly string[]>;
   };
   /** sha256 hex over exact bytes. */
   sha256(bytes: Uint8Array): Promise<string>;
@@ -1339,6 +1348,49 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     }
   }
 
+  /**
+   * Restart-safe staging reconciliation (§6 lifecycle) — runs BEFORE
+   * any new attempt may be created. The journal is the only durable
+   * truth that survives process death: every staged blob key not
+   * referenced by a journaled attempt of the run (nor held by a live
+   * uncertain binding) can never back a registration again — discard
+   * exactly those. When the journal's integrity is UNKNOWN (unreadable/
+   * quarantined) or the enumeration itself fails, NOTHING is discarded
+   * and NO new attempt is created: unproven state never authorizes
+   * loss, and unbounded accumulation is impossible because retries
+   * re-run this reconciliation before every single preparation.
+   */
+  async function reconcileStagingBeforeAttempt(run: MigrationRun): Promise<boolean> {
+    const depsP = photosDeps!;
+    const snap = journal.snapshot();
+    const readable =
+      snap.hydrated && !snap.quarantined && snap.doc != null && snap.doc.run?.id === run.id;
+    if (!readable) return false;
+    let keys: readonly string[];
+    try {
+      keys = await depsP.staging.listStaged();
+    } catch {
+      return false; // enumeration uncertain — neither discard nor accumulate
+    }
+    const referenced = new Set<string>();
+    for (const e of snap.doc!.run!.entries) {
+      for (const p of e.photos ?? []) {
+        for (const a of p.attempts ?? []) {
+          referenced.add(a.snapshotRef);
+          referenced.add(a.uploadRef ?? a.snapshotRef);
+        }
+      }
+    }
+    for (const b of uncertainBindings.values()) {
+      referenced.add(b.snapshotRef);
+      referenced.add(b.uploadRef ?? b.snapshotRef);
+    }
+    for (const key of keys) {
+      if (!referenced.has(key)) await depsP.staging.discard(key).catch(() => {});
+    }
+    return true;
+  }
+
   /** Fresh drive of a `pending` photo — prepare, sign, upload, register. */
   async function drivePhotoPending(
     run: MigrationRun,
@@ -1346,6 +1398,11 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     photo: MigrationPhoto,
   ): Promise<void> {
     const depsP = photosDeps!;
+    // Reconcile staging orphans against the durable journal BEFORE
+    // creating another attempt — the only restart-safe point: after
+    // process death an unresolved append uncertainty is settled here
+    // by exact durable truth, never by memory (§6 lifecycle).
+    if (!(await reconcileStagingBeforeAttempt(run))) return;
     if ((photo.attempts?.length ?? 0) >= MAX_PHOTO_ATTEMPTS) {
       await markPhotoError(run.id, entry.seq, photo.photoId, 'attempts-exhausted');
       return;
@@ -1483,6 +1540,11 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       return;
     }
     if (!authorizeOp('photo-sign', run.id, entry.seq)) return;
+    // The re-sign creates an attempt too — reconcile staging orphans
+    // against the durable journal first (§6 lifecycle). The pending
+    // register-dispatched attempt's own blobs are journal-referenced
+    // and always survive the sweep.
+    if (!(await reconcileStagingBeforeAttempt(run))) return;
     const prep = await prepareAttempt(run, entry, latest.photo);
     if (prep == null) return;
     // Revalidate at the REAL handoff: prepareAttempt is async byte-io

@@ -21,7 +21,7 @@ jest.mock('expo-crypto', () => {
 });
 
 import { FakeRecipesBackend, memoryStorage, ownerSeam } from '@/test-utils/fake-recipes-backend';
-import { createMigrationJournal } from '../migration-journal';
+import { createMigrationJournal, migrationJournalKey } from '../migration-journal';
 import type { MigrationEngine, MigrationPhotoDeps } from '../migration-engine';
 import { createMigrationEngine } from '../migration-engine';
 import type { LocalRecipe } from '../../recipes/data/local-recipe';
@@ -1151,5 +1151,138 @@ describe('P2 — uncertain append resolution by exact identity', () => {
     expect(entryOf(h, 0).status).toBe('done');
     expect(h.ms.blobs.size).toBe(0);
     expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+});
+
+describe('P2 — restart-safe staging reconciliation after process death', () => {
+  /** Shared setup: append fails + journal unreadable in-process, then death. */
+  async function setupUncertainAppend(opts: { writeLands: boolean }) {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    const realUpdate = h.journal.updateEntry;
+    let failed = false;
+    h.journal.updateEntry = (async (
+      ...args: Parameters<typeof realUpdate>
+    ): ReturnType<typeof realUpdate> => {
+      const patch = args[2] as { photos?: { attempts?: unknown[] }[] };
+      const isAppend =
+        !failed &&
+        Array.isArray(patch.photos) &&
+        patch.photos.some((p) => (p.attempts?.length ?? 0) > 0);
+      if (!isAppend) return realUpdate(...args);
+      failed = true;
+      if (opts.writeLands) {
+        await realUpdate(...args); // the write COMMITS…
+        throw new Error('write-outcome-lost'); // …but the caller never learns
+      }
+      throw new Error('storage-write-failed'); // never persisted
+    }) as typeof realUpdate;
+    const realSnapshot = h.journal.snapshot;
+    h.journal.snapshot = (() => {
+      const snap = realSnapshot.call(h.journal);
+      return failed ? { ...snap, quarantined: true } : snap;
+    }) as typeof realSnapshot;
+    await h.engine.startMigration();
+    // In-process hold: blobs present, zero upload, photo pending.
+    expect(h.ms.blobs.size).toBeGreaterThan(0);
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('pending');
+    return { h, a };
+  }
+
+  const journalKeyOf = () => migrationJournalKey(OWNER.userId);
+
+  it('process death mid-uncertainty, binding ABSENT: no attempts while unreadable; exact blobs discarded before the next attempt; staging empty at completion', async () => {
+    const { h, a } = await setupUncertainAppend({ writeLands: false });
+    const rawJournal = h.storage.map.get(journalKeyOf())!;
+    expect(h.ms.blobs.size).toBeGreaterThan(0);
+    // ── process death: every instance destroyed; the in-memory
+    //    uncertainBindings map dies with them. The journal on storage
+    //    is first UNREADABLE…
+    h.storage.map.set(journalKeyOf(), '{"corrupt":true');
+    const h2 = await restart(h);
+    expect(h2.journal.snapshot().doc == null || h2.journal.snapshot().quarantined).toBe(true);
+    await h2.engine.drive();
+    await h2.engine.drive();
+    // …while unreadable: zero new attempts, zero uploads, and NOTHING
+    // is discarded — integrity unknown never authorizes loss.
+    expect(h2.ft.calls.sign).toHaveLength(0);
+    expect(h2.ft.calls.upload).toHaveLength(0);
+    expect(h2.ms.blobs.size).toBeGreaterThan(0);
+    // …then recoverable: the healed journal proves the binding ABSENT
+    // (the write never landed) — exactly its blobs are discarded
+    // before the next attempt is created.
+    h.storage.map.set(journalKeyOf(), rawJournal);
+    const h3 = await restart(h2);
+    await h3.engine.resumeMigration();
+    await h3.engine.drive();
+    await waitFor(() => entryOf(h3, 0).status === 'done', 400);
+    expect(photoOf(h3, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(h3.ms.blobs.size).toBe(0); // orphans gone, registration discards the rest
+    expect(localFileOf(h3).migrationPhotoProofs).toHaveLength(1);
+    expect(h3.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+
+  it('process death mid-uncertainty, binding DURABLE: exact-identity blobs survive the sweep until registration discards them', async () => {
+    const { h, a } = await setupUncertainAppend({ writeLands: true });
+    const rawJournal = h.storage.map.get(journalKeyOf())!;
+    const keysBeforeDeath = [...h.ms.blobs.keys()];
+    expect(keysBeforeDeath.length).toBeGreaterThan(0);
+    // Death + unreadable journal — nothing moves, nothing is discarded.
+    h.storage.map.set(journalKeyOf(), '{"corrupt":true');
+    const h2 = await restart(h);
+    await h2.engine.drive();
+    expect(h2.ft.calls.sign).toHaveLength(0);
+    expect(h2.ms.blobs.size).toBe(keysBeforeDeath.length);
+    // Healed: the durable attempt IS in the journal — its blobs are
+    // referenced and survive the reconciliation sweep verbatim.
+    h.storage.map.set(journalKeyOf(), rawJournal);
+    const h3 = await restart(h2);
+    h3.ft.gates.holdUploads = true;
+    const resuming = h3.engine.resumeMigration();
+    await waitFor(() => h3.ft.heldUploads.length === 1);
+    // Mid-pipeline of the recovery attempt: the original blobs are
+    // still there — the sweep never touched them.
+    for (const key of keysBeforeDeath) {
+      expect(h3.ms.blobs.has(key)).toBe(true);
+    }
+    h3.ft.heldUploads[0]!.finish('ok');
+    await resuming.catch(() => {});
+    await h3.engine.drive();
+    await waitFor(() => entryOf(h3, 0).status === 'done', 400);
+    expect(photoOf(h3, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(h3.ms.blobs.size).toBe(0);
+    expect(localFileOf(h3).migrationPhotoProofs).toHaveLength(1);
+    expect(h3.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+  });
+
+  it('register-dispatched blobs survive the restart sweep — reconcile needs them until registration', async () => {
+    const h = await setup();
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerFailWith = 'network'; // nothing commits — subdoc absent
+    await h.engine.startMigration();
+    h.ft.gates.registerFailWith = null;
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    const keysBeforeDeath = [...h.ms.blobs.keys()];
+    expect(keysBeforeDeath.length).toBeGreaterThan(0);
+    // Process death + clean restart — the sweep runs inside the
+    // reconcile re-sign path: the pending register-dispatched blobs
+    // are journal-referenced and must survive verbatim.
+    const h2 = await restart(h);
+    h2.ft.gates.holdUploads = true;
+    const resuming = h2.engine.resumeMigration();
+    await waitFor(() => h2.ft.heldUploads.length === 1);
+    for (const key of keysBeforeDeath) {
+      expect(h2.ms.blobs.has(key)).toBe(true);
+    }
+    h2.ft.heldUploads[0]!.finish('ok');
+    await resuming.catch(() => {});
+    await h2.engine.drive();
+    await waitFor(() => entryOf(h2, 0).status === 'done', 400);
+    expect(photoOf(h2, 0, `${a.recipe.id}-p1`).state).toBe('registered');
+    expect(h2.ms.blobs.size).toBe(0);
+    expect(h2.ms.originals.has(a.files[0]!.fileName)).toBe(true);
   });
 });

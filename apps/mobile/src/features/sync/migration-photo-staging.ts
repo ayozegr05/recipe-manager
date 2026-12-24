@@ -67,6 +67,12 @@ export interface MigrationPhotoStaging {
   stagedUri(blobKey: string): string;
   /** Best-effort removal once the attempt resolves — never throws. */
   discard(blobKey: string): Promise<void>;
+  /**
+   * Enumerates every staged blob key — the restart-safe orphan
+   * reconciliation input (§6). Throws when the directory cannot be
+   * listed: an unknown staging state must never be treated as empty.
+   */
+  listStaged(): Promise<readonly string[]>;
 }
 
 export function createMigrationPhotoStaging(): MigrationPhotoStaging {
@@ -108,6 +114,15 @@ export function createMigrationPhotoStaging(): MigrationPhotoStaging {
       } catch {
         // Best-effort — an orphaned staging blob is bounded noise.
       }
+    },
+
+    async listStaged() {
+      const dir = stagingDirectory();
+      if (!dir.exists) return [];
+      return dir
+        .list()
+        .filter((entry) => entry instanceof File && isValidBlobKey(entry.name))
+        .map((entry) => entry.name);
     },
   };
 }
