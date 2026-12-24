@@ -1517,7 +1517,16 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
       await discardPrepBlobs(prep);
       return;
     }
-    if (!authorizeOp('photo-sign', run.id, entry.seq)) {
+    // The sin-fotos intent is checked at the REAL handoff too:
+    // prepareAttempt is async byte-io and the explicit act may land
+    // while it is still pending — in that case NO sign request may
+    // leave at all (a grant minted after the user's decision would be
+    // server-side evidence of an act they already revoked), and of
+    // course no upload/register either.
+    if (
+      sinFotosIntents.has(sinFotosKey(run.id, entry.seq)) ||
+      !authorizeOp('photo-sign', run.id, entry.seq)
+    ) {
       // Vetoed before any attempt references the blobs — they can
       // never back a registration; discard or every vetoed drive
       // would accumulate unbounded staging (§6 lifecycle).
@@ -1663,7 +1672,10 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     // Revalidate at the REAL handoff: prepareAttempt is async byte-io
     // and may span an abort — a not-yet-dispatched re-sign is vetoed
     // here, never sent with pre-preparation authorization (§6).
-    if (!authorizeOp('photo-sign', run.id, entry.seq)) {
+    if (
+      sinFotosIntents.has(sinFotosKey(run.id, entry.seq)) ||
+      !authorizeOp('photo-sign', run.id, entry.seq)
+    ) {
       await discardPrepBlobs(prep);
       return;
     }

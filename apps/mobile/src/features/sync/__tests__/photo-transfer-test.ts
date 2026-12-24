@@ -1727,3 +1727,98 @@ describe('staging sweep — owner isolation, coordination and confirmed discard'
     expect(localFileOf(h).recipes).toHaveLength(0);
   });
 });
+describe('P2 — sin-fotos veto BEFORE the sign handoff (nothing may leave after the decision)', () => {
+  it('first sign: finish invoked mid-preparation → zero sign requests dispatched, staging resolved', async () => {
+    // transcodeToPng runs INSIDE prepareAttempt after the snapshot is
+    // staged — holding it reproduces "finish invoked while prepare is
+    // still pending" deterministically.
+    let prepHeld = false;
+    let releasePrep: (() => void) | null = null;
+    const h = await setup({
+      transcode: () => {
+        prepHeld = true;
+        return new Promise<Uint8Array>((resolve) => {
+          releasePrep = () => resolve(bytesOf('png-payload'));
+        });
+      },
+    });
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    const starting = h.engine.startMigration();
+    await waitFor(() => prepHeld);
+    expect(h.ms.blobs.size).toBe(1); // the snapshot blob is staged already
+    // The explicit sin-fotos act while the preparation is still pending.
+    const finishing = h.engine.finishWithoutPhotos(0);
+    releasePrep!(); // the preparation completes AFTER the decision
+    await starting.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // ZERO sign requests — the handoff veto fired before anything left.
+    expect(h.ft.calls.sign).toHaveLength(0);
+    expect(h.ft.calls.upload).toHaveLength(0);
+    expect(h.ft.calls.register).toHaveLength(0);
+    // Zero durable attempts reference the vetoed preparation's blobs.
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).attempts ?? []).toHaveLength(0);
+    // Correct sin-fotos outcome; staging fully resolved; original intact.
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
+  });
+
+  it('re-sign: finish invoked mid-preparation during reconcile re-sign → zero NEW sign/upload/register', async () => {
+    // First flow: register fails with network (nothing commits server-
+    // side) — the photo ends register-dispatched and reconcile will
+    // re-sign. The transcode is pass-through until armed.
+    let armed = false;
+    let prepHeld = false;
+    let releasePrep: (() => void) | null = null;
+    const h = await setup({
+      transcode: ({ snapshotRef }) => {
+        if (!armed) return Promise.resolve(bytesOf(`png-${snapshotRef}`));
+        prepHeld = true;
+        return new Promise<Uint8Array>((resolve) => {
+          releasePrep = () => resolve(bytesOf('png-resign'));
+        });
+      },
+    });
+    const a = makePhotoRecipe('A', 1);
+    await seed(h, [a]);
+    h.ft.gates.registerFailWith = 'network';
+    await h.engine.startMigration();
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).state).toBe('register-dispatched');
+    h.ft.gates.registerFailWith = null;
+    // Freeze the counters — every request after this point is "new".
+    const signsBefore = h.ft.calls.sign.length;
+    const uploadsBefore = h.ft.calls.upload.length;
+    const registersBefore = h.ft.calls.register.length;
+    const attemptsBefore = (photoOf(h, 0, `${a.recipe.id}-p1`).attempts ?? []).length;
+    expect(signsBefore).toBe(1);
+    // The reconcile probe finds the subdoc absent → re-sign path —
+    // hold INSIDE its prepareAttempt.
+    armed = true;
+    const driving = h.engine.drive();
+    await waitFor(() => prepHeld);
+    // The explicit sin-fotos act while the re-sign preparation is pending.
+    const finishing = h.engine.finishWithoutPhotos(0);
+    releasePrep!();
+    await driving.catch(() => {});
+    await finishing;
+    await waitFor(() => entryOf(h, 0).status === 'done', 400);
+    // ZERO new sign/upload/register after the decision.
+    expect(h.ft.calls.sign).toHaveLength(signsBefore);
+    expect(h.ft.calls.upload).toHaveLength(uploadsBefore);
+    expect(h.ft.calls.register).toHaveLength(registersBefore);
+    // No new durable attempt for the vetoed re-preparation.
+    expect(photoOf(h, 0, `${a.recipe.id}-p1`).attempts ?? []).toHaveLength(attemptsBefore);
+    // Correct sin-fotos outcome; staging fully resolved (the original
+    // register-dispatched blobs discarded by the act, the vetoed
+    // preparation's by the veto); original intact; zero proofs.
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(entryOf(h, 0).lastObservedOutcome).toBe('finished-without-photos');
+    expect(h.ms.blobs.size).toBe(0);
+    expect(h.ms.originals.has(a.files[0]!.fileName)).toBe(true);
+    expect((localFileOf(h).migrationPhotoProofs ?? []).length).toBe(0);
+  });
+});
