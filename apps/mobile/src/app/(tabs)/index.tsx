@@ -10,6 +10,9 @@ import { RECIPE_CATEGORIES, type CategoryId } from '@/features/recipes/data/demo
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { filterRecipes } from '@/features/recipes/lib/filter';
 import { CategoryChips } from '@/features/recipes/components/CategoryChips';
+import { MigrationPromptCard } from '@/features/sync/components/MigrationPromptCard';
+import { MigrationProgressCard } from '@/features/sync/components/MigrationProgressCard';
+import { PendingCreatesBanner } from '@/features/sync/components/PendingCreatesBanner';
 import { RecipeGrid } from '@/features/recipes/components/RecipeGrid';
 
 function isCategoryId(value: unknown): value is CategoryId {
@@ -24,7 +27,7 @@ function isCategoryId(value: unknown): value is CategoryId {
 export default function RecipesScreen() {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const { recipes } = useRecipes();
+  const { recipes, migration } = useRecipes();
   const params = useLocalSearchParams<{ category?: string }>();
   const [query, setQuery] = useState('');
   const [categoryId, setCategoryId] = useState<CategoryId | undefined>();
@@ -67,6 +70,12 @@ export default function RecipesScreen() {
         onClear={() => setQuery('')}
         placeholder={t('common.search.placeholder')}
       />
+
+      <MigrationPromptCard migration={migration} />
+
+      <MigrationProgressCard migration={migration} />
+
+      <PendingCreatesBanner migration={migration} />
 
       <Card style={styles.importCta}>
         <View style={styles.importRow}>

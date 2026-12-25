@@ -4,9 +4,9 @@ import { Clock, Heart } from 'lucide-react-native';
 import type { SvgProps } from 'react-native-svg';
 import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, spacing } from '@/design-system/tokens';
-import { AppText, Card, IconButton } from '@/design-system/components';
+import { AppText, Badge, Card, IconButton } from '@/design-system/components';
 import { useI18n } from '@/i18n';
-import { recipeCoverSource, type Recipe } from '../data/local-recipe';
+import { isLocalRecipe, recipeCoverSource, type Recipe } from '../data/local-recipe';
 import { useFavorites } from '../lib/FavoritesProvider';
 import { RecipeImage } from './RecipeImage';
 
@@ -49,6 +49,11 @@ export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
         <AppText variant="label" numberOfLines={2} style={styles.title}>
           {recipe.title}
         </AppText>
+        {isLocalRecipe(recipe) && recipe.migrationReview === true ? (
+          <View style={styles.reviewBadge} testID="migration-review-badge">
+            <Badge label={t('migration.review.badge')} variant="accent" />
+          </View>
+        ) : null}
         <View style={styles.metaRow}>
           <View style={styles.meta}>
             <Clock size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={colors.textSecondary} />
@@ -80,6 +85,7 @@ const styles = StyleSheet.create({
   // visible gap shrinks without clipping or shrinking the hit area.
   body: { paddingHorizontal: spacing.md, paddingTop: spacing.sm, paddingBottom: 0 },
   title: { minHeight: spacing.huge },
+  reviewBadge: { alignSelf: 'flex-start', marginTop: spacing.xxs },
   metaRow: {
     flexDirection: 'row',
     alignItems: 'center',

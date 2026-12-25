@@ -415,6 +415,111 @@ export const en = {
     other: '%{count} items',
   },
 
+  // ── Migration (Phase 4D.7) ─────────────────────────────────────────
+  'migration.prompt.title': 'Sync my recipes',
+  'migration.prompt.body': {
+    one: 'You have %{count} recipe saved on this device. Sync it to your account so you never lose it?',
+    other:
+      'You have %{count} recipes saved on this device. Sync them to your account so you never lose them?',
+  },
+  'migration.prompt.syncNow': 'Sync now',
+  'migration.prompt.later': 'Decide later',
+  'migration.prompt.never': "Don't ask again",
+  'migration.prompt.neverConfirm.title': "Don't ask again?",
+  'migration.prompt.neverConfirm.body':
+    'Your recipes stay only on this device. You can re-enable this prompt anytime from Settings.',
+  'migration.prompt.neverConfirm.confirm': "Don't ask again",
+
+  'migration.progress.title': 'Recipe synchronization',
+  'migration.progress.count': '%{done} of %{total}',
+  'migration.progress.inProgress': 'Syncing your recipes…',
+  'migration.progress.paused': 'Paused — resume to continue',
+  'migration.progress.resumeNeeded': 'Synchronization paused',
+  'migration.progress.resumeNeededBody':
+    'The migration stopped (the app was closed or reloaded). Nothing is sent without your explicit action.',
+  'migration.progress.resume': 'Resume synchronization',
+  'migration.progress.abortPending': 'Cancelling…',
+  'migration.progress.aborted': 'Synchronization cancelled',
+  'migration.progress.abortedBody':
+    'Unfinished recipes are kept on this device. You can resume to finish them.',
+  'migration.progress.done': 'Synchronization complete',
+  'migration.progress.doneBody': {
+    one: '%{count} recipe synced to your account.',
+    other: '%{count} recipes synced to your account.',
+  },
+  'migration.progress.cancel': 'Cancel synchronization',
+  'migration.progress.cancelConfirm.title': 'Cancel synchronization?',
+  'migration.progress.cancelConfirm.body':
+    'Recipes already synced stay in your account. The rest stay on this device.',
+  'migration.progress.cancelConfirm.confirm': 'Cancel synchronization',
+
+  'migration.entry.held': 'Waiting',
+  'migration.entry.uncertain': 'Uncertain — verifying',
+  'migration.entry.photos': 'Syncing photos',
+  'migration.entry.photosHeld': 'Photos could not be confirmed',
+  'migration.entry.review': 'Needs review',
+  'migration.entry.conflicted': 'Conflicted',
+  'migration.entry.deferred': 'Deferred',
+  'migration.entry.done': 'Synced',
+  'migration.entry.untitled': 'Untitled recipe',
+  'migration.entry.reviewHint': 'You had a newer edit — the local copy was kept on this device.',
+  'migration.entry.conflictedHint': 'A different version already exists in your account.',
+  'migration.entry.deferredHint': 'Postponed — it was not synced in this run.',
+  'migration.entry.heldHint':
+    'The outcome could not be confirmed. It will resolve when synchronization resumes.',
+  'migration.entry.finishWithoutPhotos': 'Finish without photos',
+  'migration.entry.finishWithoutPhotosConfirm.title': 'Finish without photos?',
+  'migration.entry.finishWithoutPhotosConfirm.body':
+    'The recipe syncs without the photos that could not be confirmed. The photo files stay on this device.',
+  'migration.entry.finishWithoutPhotosConfirm.confirm': 'Finish without photos',
+
+  'migration.section.attention': 'Needs your attention',
+  'migration.actError': 'The action could not be completed. Try again.',
+
+  'migration.pendingCreates.title': {
+    one: '%{count} recipe waiting to sync',
+    other: '%{count} recipes waiting to sync',
+  },
+  'migration.pendingCreates.uncertain':
+    'The save outcome could not be confirmed — it resolves automatically when connection returns.',
+  'migration.pendingCreates.held': 'Waiting for synchronization to resume.',
+  'migration.pendingCreates.conflicted':
+    'A recipe with this content already exists in your account.',
+  'migration.pendingCreates.corrupt': 'The saved data could not be verified — it will not be sent.',
+  'migration.pendingCreates.discard': 'Discard',
+  'migration.pendingCreates.discardConfirm.title': 'Discard this pending recipe?',
+  'migration.pendingCreates.discardConfirm.body':
+    'This only removes the local copy. If the save already reached the server, it may appear in your account later.',
+  'migration.pendingCreates.discardConfirm.confirm': 'Discard',
+  'migration.pendingCreates.untitled': 'Untitled recipe',
+
+  'migration.settings.title': 'Recipe synchronization',
+  'migration.settings.status.none': 'No synchronization has run yet.',
+  'migration.settings.status.running': 'Synchronization in progress — %{done} of %{total}.',
+  'migration.settings.status.paused': 'Paused — resume to continue.',
+  'migration.settings.status.aborted': 'Cancelled — unfinished recipes are kept on this device.',
+  'migration.settings.status.done': 'Completed — %{done} of %{total} synced.',
+  'migration.settings.status.neverAsk': 'The sync prompt is disabled.',
+  'migration.settings.startNow': 'Sync now',
+  'migration.settings.resume': 'Resume synchronization',
+  'migration.settings.cancel': 'Cancel synchronization',
+  'migration.settings.reEnable': 'Re-enable sync prompt',
+  'migration.settings.reviewHint': {
+    one: '%{count} recipe needs review — a newer local edit was kept on this device.',
+    other: '%{count} recipes need review — newer local edits were kept on this device.',
+  },
+  'migration.settings.loading': 'Loading synchronization state…',
+  'migration.settings.error': 'The synchronization state could not be read.',
+
+  'migration.review.badge': 'Local copy kept',
+  'migration.review.detail':
+    'You edited this recipe while it was syncing — this newer local copy was kept.',
+
+  'recipeEditor.saveAsCopy': 'Save as copy',
+  'recipeEditor.saveConflict':
+    'This recipe changed since you started editing — your version could not replace it.',
+  'recipeEditor.saveConflictHint': 'You can save your edits as a new copy instead.',
+
   'dev.showcase.title': 'Design system showcase',
   'dev.showcase.open': 'Open component showcase',
   'dev.showcase.section.buttons': 'Buttons',

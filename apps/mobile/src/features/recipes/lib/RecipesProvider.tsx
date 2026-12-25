@@ -30,6 +30,10 @@ import {
   type RemoteRecipeStoreDeps,
 } from './remote-recipe-store';
 import type { RecipesApi } from './sync-client';
+import {
+  useMigrationController,
+  type MigrationSurface,
+} from '@/features/sync/use-migration-controller';
 import type { AuthStatus, OwnerContext, RequestOptions } from '@/features/auth/auth-controller';
 import { useAuthOptional } from '@/features/auth/AuthProvider';
 import { deletePhotoFile } from './recipe-photos';
@@ -109,6 +113,12 @@ interface RecipesContextValue {
    * and surface on the next pull. The caller warns the user of this.
    */
   discardPendingWrite(id: string): Promise<void>;
+  /**
+   * Migration surface (Phase 4D.7) — consent/progress/pending-creates
+   * derived from the real engine sharing this provider's remote store.
+   * `status:'unavailable'` for guests and non-remote stores.
+   */
+  migration: MigrationSurface;
 }
 
 const RecipesContext = createContext<RecipesContextValue | null>(null);
@@ -129,6 +139,12 @@ export interface RecipesProviderProps extends PropsWithChildren {
   storeFactory?: (owner: RemoteOwner | null) => RecipeStore;
   api?: RecipesApi;
   storage?: RemoteRecipeStoreDeps['storage'];
+  /** Test seam — migration photo deps (`null` disables photo transfer). */
+  migrationPhotoDeps?: Parameters<typeof useMigrationController>[0]['photoDeps'];
+  /** Test seam — migration engine factory override. */
+  migrationEngineFactory?: Parameters<typeof useMigrationController>[0]['engineFactory'];
+  /** Test seam — migration poll interval override (ms). */
+  migrationPollIntervalMs?: number;
 }
 
 export function RecipesProvider({
@@ -138,6 +154,9 @@ export function RecipesProvider({
   api,
   storage,
   storeFactory,
+  migrationPhotoDeps,
+  migrationEngineFactory,
+  migrationPollIntervalMs,
 }: RecipesProviderProps) {
   const contextAuth = useAuthOptional();
   const auth = injectedAuth !== undefined ? injectedAuth : contextAuth;
@@ -178,6 +197,17 @@ export function RecipesProvider({
       storage,
     });
   }, [injectedStore, storeFactory, ownerKey]);
+
+  const migration = useMigrationController({
+    ownerKey,
+    userId: ownerBinding?.userId ?? null,
+    auth: auth ?? null,
+    store,
+    storage,
+    ...(migrationPhotoDeps !== undefined ? { photoDeps: migrationPhotoDeps } : {}),
+    ...(migrationEngineFactory ? { engineFactory: migrationEngineFactory } : {}),
+    ...(migrationPollIntervalMs != null ? { pollIntervalMs: migrationPollIntervalMs } : {}),
+  });
 
   const storeRef = useRef(store);
   storeRef.current = store;
@@ -414,6 +444,7 @@ export function RecipesProvider({
       hasPendingWrite,
       retryPendingWrite,
       discardPendingWrite,
+      migration,
     }),
     [
       status,
@@ -426,6 +457,7 @@ export function RecipesProvider({
       hasPendingWrite,
       retryPendingWrite,
       discardPendingWrite,
+      migration,
     ],
   );
   return <RecipesContext.Provider value={value}>{children}</RecipesContext.Provider>;

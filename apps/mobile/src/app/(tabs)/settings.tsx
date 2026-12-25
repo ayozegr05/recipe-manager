@@ -9,6 +9,8 @@ import type { AppearancePreference } from '@/design-system/tokens';
 import { spacing } from '@/design-system/tokens';
 import { AppText, Card, Chip, Screen } from '@/design-system/components';
 import { AccountCard } from '@/features/settings/AccountCard';
+import { MigrationSettingsCard } from '@/features/sync/components/MigrationSettingsCard';
+import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { DevHealthCard } from '@/features/settings/DevHealthCard';
 
 const APPEARANCE_OPTIONS: { id: AppearancePreference; label: MessageKey }[] = [
@@ -33,6 +35,7 @@ const APP_VERSION = Constants.expoConfig?.version ?? '—';
 export default function SettingsScreen() {
   const { t, preference: language, setPreference: setLanguage } = useI18n();
   const { preference: appearance, setPreference: setAppearance } = useTheme();
+  const { migration } = useRecipes();
 
   return (
     <Screen scroll>
@@ -44,6 +47,11 @@ export default function SettingsScreen() {
         {t('settings.account.title')}
       </AppText>
       <AccountCard />
+
+      <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
+        {t('migration.settings.title')}
+      </AppText>
+      <MigrationSettingsCard migration={migration} />
 
       <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
         {t('common.appearance.title')}

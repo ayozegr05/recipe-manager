@@ -423,6 +423,114 @@ export const es: Messages = {
     other: '%{count} elementos',
   },
 
+  // ── Migration (Phase 4D.7) ─────────────────────────────────────────
+  'migration.prompt.title': 'Sincronizar mis recetas',
+  'migration.prompt.body': {
+    one: 'Tienes %{count} receta guardada en este dispositivo. ¿Quieres sincronizarla con tu cuenta para no perderla nunca?',
+    other:
+      'Tienes %{count} recetas guardadas en este dispositivo. ¿Quieres sincronizarlas con tu cuenta para no perderlas nunca?',
+  },
+  'migration.prompt.syncNow': 'Sincronizar ahora',
+  'migration.prompt.later': 'Decidir después',
+  'migration.prompt.never': 'No preguntar de nuevo',
+  'migration.prompt.neverConfirm.title': '¿No preguntar de nuevo?',
+  'migration.prompt.neverConfirm.body':
+    'Tus recetas se quedan solo en este dispositivo. Puedes reactivar este aviso cuando quieras desde Ajustes.',
+  'migration.prompt.neverConfirm.confirm': 'No preguntar de nuevo',
+
+  'migration.progress.title': 'Sincronización de recetas',
+  'migration.progress.count': '%{done} de %{total}',
+  'migration.progress.inProgress': 'Sincronizando tus recetas…',
+  'migration.progress.paused': 'En pausa — reanuda para continuar',
+  'migration.progress.resumeNeeded': 'Sincronización en pausa',
+  'migration.progress.resumeNeededBody':
+    'La migración se detuvo (la app se cerró o recargó). No se envía nada sin tu acción explícita.',
+  'migration.progress.resume': 'Reanudar sincronización',
+  'migration.progress.abortPending': 'Cancelando…',
+  'migration.progress.aborted': 'Sincronización cancelada',
+  'migration.progress.abortedBody':
+    'Las recetas sin terminar se conservan en este dispositivo. Puedes reanudar para completarlas.',
+  'migration.progress.done': 'Sincronización completada',
+  'migration.progress.doneBody': {
+    one: '%{count} receta sincronizada con tu cuenta.',
+    other: '%{count} recetas sincronizadas con tu cuenta.',
+  },
+  'migration.progress.cancel': 'Cancelar sincronización',
+  'migration.progress.cancelConfirm.title': '¿Cancelar la sincronización?',
+  'migration.progress.cancelConfirm.body':
+    'Las recetas ya sincronizadas permanecen en tu cuenta. El resto se quedan en este dispositivo.',
+  'migration.progress.cancelConfirm.confirm': 'Cancelar sincronización',
+
+  'migration.entry.held': 'En espera',
+  'migration.entry.uncertain': 'Incierta — verificando',
+  'migration.entry.photos': 'Sincronizando fotos',
+  'migration.entry.photosHeld': 'Las fotos no pudieron confirmarse',
+  'migration.entry.review': 'Necesita revisión',
+  'migration.entry.conflicted': 'En conflicto',
+  'migration.entry.deferred': 'Aplazada',
+  'migration.entry.done': 'Sincronizada',
+  'migration.entry.untitled': 'Receta sin título',
+  'migration.entry.reviewHint':
+    'Tenías una edición más reciente — se conservó la copia local en este dispositivo.',
+  'migration.entry.conflictedHint': 'Ya existe una versión diferente en tu cuenta.',
+  'migration.entry.deferredHint': 'Aplazada — no se sincronizó en esta ejecución.',
+  'migration.entry.heldHint':
+    'No se pudo confirmar el resultado. Se resolverá cuando la sincronización continúe.',
+  'migration.entry.finishWithoutPhotos': 'Finalizar sin fotos',
+  'migration.entry.finishWithoutPhotosConfirm.title': '¿Finalizar sin fotos?',
+  'migration.entry.finishWithoutPhotosConfirm.body':
+    'La receta se sincroniza sin las fotos que no pudieron confirmarse. Los archivos de foto permanecen en este dispositivo.',
+  'migration.entry.finishWithoutPhotosConfirm.confirm': 'Finalizar sin fotos',
+
+  'migration.section.attention': 'Necesita tu atención',
+  'migration.actError': 'No se pudo completar la acción. Inténtalo de nuevo.',
+
+  'migration.pendingCreates.title': {
+    one: '%{count} receta esperando sincronizarse',
+    other: '%{count} recetas esperando sincronizarse',
+  },
+  'migration.pendingCreates.uncertain':
+    'No se pudo confirmar el guardado — se resuelve automáticamente cuando vuelva la conexión.',
+  'migration.pendingCreates.held': 'Esperando a que la sincronización continúe.',
+  'migration.pendingCreates.conflicted': 'Ya existe una receta con este contenido en tu cuenta.',
+  'migration.pendingCreates.corrupt':
+    'Los datos guardados no pudieron verificarse — no se enviarán.',
+  'migration.pendingCreates.discard': 'Descartar',
+  'migration.pendingCreates.discardConfirm.title': '¿Descartar esta receta pendiente?',
+  'migration.pendingCreates.discardConfirm.body':
+    'Esto solo elimina la copia local. Si el guardado ya llegó al servidor, puede aparecer en tu cuenta más tarde.',
+  'migration.pendingCreates.discardConfirm.confirm': 'Descartar',
+  'migration.pendingCreates.untitled': 'Receta sin título',
+
+  'migration.settings.title': 'Sincronización de recetas',
+  'migration.settings.status.none': 'Aún no se ha ejecutado ninguna sincronización.',
+  'migration.settings.status.running': 'Sincronización en curso — %{done} de %{total}.',
+  'migration.settings.status.paused': 'En pausa — reanuda para continuar.',
+  'migration.settings.status.aborted':
+    'Cancelada — las recetas sin terminar se conservan en este dispositivo.',
+  'migration.settings.status.done': 'Completada — %{done} de %{total} sincronizadas.',
+  'migration.settings.status.neverAsk': 'El aviso de sincronización está desactivado.',
+  'migration.settings.startNow': 'Sincronizar ahora',
+  'migration.settings.resume': 'Reanudar sincronización',
+  'migration.settings.cancel': 'Cancelar sincronización',
+  'migration.settings.reEnable': 'Reactivar aviso de sincronización',
+  'migration.settings.reviewHint': {
+    one: '%{count} receta necesita revisión — se conservó una edición local más reciente en este dispositivo.',
+    other:
+      '%{count} recetas necesitan revisión — se conservaron ediciones locales más recientes en este dispositivo.',
+  },
+  'migration.settings.loading': 'Cargando el estado de sincronización…',
+  'migration.settings.error': 'No se pudo leer el estado de sincronización.',
+
+  'migration.review.badge': 'Copia local conservada',
+  'migration.review.detail':
+    'Editaste esta receta mientras se sincronizaba — se conservó esta copia local más reciente.',
+
+  'recipeEditor.saveAsCopy': 'Guardar como copia',
+  'recipeEditor.saveConflict':
+    'Esta receta cambió desde que empezaste a editar — tu versión no pudo reemplazarla.',
+  'recipeEditor.saveConflictHint': 'Puedes guardar tus cambios como una copia nueva.',
+
   'dev.showcase.title': 'Vitrina del sistema de diseño',
   'dev.showcase.open': 'Abrir vitrina de componentes',
   'dev.showcase.section.buttons': 'Botones',
