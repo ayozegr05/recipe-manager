@@ -951,14 +951,15 @@ describe('P2 — reactive guest-recipe count (no app restart)', () => {
     );
     await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
     await waitFor(() => expect(recipesCtx.migration.migratableCount).toBe(1));
-    // Corrupt the partition mid-session, then touch it through the store
-    // lane so the reactive re-count runs against unknown content.
+    // Corrupt the partition mid-session, then fire a REAL re-count
+    // trigger: every migration act re-counts in its finally path — the
+    // re-count now reads unknown (corrupt) content.
     storage.map.set(LOCAL_RECIPES_STORAGE_KEY, '{corrupt json');
-    // Trigger any partition write through the real lane — a no-op save
-    // attempt surfaces the notification path. The corrupt content makes
-    // the write itself fail; what matters is the re-count read.
-    await captured.deps!.localStore.hydrate().catch(() => {});
-    // The count must NOT collapse to zero — unknown is not empty.
+    await act(async () => {
+      await recipesCtx.migration.decideLater();
+    });
+    // The count must NOT collapse to zero — unknown is not empty. (The
+    // pre-fix behavior rewrote it to 0 on any non-ready read.)
     expect(recipesCtx.migration.migratableCount).toBe(1);
   });
 });
