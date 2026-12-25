@@ -43,6 +43,7 @@ import { createMigrationPhotoDeps } from './migration-wiring';
 import {
   createLocalRecipeStore,
   readGuestPartitionFile,
+  subscribeGuestPartition,
   type RecipeStore,
 } from '../recipes/lib/local-recipe-store';
 import { createFavoritesStore } from '../recipes/lib/favorites-store';
@@ -260,11 +261,20 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
     try {
       const fresh = await readGuestPartitionFile(activeStorage);
       if (!mountedRef.current) return;
-      setMigratableCount(fresh.status === 'ready' ? fresh.recipes.length : 0);
+      // Fail closed on unknown state: an unreadable/missing partition is
+      // NOT proof of zero — the last known count stands rather than
+      // hiding real migratable records behind a guessed empty. A
+      // definitively parsed partition (ready) or a definitively absent
+      // one (empty — nothing was ever written) updates the count.
+      if (fresh.status === 'ready') {
+        setMigratableCount(fresh.recipes.length);
+      } else if (fresh.status === 'empty') {
+        setMigratableCount(0);
+      }
     } catch {
-      // Unknown partition state is NOT proof of zero — but the prompt
-      // gating fails closed toward not pestering; startMigration itself
-      // re-reads under the partition lock and refuses honestly.
+      // A thrown read proves nothing either — the count is unchanged.
+      // startMigration itself re-reads under the partition lock and
+      // refuses honestly, so a stale count can never sweep wrongly.
     }
   }, [storage]);
 
@@ -298,6 +308,19 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
       cancelled = true;
     };
   }, [bundle, userId, storage, countMigratable, refresh]);
+
+  // Reactive guest-partition count (P2, 4D.7): every confirmed write of
+  // the guest partition — save, copy, migration release — notifies
+  // through the store module's lane; the re-count reads the partition
+  // fresh and fails closed on unknown state. No app restart is ever
+  // needed for a new local recipe to surface the prompt/settings act.
+  useEffect(() => {
+    if (!bundle) return;
+    const unsubscribe = subscribeGuestPartition(() => {
+      void countMigratable().then(refresh);
+    });
+    return unsubscribe;
+  }, [bundle, countMigratable, refresh]);
 
   // The reactive tick — the journal/engine snapshot is in-memory once
   // hydrated, so polling is cheap and truthful (E4D.48): drive passes

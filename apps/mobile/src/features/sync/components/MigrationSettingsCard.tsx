@@ -100,10 +100,10 @@ export function MigrationSettingsCard({ migration }: { migration: MigrationSurfa
     decision !== 'live' &&
     decision !== 'abort-pending' &&
     decision !== 'interrupted' &&
-    progress == null;
-  const canResume =
-    !allProcessed &&
-    (decision === 'interrupted' || (decision === 'aborted' && (progress?.held.length ?? 0) > 0));
+    (progress == null || decision === 'done' || decision === 'aborted');
+  // An aborted run is TERMINAL — it can never resume (authorization is
+  // vetoed journal-side); only 'interrupted' runs resume.
+  const canResume = !allProcessed && decision === 'interrupted';
   const canAbort = decision === 'live' && !allProcessed;
   const canReEnable = migration.consent === 'never';
 

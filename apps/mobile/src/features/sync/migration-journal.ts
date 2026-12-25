@@ -960,6 +960,55 @@ export function createMigrationJournal(
      * `runId` binds the request to the expected run — a stale abort
      * aimed at a superseded run can never abort the current one.
      */
+    /**
+     * Durable run closure — the protocol-level completion the batch
+     * earns when EVERY entry is terminal. Persisted as `run.doneAt` in
+     * one atomic mutation; the derived decision becomes 'done' and a
+     * later `startRun` may supersede the terminal run for a new batch.
+     *
+     * Vetoes (fail closed — a false close strands obligations):
+     * - entries outstanding: ANY non-terminal entry (`queued`…`photos`
+     *   …`cleanup`, `uncertain`, held states) blocks closure — their
+     *   obligations are not resolved.
+     * - an abort in flight (requested but not yet durable) — the two
+     *   terminal outcomes never race: journal order decides.
+     * - an already-aborted run can NEVER close done — abort semantics
+     *   are preserved verbatim (held entries, unreplayable intents).
+     * Idempotent when already done. Historical entries, intents and
+     * evidence are never touched — closure writes `doneAt` and nothing
+     * else.
+     */
+    async closeRun(expectedRunId: string): Promise<void> {
+      return mutate((doc) => {
+        if (doc.run == null) {
+          throw new MigrationJournalError('no-run', 'no run to close');
+        }
+        if (doc.run.id !== expectedRunId) {
+          throw new MigrationJournalError(
+            'held',
+            'close names a superseded run — the current run is untouched',
+          );
+        }
+        if (doc.run.doneAt != null) {
+          return { doc, out: undefined }; // idempotent — already closed
+        }
+        if (doc.run.abortedAt != null) {
+          throw new MigrationJournalError('held', 'an aborted run never closes done');
+        }
+        if (abortPendingFor(doc)) {
+          throw new MigrationJournalError('held', 'an abort request is in flight');
+        }
+        const outstanding = doc.run.entries.some((e) => !TERMINAL_ENTRY_STATUSES.has(e.status));
+        if (outstanding) {
+          throw new MigrationJournalError('held', 'entries outstanding — the run cannot close');
+        }
+        return {
+          doc: { ...doc, run: { ...doc.run, doneAt: new Date().toISOString() } },
+          out: undefined,
+        };
+      });
+    },
+
     async abortRun(runId: string): Promise<void> {
       // Revoke synchronously — abort REQUEST ≠ durable confirmation.
       if (liveAuthzRunId === runId) liveAuthzRunId = null;
@@ -1133,12 +1182,8 @@ export type MigrationJournal = ReturnType<typeof createMigrationJournal>;
  * including entries of an ABORTED run (a committed deletion authorizes
  * nothing further; the obligation holds until explicitly resolved).
  */
-const TERMINAL_ENTRY_STATUSES = new Set<MigrationEntryStatus>([
-  'done',
-  'review',
-  'conflicted',
-  'deferred',
-]);
+export const TERMINAL_ENTRY_STATUSES: ReadonlySet<MigrationEntryStatus> =
+  new Set<MigrationEntryStatus>(['done', 'review', 'conflicted', 'deferred']);
 
 export type ProtectedPhotoNames =
   | { status: 'ok'; names: ReadonlySet<string> }

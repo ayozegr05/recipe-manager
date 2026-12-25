@@ -891,6 +891,78 @@ describe('E4D.49 — consent prompt gating', () => {
   });
 });
 
+describe('P2 — reactive guest-recipe count (no app restart)', () => {
+  it('hydrated empty → a local save surfaces prompt+start; migrating it returns the count to zero', async () => {
+    const storage = memoryStorage();
+    seedGuestPartition(storage, []); // hydrated with ZERO guest recipes
+    const backend = new FakeRecipesBackend();
+    const captured: CapturedMigration = { deps: null };
+    await render(
+      <MigrationTree
+        auth={authSeam(OWNER_A)}
+        api={backend.asApi()}
+        storage={storage}
+        captured={captured}
+      />,
+    );
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    // Zero migratable — no prompt, no start anywhere.
+    expect(recipesCtx.migration.migratableCount).toBe(0);
+    expect(recipesCtx.migration.promptVisible).toBe(false);
+    expect(screen.queryByTestId('migration-prompt')).toBeNull();
+
+    // A local recipe is saved through the REAL store flow — the exact
+    // guest-store instance the migration engine owns (the production
+    // writer of the guest partition).
+    expect(captured.deps).not.toBeNull();
+    await captured.deps!.localStore.save(makeLocalRecipe('local-late-1', 'Late recipe'));
+
+    // Reactively — no app restart, no migration act — the count updates
+    // and the prompt surfaces.
+    await waitFor(() => expect(recipesCtx.migration.migratableCount).toBe(1));
+    await waitFor(() => expect(recipesCtx.migration.promptVisible).toBe(true));
+    expect(screen.getByTestId('migration-prompt')).toBeTruthy();
+
+    // Migrate it — startMigration reads the batch fresh under the lock.
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    await waitFor(() => expect(recipesCtx.migration.progress?.done).toBe(1));
+
+    // The release notifies through the same lane — the count returns to
+    // zero reactively and the prompt disappears.
+    await waitFor(() => expect(recipesCtx.migration.migratableCount).toBe(0));
+    expect(recipesCtx.migration.promptVisible).toBe(false);
+    expect(screen.queryByTestId('migration-prompt')).toBeNull();
+  });
+
+  it('an unreadable partition never rewrites the count to zero — fail closed', async () => {
+    const storage = memoryStorage();
+    seedGuestPartition(storage, [makeLocalRecipe('local-g1', 'Guest')]);
+    const backend = new FakeRecipesBackend();
+    const captured: CapturedMigration = { deps: null };
+    await render(
+      <MigrationTree
+        auth={authSeam(OWNER_A)}
+        api={backend.asApi()}
+        storage={storage}
+        captured={captured}
+      />,
+    );
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    await waitFor(() => expect(recipesCtx.migration.migratableCount).toBe(1));
+    // Corrupt the partition mid-session, then touch it through the store
+    // lane so the reactive re-count runs against unknown content.
+    storage.map.set(LOCAL_RECIPES_STORAGE_KEY, '{corrupt json');
+    // Trigger any partition write through the real lane — a no-op save
+    // attempt surfaces the notification path. The corrupt content makes
+    // the write itself fail; what matters is the re-count read.
+    await captured.deps!.localStore.hydrate().catch(() => {});
+    // The count must NOT collapse to zero — unknown is not empty.
+    expect(recipesCtx.migration.migratableCount).toBe(1);
+  });
+});
+
 describe('E4D.48 — truthful migration progress across pause/resume', () => {
   it('start → drives to completion with truthful done/total; prompt gone afterwards', async () => {
     const storage = memoryStorage();

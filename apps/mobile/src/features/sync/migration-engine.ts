@@ -16,7 +16,7 @@ import type {
   MigrationRun,
 } from './migration-journal';
 import type { LocalRecipe } from '../recipes/data/local-recipe';
-import { MigrationJournalError } from './migration-journal';
+import { MigrationJournalError, TERMINAL_ENTRY_STATUSES } from './migration-journal';
 import { generationOfPublicId } from './recipe-photo-transfer';
 import { ApiError } from '@/lib/api-client';
 
@@ -1946,6 +1946,33 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         ) {
           break;
         }
+      }
+    }
+    // Durable run closure (P1, 4D.7r): when EVERY entry is terminal the
+    // batch has no further work — persist `doneAt` inside this same
+    // serialized pass, so no handoff of this engine can be in flight
+    // (each step was awaited) and no ambiguous journal write can race
+    // (the mutation acquires the partition lane behind every settled
+    // write; a never-settling write quarantines the lane and the close
+    // never executes — fail closed). The journal re-validates under the
+    // lane: a non-terminal entry, an in-flight abort or a superseded run
+    // vetoes. Vetoes and write failures are swallowed here — closure is
+    // re-attempted by every later pass (resume/finish/reconcile-drive);
+    // entries preserve their outcomes and evidence verbatim regardless.
+    const closing = currentRun();
+    if (
+      closing != null &&
+      closing.run.id === runId &&
+      closing.run.abortedAt == null &&
+      closing.run.doneAt == null &&
+      closing.run.entries.length > 0 &&
+      closing.run.entries.every((e) => TERMINAL_ENTRY_STATUSES.has(e.status))
+    ) {
+      try {
+        await journal.closeRun(runId);
+      } catch {
+        // Held/vetoed or the write is uncertain — the durable doc is the
+        // truth either way; the next pass re-attempts closure.
       }
     }
   }
