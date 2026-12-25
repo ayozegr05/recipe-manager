@@ -74,6 +74,7 @@ export class MigrationEngineError extends Error {
       | 'no-run'
       | 'empty-batch'
       | 'unreadable-partition'
+      | 'intents-unresolved'
       | 'invalid',
     message: string,
   ) {
@@ -2036,6 +2037,25 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         }
         const ids = fresh.status === 'ready' ? fresh.recipes.map((r) => r.id) : [];
         if (ids.length === 0) return { status: 'empty' as const };
+        // Unresolved migration-bound create intents of a PREVIOUS run
+        // block a new batch (4D.7r audit P1): such an intent is bound to
+        // its original `{runId, entrySeq}` — a replay under the new run
+        // can never match it, and minting a fresh create for the same
+        // record would risk duplicating a create whose outcome is still
+        // uncertain. The user resolves them explicitly (review / discard
+        // — never silently, never by default); a CONFLICTED intent is
+        // already terminally settled (never replayable) and does not
+        // block. The veto runs inside the same serialized lane as every
+        // engine pass, so no dispatch of this engine can interleave.
+        const blocking = remoteStore
+          .pendingCreates()
+          .filter((c) => c.migration != null && !c.conflicted);
+        if (blocking.length > 0) {
+          throw new MigrationEngineError(
+            'intents-unresolved',
+            'unresolved migration-bound creates of a previous run — resolve them before a new batch',
+          );
+        }
         const run = await journal.startRun(ids);
         await journal.authorizeRun(run.id);
         return { status: 'started' as const, runId: run.id };

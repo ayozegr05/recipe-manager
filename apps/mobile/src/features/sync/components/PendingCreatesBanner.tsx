@@ -91,7 +91,7 @@ export function PendingCreatesBanner({ migration }: { migration: MigrationSurfac
                     </AppText>
                     <Badge label={t(state.label)} variant={state.badgeVariant} />
                   </View>
-                  {(create.conflicted || create.corrupt) && (
+                  {(create.conflicted || create.corrupt || create.held) && (
                     <View style={styles.rowAction}>
                       <Button
                         title={t('migration.pendingCreates.discard')}

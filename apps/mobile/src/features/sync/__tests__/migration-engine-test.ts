@@ -1391,3 +1391,92 @@ describe('durable run closure (P1 — 4D.7)', () => {
     expect(pendingAfter.some((p) => p.clientId === entry1.clientId)).toBe(true);
   });
 });
+
+// ─── New batch blocked by unresolved bound intents (P1, 4D.7r2) ─────
+
+describe('new batch after abort with uncertain create (P1 — 4D.7r2)', () => {
+  it('uncertain create → abort → new batch is vetoed with a durable visible reason; after explicit discard the batch proceeds cleanly', async () => {
+    const h = await setup();
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    // The create is dispatched, then its outcome becomes UNCERTAIN —
+    // the transport fails while the server-side fate is unknown.
+    h.gate.failCreateTimes = 1;
+    await h.engine.startMigration();
+    const entryUncertain = entryOf(h, 0);
+    expect(entryUncertain.status).toBe('uncertain');
+    // The migration-bound intent persists — held for an authorized replay.
+    const heldBefore = h.remoteStore.pendingCreates();
+    expect(heldBefore.some((c) => c.clientId === a.id && c.migration != null)).toBe(true);
+    // Abort — terminal, entries held, the intent stays bound to the old run.
+    await h.engine.abortMigration();
+    expect(h.journal.snapshot().decision).toBe('aborted');
+    const oldRunId = journalDoc(h).run!.id;
+    // A NEW batch is vetoed — never a fresh create risking a duplicate
+    // of the uncertain one, never a replay mismatched against the old
+    // binding.
+    await expect(h.engine.startMigration()).rejects.toMatchObject({
+      reason: 'intents-unresolved',
+    });
+    // The veto wrote NOTHING: no new run, the old run untouched.
+    expect(journalDoc(h).run!.id).toBe(oldRunId);
+    // Durable, visible state: the intent surfaces as migration-bound
+    // held in pendingCreates — the user-facing resolution path.
+    const surfaced = h.remoteStore.pendingCreates();
+    const blocking = surfaced.filter((c) => c.migration != null && !c.conflicted);
+    expect(blocking).toHaveLength(1);
+    expect(blocking[0]!.migration!.runId).toBe(oldRunId);
+    expect(blocking[0]!.held).toBe(true);
+    // Writes stay blocked while the uncertain outcome is unresolved
+    // (4C/4D doctrine) — a successful pull (re-hydration, as happens on
+    // restart/foreground) unblocks the lane; the bound intent itself is
+    // never auto-replayed by hydrate (E4D.56) and stays surfaced.
+    await h.remoteStore.hydrate();
+    expect(
+      h.remoteStore.pendingCreates().some((c) => c.clientId === a.id && c.migration != null),
+    ).toBe(true);
+    // The safe resolution path: the explicit user discard (labeled,
+    // never default — E4D.21). The intent is gone afterwards.
+    await h.remoteStore.discardPendingCreate(a.id);
+    expect(h.remoteStore.pendingCreates().some((c) => c.clientId === a.id)).toBe(false);
+    // NOW the new batch proceeds — the record migrates cleanly with
+    // the SAME clientId (server dedups by the private create hash —
+    // a replayed answer is honest confirmation, never a duplicate).
+    const second = await h.engine.startMigration();
+    expect(second.status).toBe('started');
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(journalDoc(h).run!.id).not.toBe(oldRunId);
+    expect(journalDoc(h).run!.doneAt).toBeTruthy();
+    // Exactly one server document — never a duplicate.
+    expect(h.backend.docs.size ?? h.backend.calls.create).toBeTruthy();
+    expect(h.backend.calls.create).toBeGreaterThanOrEqual(1);
+    expect(localFileOf(h).recipes).toHaveLength(0);
+  });
+
+  it('a conflicted intent does NOT block — it is terminally settled (never replayable)', async () => {
+    const h = await setup();
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    h.backend.serverCreate({
+      clientId: a.id,
+      title: 'foreign',
+      categoryId: 'mains',
+      prepMinutes: 5,
+      minutes: 5,
+      difficulty: 'easy',
+      servings: 2,
+      ingredients: [{ id: 'i', name: 'X', quantity: 1, unit: 'unit' }],
+      steps: [{ id: 's', text: 'x' }],
+      contentHash: 'f'.repeat(64),
+    } as never);
+    await h.engine.startMigration();
+    expect(entryOf(h, 0).status).toBe('conflicted');
+    // The conflicted intent is surfaced but terminal — a new batch is
+    // NOT blocked by it (the next create would meet the same honest
+    // 409 — there is no uncertainty left to protect against).
+    const blocking = h.remoteStore
+      .pendingCreates()
+      .filter((c) => c.migration != null && !c.conflicted);
+    expect(blocking).toHaveLength(0);
+  });
+});

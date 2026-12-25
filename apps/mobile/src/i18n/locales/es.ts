@@ -511,6 +511,8 @@ export const es: Messages = {
   'migration.settings.status.done': 'Completada — %{done} de %{total} sincronizadas.',
   'migration.settings.status.neverAsk': 'El aviso de sincronización está desactivado.',
   'migration.settings.startNow': 'Sincronizar ahora',
+  'migration.settings.blockedByUnresolved':
+    'Una sincronización anterior dejó %{count} receta(s) pendientes de revisión — resuélvelas abajo antes de iniciar un nuevo lote.',
   'migration.settings.resume': 'Reanudar sincronización',
   'migration.settings.cancel': 'Cancelar sincronización',
   'migration.settings.reEnable': 'Reactivar aviso de sincronización',

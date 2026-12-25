@@ -22,6 +22,7 @@ jest.mock('expo-crypto', () => {
 });
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { Alert } from 'react-native';
 import type { PropsWithChildren } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { I18nProvider } from '@/i18n';
@@ -50,6 +51,7 @@ import { createMigrationEngine } from '@/features/sync/migration-engine';
 import { MigrationPromptCard } from '@/features/sync/components/MigrationPromptCard';
 import { MigrationProgressCard } from '@/features/sync/components/MigrationProgressCard';
 import { PendingCreatesBanner } from '@/features/sync/components/PendingCreatesBanner';
+import { MigrationSettingsCard } from '@/features/sync/components/MigrationSettingsCard';
 import { ApiTimeoutError } from '@/lib/api-client';
 
 const noPendingWrites = {
@@ -703,6 +705,7 @@ function MigrationSurfaces() {
     <>
       <MigrationPromptCard migration={migration} />
       <MigrationProgressCard migration={migration} />
+      <MigrationSettingsCard migration={migration} />
       <PendingCreatesBanner migration={migration} />
     </>
   );
@@ -961,6 +964,123 @@ describe('P2 — reactive guest-recipe count (no app restart)', () => {
     // The count must NOT collapse to zero — unknown is not empty. (The
     // pre-fix behavior rewrote it to 0 on any non-ready read.)
     expect(recipesCtx.migration.migratableCount).toBe(1);
+  });
+});
+
+describe('P2 — resume gating: aborted never offers resume (4D.7r2)', () => {
+  it('an aborted run with remaining work shows NO resume in collection or settings', async () => {
+    const storage = memoryStorage();
+    seedGuestPartition(storage, [
+      makeLocalRecipe('local-a1', 'One'),
+      makeLocalRecipe('local-a2', 'Two'),
+    ]);
+    const backend = new FakeRecipesBackend();
+    const { api, gate } = gatedMigrationApi(backend);
+    gate.holdCreates = true;
+    const captured: CapturedMigration = { deps: null };
+    await render(
+      <MigrationTree auth={authSeam(OWNER_A)} api={api} storage={storage} captured={captured} />,
+    );
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    // Start with the create held in flight — remaining work guaranteed.
+    void recipesCtx.migration.startMigration();
+    await waitFor(() => expect(gate.createCalls.length).toBe(1));
+    await act(async () => {
+      await recipesCtx.migration.abortMigration();
+    });
+    await waitFor(() => expect(recipesCtx.migration.decision).toBe('aborted'));
+    // Neither surface offers resume — the journal vetoes it (terminal).
+    expect(screen.queryByTestId('migration-resume')).toBeNull();
+    expect(screen.queryByTestId('migration-settings-resume')).toBeNull();
+  });
+
+  it('an interrupted run with remaining work DOES offer resume in both surfaces', async () => {
+    const storage = memoryStorage();
+    seedGuestPartition(storage, [makeLocalRecipe('local-i1', 'Interrupted one')]);
+    const backend = new FakeRecipesBackend();
+    const { api, gate } = gatedMigrationApi(backend);
+    gate.holdCreates = true;
+    const captured: CapturedMigration = { deps: null };
+    const first = await render(
+      <MigrationTree auth={authSeam(OWNER_A)} api={api} storage={storage} captured={captured} />,
+    );
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    void recipesCtx.migration.startMigration();
+    await waitFor(() => expect(gate.createCalls.length).toBe(1));
+    // Simulated process death — the create NEVER settles (a real crash
+    // kills in-flight promises); the remount is a fresh runtime.
+    await act(async () => {
+      first.unmount();
+    });
+    const captured2: CapturedMigration = { deps: null };
+    await render(
+      <MigrationTree auth={authSeam(OWNER_A)} api={api} storage={storage} captured={captured2} />,
+    );
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    await waitFor(() => expect(recipesCtx.migration.decision).toBe('interrupted'));
+    expect(screen.getByTestId('migration-resume')).toBeTruthy();
+    expect(screen.getByTestId('migration-settings-resume')).toBeTruthy();
+  });
+});
+
+describe('P1 — blocked new batch surface (4D.7r2)', () => {
+  it('uncertain create + abort → start blocked with visible reason; discard via banner unblocks', async () => {
+    const storage = memoryStorage();
+    seedGuestPartition(storage, [makeLocalRecipe('local-u1', 'Uncertain one')]);
+    const backend = new FakeRecipesBackend();
+    const { api, gate } = gatedMigrationApi(backend);
+    gate.failCreateTimes = 1;
+    const captured: CapturedMigration = { deps: null };
+    jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    await render(
+      <MigrationTree auth={authSeam(OWNER_A)} api={api} storage={storage} captured={captured} />,
+    );
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    // The create outcome is uncertain — the entry holds.
+    await waitFor(() =>
+      expect(recipesCtx.migration.entries.some((e) => e.status === 'uncertain')).toBe(true),
+    );
+    await act(async () => {
+      await recipesCtx.migration.abortMigration();
+    });
+    await waitFor(() => expect(recipesCtx.migration.decision).toBe('aborted'));
+    // The migration-bound intent surfaces held — and the new batch is
+    // blocked with a durable, visible reason in settings.
+    await waitFor(() => expect(recipesCtx.migration.unresolvedMigrationCreates.length).toBe(1));
+    expect(screen.queryByTestId('migration-settings-start')).toBeNull();
+    expect(screen.getByTestId('migration-settings-blocked')).toBeTruthy();
+    // And the engine vetoes it too — never an unexplained stuck entry.
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    expect(recipesCtx.migration.actError).toBeTruthy();
+    expect(recipesCtx.migration.decision).toBe('aborted'); // no new run
+    // The safe resolution path: re-hydration unblocks the write lane
+    // (4C doctrine), then the explicit discard from the banner.
+    await act(async () => {
+      await captured.deps!.remoteStore.hydrate();
+    });
+    const clientId = recipesCtx.migration.unresolvedMigrationCreates[0]!.clientId;
+    await act(async () => {
+      fireEvent.press(screen.getByTestId(`pending-create-discard-${clientId}`));
+    });
+    // Confirm the destructive act in the Alert — never default.
+    const alertCalls = jest.spyOn(Alert, 'alert').mock.calls;
+    const confirm = alertCalls[alertCalls.length - 1]![2]!.find(
+      (b: { style?: string }) => b.style === 'destructive',
+    )!;
+    await act(async () => {
+      confirm.onPress!();
+    });
+    await waitFor(() => expect(recipesCtx.migration.unresolvedMigrationCreates.length).toBe(0));
+    // Unblocked: the start act is available again and the blocked
+    // explanation is gone.
+    await waitFor(() => expect(screen.getByTestId('migration-settings-start')).toBeTruthy());
+    expect(screen.queryByTestId('migration-settings-blocked')).toBeNull();
+    (Alert.alert as jest.Mock).mockRestore();
   });
 });
 

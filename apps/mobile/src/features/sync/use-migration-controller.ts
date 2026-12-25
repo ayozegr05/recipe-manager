@@ -73,6 +73,14 @@ export interface MigrationSurface {
   entries: readonly MigrationEntry[];
   /** Persisted create intents of the owner store (held/uncertain/conflicted/corrupt). */
   pendingCreates: readonly PendingCreate[];
+  /**
+   * Migration-bound create intents of a PREVIOUS run still unresolved
+   * (held/uncertain/corrupt — never the terminally-conflicted): their
+   * presence blocks a new batch (engine veto) — surfaced durably so the
+   * UI can explain WHY starting is unavailable and point at the safe
+   * resolution path (review/discard — explicit, never default).
+   */
+  unresolvedMigrationCreates: readonly PendingCreate[];
   /** Journal quarantined — mutations refused, honest recovery surface required. */
   quarantined: boolean;
   /** A surface act is in flight — buttons disable, never double-act. */
@@ -100,6 +108,7 @@ const IDLE_SURFACE: MigrationSurface = {
   progress: null,
   entries: [],
   pendingCreates: [],
+  unresolvedMigrationCreates: [],
   quarantined: false,
   working: false,
   actError: null,
@@ -344,6 +353,9 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
   const remoteStore = hasRemoteSurface(store) ? store : null;
   const pendingCreates: readonly PendingCreate[] =
     authed && hydrated && remoteStore != null ? remoteStore.pendingCreates() : [];
+  const unresolvedMigrationCreates = pendingCreates.filter(
+    (c) => c.migration != null && !c.conflicted,
+  );
 
   const decision = snapshot?.decision ?? null;
   const consent = snapshot?.doc?.consent ?? null;
@@ -395,6 +407,7 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
       progress,
       entries,
       pendingCreates,
+      unresolvedMigrationCreates,
       quarantined,
       working,
       actError,
@@ -447,6 +460,7 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
     progress,
     entries,
     pendingCreates,
+    unresolvedMigrationCreates,
     quarantined,
     working,
     actError,

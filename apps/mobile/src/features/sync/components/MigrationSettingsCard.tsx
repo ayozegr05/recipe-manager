@@ -65,9 +65,9 @@ export function MigrationSettingsCard({ migration }: { migration: MigrationSurfa
   const progress = migration.progress;
   const decision = migration.decision;
   const reviewCount = progress?.review.length ?? 0;
-  // Factual completion from ENTRY states — the journal never closes a
-  // run (documented 4D.7 residual), so a fully processed batch is
-  // reported as done work exactly as the entries evidence it.
+  // Per-entry factual completion — the durable run closure landed in
+  // the 4D.7 remediation, so decision 'done' is protocol-level truth;
+  // the entry accounting stays the factual per-entry evidence.
   const allProcessed =
     progress != null &&
     progress.total > 0 &&
@@ -95,12 +95,17 @@ export function MigrationSettingsCard({ migration }: { migration: MigrationSurfa
     return t('migration.settings.status.none');
   })();
 
+  const startBlocked =
+    migration.migratableCount > 0 &&
+    migration.unresolvedMigrationCreates.length > 0 &&
+    (progress == null || decision === 'done' || decision === 'aborted');
   const canStart =
     migration.migratableCount > 0 &&
     decision !== 'live' &&
     decision !== 'abort-pending' &&
     decision !== 'interrupted' &&
-    (progress == null || decision === 'done' || decision === 'aborted');
+    (progress == null || decision === 'done' || decision === 'aborted') &&
+    migration.unresolvedMigrationCreates.length === 0;
   // An aborted run is TERMINAL — it can never resume (authorization is
   // vetoed journal-side); only 'interrupted' runs resume.
   const canResume = !allProcessed && decision === 'interrupted';
@@ -133,6 +138,13 @@ export function MigrationSettingsCard({ migration }: { migration: MigrationSurfa
           {migration.actError != null ? (
             <AppText variant="caption" color="error" testID="migration-settings-error">
               {t('migration.actError')}
+            </AppText>
+          ) : null}
+          {startBlocked ? (
+            <AppText variant="caption" color="textSecondary" testID="migration-settings-blocked">
+              {t('migration.settings.blockedByUnresolved', {
+                count: migration.unresolvedMigrationCreates.length,
+              })}
             </AppText>
           ) : null}
           <View style={styles.actions}>

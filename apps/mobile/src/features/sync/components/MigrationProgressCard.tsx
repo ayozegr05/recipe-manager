@@ -91,11 +91,10 @@ export function MigrationProgressCard({ migration }: { migration: MigrationSurfa
 
   const decision = migration.decision;
   const terminal = decision === 'done' || decision === 'aborted';
-  // Factual completion derived from ENTRY states — never from a run
-  // closure the journal does not record. (Documented 4D.7 residual:
-  // the engine never writes `run.doneAt`, so decision 'done' is
-  // unreachable; every entry terminal means the drive has no work
-  // left — exactly what the user needs to know, nothing more.)
+  // Factual per-entry completion — the engine now closes the run
+  // durably (`run.doneAt`) when every entry is terminal, so decision
+  // 'done' is reachable protocol-level truth; the entry accounting
+  // stays the per-entry evidence the user sees either way.
   const attentionCount =
     progress.review.length + progress.conflicted.length + progress.deferred.length;
   const allProcessed =
@@ -255,7 +254,7 @@ export function MigrationProgressCard({ migration }: { migration: MigrationSurfa
             {/* Resume is offered only while real work remains — a fully
                 processed batch has nothing to resume, and aborting one
                 would only destroy create-replay evidence for nothing. */}
-            {(decision === 'interrupted' || decision === 'aborted') && !allProcessed && (
+            {decision === 'interrupted' && !allProcessed && (
               <Button
                 title={t('migration.progress.resume')}
                 onPress={() => void resume()}

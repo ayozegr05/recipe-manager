@@ -501,6 +501,8 @@ export const en = {
   'migration.settings.status.done': 'Completed — %{done} of %{total} synced.',
   'migration.settings.status.neverAsk': 'The sync prompt is disabled.',
   'migration.settings.startNow': 'Sync now',
+  'migration.settings.blockedByUnresolved':
+    'A previous synchronization left %{count} recipe(s) pending review — resolve them below before starting a new batch.',
   'migration.settings.resume': 'Resume synchronization',
   'migration.settings.cancel': 'Cancel synchronization',
   'migration.settings.reEnable': 'Re-enable sync prompt',
