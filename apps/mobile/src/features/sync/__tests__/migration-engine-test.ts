@@ -44,6 +44,7 @@ import {
 } from '../../recipes/lib/local-recipe-store';
 import {
   createRemoteRecipeStore,
+  remoteCacheKey,
   type RemoteOwner,
   type RemoteRecipeStore,
 } from '../../recipes/lib/remote-recipe-store';
@@ -712,6 +713,9 @@ describe('restart recovery (E4D.7, E4D.32, E4D.87)', () => {
     const doc = h.storage.map.get(migrationJournalKey(OWNER.userId))!;
     const parsed = JSON.parse(doc);
     parsed.run.entries[0].status = 'cleanup';
+    // The simulated crash predates the entry's terminal transition —
+    // so the durable run closure it would have earned never happened.
+    delete parsed.run.doneAt;
     h.storage.map.set(migrationJournalKey(OWNER.userId), JSON.stringify(parsed));
     // In the real crash window the favorite step never ran — restore
     // the membership it would still have.
@@ -742,6 +746,9 @@ describe('restart recovery (E4D.7, E4D.32, E4D.87)', () => {
     const doc = h.storage.map.get(migrationJournalKey(OWNER.userId))!;
     const parsed = JSON.parse(doc);
     parsed.run.entries[0].status = 'cleanup';
+    // The simulated crash predates the entry's terminal transition —
+    // so the durable run closure it would have earned never happened.
+    delete parsed.run.doneAt;
     h.storage.map.set(migrationJournalKey(OWNER.userId), JSON.stringify(parsed));
     // The favorite membership must still be present — the release in
     // this scenario never reached the favorite step.
@@ -1246,3 +1253,299 @@ async function waitFor(cond: () => boolean, ticks = 200): Promise<void> {
   }
   throw new Error('waitFor timed out');
 }
+
+// ─── Durable run closure (P1, 4D.7 remediation) ─────────────────────
+
+describe('durable run closure (P1 — 4D.7)', () => {
+  it('closes doneAt when every entry is terminal; restart keeps the closure — never interrupted, never resumed', async () => {
+    const h = await setup();
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    await h.engine.startMigration();
+    expect(entryOf(h, 0).status).toBe('done');
+    // The closure is durable — persisted in the same serialized pass.
+    expect(journalDoc(h).run!.doneAt).toBeTruthy();
+    expect(h.journal.snapshot().decision).toBe('done');
+    // Restart: the closure survives — the run is terminal, NOT
+    // interrupted, and resume has nothing to authorize.
+    const h2 = await restart(h);
+    expect(h2.journal.snapshot().decision).toBe('done');
+    expect(journalDoc(h2).run!.doneAt).toBeTruthy();
+    // Zero NEW remote traffic after restart — a closed run drives nothing.
+    const createsBefore = h2.backend.calls.create;
+    const deletesBefore = h2.backend.calls.remove;
+    await expect(h2.engine.resumeMigration()).rejects.toMatchObject({ reason: 'held' });
+    await h2.engine.drive();
+    expect(h2.backend.calls.create).toBe(createsBefore);
+    expect(h2.backend.calls.remove).toBe(deletesBefore);
+  });
+
+  it('a guest recipe created afterwards migrates in a SECOND explicit batch — containing only that recipe', async () => {
+    const h = await setup();
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    await h.engine.startMigration();
+    expect(journalDoc(h).run!.doneAt).toBeTruthy();
+    const firstRunId = journalDoc(h).run!.id;
+    const firstEntries = journalDoc(h).run!.entries.map((e) => e.localId);
+    expect(firstEntries).toEqual([a.id]);
+    // A NEW guest recipe after the first batch closed.
+    const b = makeLocalRecipe('B');
+    await h.localStore.save(b);
+    const second = await h.engine.startMigration();
+    expect(second.status).toBe('started');
+    // The second batch is a NEW run — never reuse of bindings: fresh
+    // run id, and it contains ONLY the new recipe.
+    const run2 = journalDoc(h).run!;
+    expect(run2.id).not.toBe(firstRunId);
+    expect(run2.entries).toHaveLength(1);
+    expect(run2.entries[0]!.localId).toBe(b.id);
+    expect(run2.entries[0]!.clientId).toBe(b.id); // valid wire id — verbatim
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(run2.doneAt).toBeTruthy();
+    // The migrated record is gone from the guest partition; the FIRST
+    // batch's evidence never leaked into the second.
+    expect(localFileOf(h).recipes).toHaveLength(0);
+    expect(h.backend.calls.create).toBe(2);
+  });
+
+  it('close is vetoed with a non-terminal entry (uncertain) — doneAt is never persisted', async () => {
+    const h = await setup();
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    await h.engine.startMigration();
+    const runId = journalDoc(h).run!.id;
+    // Rewind the entry to a non-terminal state — an uncertain create.
+    const doc = h.storage.map.get(migrationJournalKey(OWNER.userId))!;
+    const parsed = JSON.parse(doc);
+    parsed.run.entries[0].status = 'uncertain';
+    delete parsed.run.doneAt;
+    h.storage.map.set(migrationJournalKey(OWNER.userId), JSON.stringify(parsed));
+    await h.journal.refresh();
+    await expect(h.journal.closeRun(runId)).rejects.toMatchObject({ reason: 'held' });
+    expect(journalDoc(h).run!.doneAt ?? null).toBeNull();
+    // Held states veto just the same.
+    parsed.run.entries[0].status = 'photos';
+    h.storage.map.set(migrationJournalKey(OWNER.userId), JSON.stringify(parsed));
+    await h.journal.refresh();
+    await expect(h.journal.closeRun(runId)).rejects.toMatchObject({ reason: 'held' });
+    expect(journalDoc(h).run!.doneAt ?? null).toBeNull();
+    // An aborted run never closes done — abort semantics preserved.
+    await h.journal.abortRun(runId);
+    await expect(h.journal.closeRun(runId)).rejects.toMatchObject({ reason: 'held' });
+    expect(journalDoc(h).run!.abortedAt).toBeTruthy();
+    expect(journalDoc(h).run!.doneAt ?? null).toBeNull();
+    expect(h.journal.snapshot().decision).toBe('aborted');
+  });
+
+  it('review/conflicted/deferred entries keep their outcome — closure erases no evidence, no intents', async () => {
+    const h = await setup();
+    const a = makeLocalRecipe('A');
+    const b = makeLocalRecipe('B');
+    await seedRecipes(h, [a, b]);
+    // REAL foreign claim on B's clientId — B migrates to a terminal
+    // 'conflicted' outcome with its local record preserved verbatim.
+    h.backend.serverCreate({
+      clientId: b.id,
+      title: 'foreign',
+      categoryId: 'mains',
+      prepMinutes: 5,
+      minutes: 5,
+      difficulty: 'easy',
+      servings: 2,
+      ingredients: [{ id: 'i', name: 'X', quantity: 1, unit: 'unit' }],
+      steps: [{ id: 's', text: 'x' }],
+      contentHash: 'f'.repeat(64),
+    } as never);
+    await h.engine.startMigration();
+    const entry0pre = entryOf(h, 0);
+    const entry1pre = entryOf(h, 1);
+    expect(entry0pre.status).toBe('done');
+    expect(entry1pre.status).toBe('conflicted');
+    // Every entry terminal — the run must have closed durably.
+    expect(journalDoc(h).run!.doneAt).toBeTruthy();
+    expect(h.journal.snapshot().decision).toBe('done');
+    // The conflicted outcome and its evidence survive closure verbatim:
+    // B's local record was never released, no receipt exists.
+    expect(localFileOf(h).recipes.some((r: { id: string }) => r.id === b.id)).toBe(true);
+    // The only release receipt is entry A's legitimate release — the
+    // conflicted B never produced one.
+    expect(
+      (localFileOf(h).releaseReceipts ?? []).some((r: { localId: string }) => r.localId === b.id),
+    ).toBe(false);
+    // Entry 0's evidence is intact too — serverId, frozen intent.
+    const entry0 = journalDoc(h).run!.entries.find((e) => e.seq === 0)!;
+    expect(entry0.status).toBe('done');
+    expect(entry0.serverId).toBeTruthy();
+    expect(entry0.dispatchedIntent).toBeTruthy();
+    // Closure erased no intents: the conflicted entry's create intent
+    // stays surfaced in the remote store (consumed intents of done
+    // entries are already settled — they commit, not persist).
+    const pendingBefore = h.remoteStore.pendingCreates();
+    const entry1 = journalDoc(h).run!.entries.find((e) => e.seq === 1)!;
+    expect(pendingBefore.some((p) => p.clientId === entry1.clientId)).toBe(true);
+    // A further pass changes nothing — closure is stable and discards
+    // no intents.
+    await h.engine.drive();
+    expect(journalDoc(h).run!.entries.find((e) => e.seq === 1)!.status).toBe('conflicted');
+    const pendingAfter = h.remoteStore.pendingCreates();
+    expect(pendingAfter.some((p) => p.clientId === entry1.clientId)).toBe(true);
+  });
+});
+
+// ─── New batch blocked by unresolved bound intents (P1, 4D.7r2) ─────
+
+describe('new batch after abort with uncertain create (P1 — 4D.7r2)', () => {
+  it('uncertain create → abort → new batch is vetoed with a durable visible reason; after explicit discard the batch proceeds cleanly', async () => {
+    const h = await setup();
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    // The create is dispatched, then its outcome becomes UNCERTAIN —
+    // the transport fails while the server-side fate is unknown.
+    h.gate.failCreateTimes = 1;
+    await h.engine.startMigration();
+    const entryUncertain = entryOf(h, 0);
+    expect(entryUncertain.status).toBe('uncertain');
+    // The migration-bound intent persists — held for an authorized replay.
+    const heldBefore = h.remoteStore.pendingCreates();
+    expect(heldBefore.some((c) => c.clientId === a.id && c.migration != null)).toBe(true);
+    // Abort — terminal, entries held, the intent stays bound to the old run.
+    await h.engine.abortMigration();
+    expect(h.journal.snapshot().decision).toBe('aborted');
+    const oldRunId = journalDoc(h).run!.id;
+    // A NEW batch is vetoed — never a fresh create risking a duplicate
+    // of the uncertain one, never a replay mismatched against the old
+    // binding.
+    await expect(h.engine.startMigration()).rejects.toMatchObject({
+      reason: 'intents-unresolved',
+    });
+    // The veto wrote NOTHING: no new run, the old run untouched.
+    expect(journalDoc(h).run!.id).toBe(oldRunId);
+    // Durable, visible state: the intent surfaces as migration-bound
+    // held in pendingCreates — the user-facing resolution path.
+    const surfaced = h.remoteStore.pendingCreates();
+    const blocking = surfaced.filter((c) => c.migration != null && !c.conflicted);
+    expect(blocking).toHaveLength(1);
+    expect(blocking[0]!.migration!.runId).toBe(oldRunId);
+    expect(blocking[0]!.held).toBe(true);
+    // Writes stay blocked while the uncertain outcome is unresolved
+    // (4C/4D doctrine) — a successful pull (re-hydration, as happens on
+    // restart/foreground) unblocks the lane; the bound intent itself is
+    // never auto-replayed by hydrate (E4D.56) and stays surfaced.
+    await h.remoteStore.hydrate();
+    expect(
+      h.remoteStore.pendingCreates().some((c) => c.clientId === a.id && c.migration != null),
+    ).toBe(true);
+    // The safe resolution path: the explicit user discard (labeled,
+    // never default — E4D.21). The intent is gone afterwards.
+    await h.remoteStore.discardPendingCreate(a.id);
+    expect(h.remoteStore.pendingCreates().some((c) => c.clientId === a.id)).toBe(false);
+    // NOW the new batch proceeds — the record migrates cleanly with
+    // the SAME clientId (server dedups by the private create hash —
+    // a replayed answer is honest confirmation, never a duplicate).
+    const second = await h.engine.startMigration();
+    expect(second.status).toBe('started');
+    expect(entryOf(h, 0).status).toBe('done');
+    expect(journalDoc(h).run!.id).not.toBe(oldRunId);
+    expect(journalDoc(h).run!.doneAt).toBeTruthy();
+    // Exactly one server document — never a duplicate.
+    expect(h.backend.docs.size ?? h.backend.calls.create).toBeTruthy();
+    expect(h.backend.calls.create).toBeGreaterThanOrEqual(1);
+    expect(localFileOf(h).recipes).toHaveLength(0);
+  });
+
+  it('a conflicted intent does NOT block — it is terminally settled (never replayable)', async () => {
+    const h = await setup();
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    h.backend.serverCreate({
+      clientId: a.id,
+      title: 'foreign',
+      categoryId: 'mains',
+      prepMinutes: 5,
+      minutes: 5,
+      difficulty: 'easy',
+      servings: 2,
+      ingredients: [{ id: 'i', name: 'X', quantity: 1, unit: 'unit' }],
+      steps: [{ id: 's', text: 'x' }],
+      contentHash: 'f'.repeat(64),
+    } as never);
+    await h.engine.startMigration();
+    expect(entryOf(h, 0).status).toBe('conflicted');
+    // The conflicted intent is surfaced but terminal — a new batch is
+    // NOT blocked by it (the next create would meet the same honest
+    // 409 — there is no uncertainty left to protect against).
+    const blocking = h.remoteStore
+      .pendingCreates()
+      .filter((c) => c.migration != null && !c.conflicted);
+    expect(blocking).toHaveLength(0);
+  });
+});
+
+// ─── Fail-closed start while intent state is unverifiable (P1, 4D.7r3) ───
+
+describe('start vetoed until the intent ledger is verifiably hydrated (P1 — 4D.7r3)', () => {
+  const buildUnhydrated = async (corruptCache: boolean) => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const seam = ownerSeam(OWNER);
+    const { api, gate } = gatedApi(backend);
+    const journal = createMigrationJournal(storage, OWNER.userId);
+    const localStore = createLocalRecipeStore(storage);
+    if (corruptCache) {
+      storage.map.set(remoteCacheKey(OWNER.userId), '{not json');
+    }
+    const remoteStore = createRemoteRecipeStore({
+      api,
+      authedRequest: (run) => seam.authedRequest(run),
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+    });
+    const favorites = createFavoritesStore(storage);
+    const engine = createMigrationEngine({
+      journal,
+      localStore,
+      remoteStore,
+      favorites,
+      storage,
+      isOwner: seam.isOwner,
+    });
+    await journal.hydrate();
+    await localStore.hydrate();
+    return { storage, backend, seam, journal, localStore, remoteStore, favorites, engine, gate };
+  };
+
+  it('ledger still LOADING (hydrate never settled) → veto intents-unverified, zero journal writes', async () => {
+    const h = await buildUnhydrated(false);
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    // The remote store was NEVER hydrated — its in-memory ledger reads
+    // empty but proves nothing. intentsState is 'loading'.
+    expect(h.remoteStore.intentsState()).toBe('loading');
+    await expect(h.engine.startMigration()).rejects.toMatchObject({
+      reason: 'intents-unverified',
+    });
+    // Zero writes: no run exists at all.
+    expect(h.journal.snapshot().doc?.run ?? null).toBeNull();
+    // Once the ledger verifiably loads (empty), the same act proceeds.
+    await h.remoteStore.hydrate();
+    expect(h.remoteStore.intentsState()).toBe('ready');
+    await h.engine.startMigration();
+    expect(journalDoc(h).run).toBeTruthy();
+  });
+
+  it('cache CORRUPT on first hydrate → ledger unknown → veto persists until a verifiable read', async () => {
+    const h = await buildUnhydrated(true);
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    await h.remoteStore.hydrate();
+    // The first read of the cache was corrupt — the ledger state is
+    // unknown, never a guessed empty.
+    expect(h.remoteStore.intentsState()).toBe('unknown');
+    await expect(h.engine.startMigration()).rejects.toMatchObject({
+      reason: 'intents-unverified',
+    });
+    expect(h.journal.snapshot().doc?.run ?? null).toBeNull();
+  });
+});

@@ -979,3 +979,145 @@ describe('RecipeFormScreen — post-save navigation', () => {
     expect(mockBack).not.toHaveBeenCalled();
   });
 });
+
+describe('E4D.53 — stale-save rejection and the explicit copy recovery', () => {
+  const SOURCE_ID = 'local-stale-source';
+
+  function seedSource() {
+    const body = {
+      id: SOURCE_ID,
+      title: 'Existente',
+      categoryId: 'mains',
+      prepMinutes: 10,
+      minutes: 10,
+      difficulty: 'easy',
+      servings: 2,
+      photos: [],
+      ingredients: [{ id: 'i1', customName: 'X', quantity: 1, unit: 'unit' }],
+      steps: [{ id: 's1', text: 'Hacer.' }],
+      tags: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    return body;
+  }
+
+  /**
+   * A store holding the source record whose save rejects ONCE as stale
+   * (the record moved under the draft) and then accepts — capturing
+   * every payload it receives.
+   */
+  function staleThenAcceptingStore() {
+    const source = seedSource();
+    const saves: Array<Record<string, unknown>> = [];
+    let staleThrown = false;
+    const store = {
+      ...noPendingWrites,
+      hydrate: async () => ({ status: 'ready' as const, recipes: [source as never] }),
+      save: jest.fn(async (recipe: Record<string, unknown>) => {
+        saves.push(recipe);
+        if (!staleThrown) {
+          staleThrown = true;
+          throw new LocalRecipeStoreError('stale-revision', 'the record moved under the edit');
+        }
+        return recipe as never;
+      }),
+      remove: jest.fn(async () => {}),
+    };
+    return { store, saves };
+  }
+
+  it('stale rejection — draft intact, copy offered; copy mints a NEW local- id', async () => {
+    const { store, saves } = staleThenAcceptingStore();
+    mockRouteParams = { id: SOURCE_ID };
+    await renderWithProviders(<RecipeFormScreen />, { store: store as never });
+    await waitFor(() => screen.getByTestId('step-general'));
+    await waitFor(() =>
+      expect(screen.getByTestId('step-general-title')).toHaveProp('value', 'Existente'),
+    );
+    await fireEvent.changeText(screen.getByTestId('step-general-title'), 'Editada');
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+
+    // The save is rejected as stale — the draft is exactly as-is.
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => screen.getByTestId('form-save-error'));
+    // The copy act is offered, explicitly.
+    expect(screen.getByTestId('form-save-as-copy')).toBeTruthy();
+    // The draft itself is untouched — every field survives the rejection.
+    expect(screen.getByTestId('steps-editor-text-0')).toHaveProp('value', 'Hacer.');
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-back'));
+    await waitFor(() => screen.getByTestId('step-general'));
+    expect(screen.getByTestId('step-general-title')).toHaveProp('value', 'Editada');
+
+    // Back to the last step — the explicit copy act.
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+    await fireEvent.press(screen.getByTestId('form-save-as-copy'));
+    await waitFor(() => expect(saves.length).toBe(2));
+
+    const copy = saves[1]!;
+    // A NEW `local-` id — never the stale record's id, never a
+    // re-attached migrated clientId (the source id IS its clientId).
+    expect(copy.id).not.toBe(SOURCE_ID);
+    expect(String(copy.id)).toMatch(/^local-/);
+    // The edited content carries verbatim.
+    expect(copy.title).toBe('Editada');
+    // The first (rejected) attempt carried the stale id — the copy act
+    // is what mints the fresh identity.
+    expect(saves[0]!.id).toBe(SOURCE_ID);
+  });
+
+  it('an uncertain copy retried through the same act reuses the minted id — never a duplicate', async () => {
+    const source = seedSource();
+    const saves: Array<Record<string, unknown>> = [];
+    let failures = 0;
+    const store = {
+      ...noPendingWrites,
+      hydrate: async () => ({ status: 'ready' as const, recipes: [source as never] }),
+      save: jest.fn(async (recipe: Record<string, unknown>) => {
+        saves.push(recipe);
+        failures += 1;
+        if (failures === 1) {
+          throw new LocalRecipeStoreError('stale-revision', 'stale');
+        }
+        if (failures === 2) {
+          throw new LocalRecipeStoreError('write-uncertain', 'uncertain');
+        }
+        return recipe as never;
+      }),
+      remove: jest.fn(async () => {}),
+    };
+    mockRouteParams = { id: SOURCE_ID };
+    await renderWithProviders(<RecipeFormScreen />, { store: store as never });
+    await waitFor(() => screen.getByTestId('step-general'));
+    await waitFor(() =>
+      expect(screen.getByTestId('step-general-title')).toHaveProp('value', 'Existente'),
+    );
+    await fireEvent.changeText(screen.getByTestId('step-general-title'), 'Editada');
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(() => screen.getByTestId('form-save-as-copy'));
+    // First copy attempt — uncertain outcome: the copy may already exist.
+    await fireEvent.press(screen.getByTestId('form-save-as-copy'));
+    await waitFor(() => expect(saves.length).toBe(2));
+    const mintedId = saves[1]!.id;
+    expect(String(mintedId)).toMatch(/^local-/);
+    // Retrying the SAME copy act reuses the minted id — a duplicate
+    // copy is never created by retry.
+    await fireEvent.press(screen.getByTestId('form-save-as-copy'));
+    await waitFor(() => expect(saves.length).toBe(3));
+    expect(saves[2]!.id).toBe(mintedId);
+    expect(new Set([saves[1]!.id, saves[2]!.id]).size).toBe(1);
+  });
+});

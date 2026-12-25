@@ -111,6 +111,9 @@ export default function RecipeFormScreen() {
   // validation rule rejected the recipe) — shown under the localized
   // caption so a screenshot pinpoints the failure.
   const [saveErrorDetail, setSaveErrorDetail] = useState<string | null>(null);
+  // E4D.53 — set when a save is rejected as stale; offers "guardar como
+  // copia". Cleared on the next save attempt.
+  const [copyOffered, setCopyOffered] = useState(false);
   const [photoNotice, setPhotoNotice] = useState<MessageKey | null>(null);
   const [photosBusy, setPhotosBusy] = useState(false);
   // The form initializes once per editing session — returning from the
@@ -420,7 +423,7 @@ export default function RecipeFormScreen() {
     updateDraft({ photos, coverPhotoId });
   };
 
-  const onSave = async () => {
+  const onSave = async (copyAsNew = false) => {
     // Synchronous guards — a pending photo pipeline or an in-flight
     // write owns the draft; no second save may start.
     if (savingRef.current || photoBusyRef.current) return;
@@ -435,13 +438,27 @@ export default function RecipeFormScreen() {
     savingRef.current = true;
     setSaving(true);
     setSaveFailed(false);
+    setCopyOffered(false);
     try {
       const now = new Date().toISOString();
       // A synced source keeps its server id and the snapshot rev —
       // the store PATCHes (never a duplicate create) and a record
       // that moved mid-edit conflicts instead of overwriting.
-      const recipe: OwnedRecipe =
-        sourceRecipe != null && isSyncedRecipe(sourceRecipe)
+      const recipe: OwnedRecipe = copyAsNew
+        ? {
+            ...draftToRecipe(draft),
+            // "Guardar como copia" (E4D.53): a NEW `local-` id minted at
+            // this act — never the migrated clientId, never the stale
+            // record's id, never the edit-base revision. The save is a
+            // clean CREATE; remote photo references of the source do not
+            // carry (draftToRecipe folds local files only). The id rides
+            // pendingIdRef like any create so an UNCERTAIN copy retried
+            // through this same act reuses it — never a duplicate.
+            id: (pendingIdRef.current ??= `${LOCAL_RECIPE_ID_PREFIX}${createId()}`),
+            createdAt: now,
+            updatedAt: now,
+          }
+        : sourceRecipe != null && isSyncedRecipe(sourceRecipe)
           ? { ...draftToSyncedRecipe(draft, sourceRecipe), updatedAt: now }
           : {
               ...draftToRecipe(draft, sourceRecipe ?? undefined),
@@ -491,6 +508,21 @@ export default function RecipeFormScreen() {
         // armed, the protection survives every later failure — only a
         // confirmed save clears it.
         uncertainWriteRef.current = true;
+      }
+      // A STALE rejection — the record moved under the draft (synced
+      // conflict, migration release, revision fence): the draft stays
+      // exactly as-is and the designed recovery is the explicit copy
+      // act (E4D.53), never a silent rebase or re-attach.
+      if (reason === 'conflict' || reason === 'stale-revision' || reason === 'released') {
+        setCopyOffered(true);
+      }
+      // A COPY attempt whose landing is uncertain: the copy may already
+      // exist under the minted id. The offer must persist — a retry
+      // through the normal save would re-attack the SOURCE record
+      // (its id wins in the non-copy branch), defeating the recovery.
+      // Only the copy act, reusing the minted id, is the safe retry.
+      if (copyAsNew && reason === 'write-uncertain') {
+        setCopyOffered(true);
       }
       if (reason === 'writes-blocked') {
         // The store refuses further writes until a reliable
@@ -567,10 +599,26 @@ export default function RecipeFormScreen() {
               {t('recipeEditor.saveBlocked')}
             </AppText>
           ) : saveFailed ? (
-            <AppText variant="caption" color="error" testID="form-save-error">
-              {t('recipeEditor.saveError')}
-              {saveErrorDetail ? ` — ${saveErrorDetail}` : ''}
-            </AppText>
+            <View style={styles.saveErrorRow}>
+              <AppText variant="caption" color="error" testID="form-save-error">
+                {copyOffered ? t('recipeEditor.saveConflict') : t('recipeEditor.saveError')}
+                {saveErrorDetail ? ` — ${saveErrorDetail}` : ''}
+              </AppText>
+              {copyOffered ? (
+                <View style={styles.copyRow}>
+                  <AppText variant="caption" color="textSecondary">
+                    {t('recipeEditor.saveConflictHint')}
+                  </AppText>
+                  <Button
+                    title={t('recipeEditor.saveAsCopy')}
+                    variant="secondary"
+                    disabled={saving || photosBusy}
+                    onPress={() => void onSave(true)}
+                    testID="form-save-as-copy"
+                  />
+                </View>
+              ) : null}
+            </View>
           ) : null}
           <View style={styles.navRow}>
             {step > 0 ? (
@@ -602,7 +650,7 @@ export default function RecipeFormScreen() {
                 title={saving ? t('recipeEditor.saving') : t('recipeEditor.save')}
                 loading={saving}
                 disabled={photosBusy}
-                onPress={onSave}
+                onPress={() => void onSave()}
                 testID="form-save"
               />
             )}
@@ -618,6 +666,8 @@ const styles = StyleSheet.create({
   scrollContent: { flexGrow: 1 },
   stack: { gap: spacing.lg, paddingBottom: spacing.lg },
   footer: { paddingTop: spacing.sm },
+  saveErrorRow: { gap: spacing.xs },
+  copyRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' },
   navRow: { flexDirection: 'row', gap: spacing.sm, alignItems: 'center', flexWrap: 'wrap' },
   navSpacer: { flex: 1 },
 });

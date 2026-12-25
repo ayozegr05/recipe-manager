@@ -16,7 +16,7 @@ import type {
   MigrationRun,
 } from './migration-journal';
 import type { LocalRecipe } from '../recipes/data/local-recipe';
-import { MigrationJournalError } from './migration-journal';
+import { MigrationJournalError, TERMINAL_ENTRY_STATUSES } from './migration-journal';
 import { generationOfPublicId } from './recipe-photo-transfer';
 import { ApiError } from '@/lib/api-client';
 
@@ -74,6 +74,8 @@ export class MigrationEngineError extends Error {
       | 'no-run'
       | 'empty-batch'
       | 'unreadable-partition'
+      | 'intents-unresolved'
+      | 'intents-unverified'
       | 'invalid',
     message: string,
   ) {
@@ -1948,6 +1950,33 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         }
       }
     }
+    // Durable run closure (P1, 4D.7r): when EVERY entry is terminal the
+    // batch has no further work — persist `doneAt` inside this same
+    // serialized pass, so no handoff of this engine can be in flight
+    // (each step was awaited) and no ambiguous journal write can race
+    // (the mutation acquires the partition lane behind every settled
+    // write; a never-settling write quarantines the lane and the close
+    // never executes — fail closed). The journal re-validates under the
+    // lane: a non-terminal entry, an in-flight abort or a superseded run
+    // vetoes. Vetoes and write failures are swallowed here — closure is
+    // re-attempted by every later pass (resume/finish/reconcile-drive);
+    // entries preserve their outcomes and evidence verbatim regardless.
+    const closing = currentRun();
+    if (
+      closing != null &&
+      closing.run.id === runId &&
+      closing.run.abortedAt == null &&
+      closing.run.doneAt == null &&
+      closing.run.entries.length > 0 &&
+      closing.run.entries.every((e) => TERMINAL_ENTRY_STATUSES.has(e.status))
+    ) {
+      try {
+        await journal.closeRun(runId);
+      } catch {
+        // Held/vetoed or the write is uncertain — the durable doc is the
+        // truth either way; the next pass re-attempts closure.
+      }
+    }
   }
 
   /**
@@ -2009,6 +2038,38 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         }
         const ids = fresh.status === 'ready' ? fresh.recipes.map((r) => r.id) : [];
         if (ids.length === 0) return { status: 'empty' as const };
+        // Unresolved migration-bound create intents of a PREVIOUS run
+        // block a new batch (4D.7r audit P1): such an intent is bound to
+        // its original `{runId, entrySeq}` — a replay under the new run
+        // can never match it, and minting a fresh create for the same
+        // record would risk duplicating a create whose outcome is still
+        // uncertain. The user resolves them explicitly (review / discard
+        // — never silently, never by default); a CONFLICTED intent is
+        // already terminally settled (never replayable) and does not
+        // block. The veto runs inside the same serialized lane as every
+        // engine pass, so no dispatch of this engine can interleave.
+        // Fail closed on unverifiable intent state (4D.7r3): the
+        // blocking check below reads IN-MEMORY state — meaningful only
+        // when the ledger was verifiably loaded from durable storage.
+        // A store still hydrating (or one whose cache read was corrupt
+        // or timed out) can hold bound intents it has not loaded yet;
+        // starting a batch then would strand them exactly as the audit
+        // describes. Zero startRun, zero journal writes until 'ready'.
+        if (remoteStore.intentsState() !== 'ready') {
+          throw new MigrationEngineError(
+            'intents-unverified',
+            'create-intent ledger not verifiably loaded — refusing to start a batch',
+          );
+        }
+        const blocking = remoteStore
+          .pendingCreates()
+          .filter((c) => c.migration != null && !c.conflicted);
+        if (blocking.length > 0) {
+          throw new MigrationEngineError(
+            'intents-unresolved',
+            'unresolved migration-bound creates of a previous run — resolve them before a new batch',
+          );
+        }
         const run = await journal.startRun(ids);
         await journal.authorizeRun(run.id);
         return { status: 'started' as const, runId: run.id };

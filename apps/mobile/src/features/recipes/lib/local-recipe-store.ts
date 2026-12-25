@@ -46,6 +46,34 @@ import {
 export const LOCAL_RECIPES_STORAGE_KEY = '@recipe-manager/local-recipes/v1';
 /** The guest partition key — the local store's storage key IS the partition. */
 export const GUEST_PARTITION_KEY = LOCAL_RECIPES_STORAGE_KEY;
+
+/**
+ * Guest-partition change notification (4D.7, P2): EVERY write of the
+ * guest partition — saves, removals, migration releases, proof/receipt
+ * appends — funnels through this module's persist lane, so a confirmed
+ * persist is the complete signal for the owning process. The
+ * notification carries no state: subscribers re-read the partition
+ * themselves and fail closed on unreadable/unknown content. Listener
+ * errors never propagate into the writer.
+ */
+const guestPartitionListeners = new Set<() => void>();
+
+export function subscribeGuestPartition(listener: () => void): () => void {
+  guestPartitionListeners.add(listener);
+  return () => {
+    guestPartitionListeners.delete(listener);
+  };
+}
+
+function notifyGuestPartitionChanged(): void {
+  for (const listener of [...guestPartitionListeners]) {
+    try {
+      listener();
+    } catch {
+      // A listener's failure never affects the write that notified it.
+    }
+  }
+}
 export const STORAGE_VERSION = 1;
 const LOAD_TIMEOUT_MS = 2_000;
 
@@ -602,6 +630,7 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
       try {
         await storage.setItem(LOCAL_RECIPES_STORAGE_KEY, expectedRaw);
         lastConfirmedRaw = expectedRaw;
+        notifyGuestPartitionChanged();
       } catch (writeError) {
         // Ambiguous failure: the adapter may have raised AFTER the
         // bytes were already flushed. Read the storage back before
@@ -619,6 +648,7 @@ export function createLocalRecipeStore(storage: StorageAdapter = AsyncStorage): 
         if (raw === expectedRaw) {
           // The candidate snapshot landed despite the reported failure.
           lastConfirmedRaw = expectedRaw;
+          notifyGuestPartitionChanged();
           return;
         }
         if (raw === lastConfirmedRaw) {
