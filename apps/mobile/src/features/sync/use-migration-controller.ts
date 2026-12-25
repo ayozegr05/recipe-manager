@@ -244,7 +244,8 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
     const snap = bundle.journal.snapshot();
     const prog = snap.doc?.run != null ? bundle.engine.progress() : null;
     const pend = hasRemoteSurface(store) ? store.pendingCreates() : [];
-    return `${snap.doc?.writeSeq ?? -1}|${snap.decision}|${snap.pendingWrite}|${prog == null ? '-' : `${prog.done}/${prog.total}/${prog.current}/${prog.held.join(',')}/${prog.review.join(',')}/${prog.conflicted.join(',')}/${prog.deferred.join(',')}`}|${pend.map((p) => `${p.clientId}:${p.held ? 1 : 0}${p.conflicted ? 1 : 0}${p.corrupt ? 1 : 0}:${p.settlement ?? ''}`).join(',')}`;
+    const ledger = hasRemoteSurface(store) ? store.intentsState() : 'n/a';
+    return `${snap.doc?.writeSeq ?? -1}|${snap.decision}|${snap.pendingWrite}|${prog == null ? '-' : `${prog.done}/${prog.total}/${prog.current}/${prog.held.join(',')}/${prog.review.join(',')}/${prog.conflicted.join(',')}/${prog.deferred.join(',')}`}|${pend.map((p) => `${p.clientId}:${p.held ? 1 : 0}${p.conflicted ? 1 : 0}${p.corrupt ? 1 : 0}:${p.settlement ?? ''}`).join(',')}|${ledger}`;
   }, [bundle, store]);
 
   const refresh = useCallback(() => {
@@ -351,6 +352,7 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
       : null;
   const entries: readonly MigrationEntry[] = snapshot?.doc?.run?.entries ?? [];
   const remoteStore = hasRemoteSurface(store) ? store : null;
+  const ledgerState = remoteStore != null ? remoteStore.intentsState() : 'ready';
   const pendingCreates: readonly PendingCreate[] =
     authed && hydrated && remoteStore != null ? remoteStore.pendingCreates() : [];
   const unresolvedMigrationCreates = pendingCreates.filter(
@@ -395,9 +397,11 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
     if (bundle == null || !authed) return IDLE_SURFACE;
     const status: MigrationControllerStatus = hydrationFailed
       ? 'error'
-      : !hydrated
+      : !hydrated || ledgerState === 'loading'
         ? 'loading'
-        : 'ready';
+        : ledgerState === 'unknown'
+          ? 'error'
+          : 'ready';
     return {
       status,
       consent,
@@ -453,6 +457,7 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
     authed,
     hydrationFailed,
     hydrated,
+    ledgerState,
     consent,
     decision,
     promptVisible,

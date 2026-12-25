@@ -75,6 +75,7 @@ export class MigrationEngineError extends Error {
       | 'empty-batch'
       | 'unreadable-partition'
       | 'intents-unresolved'
+      | 'intents-unverified'
       | 'invalid',
     message: string,
   ) {
@@ -2047,6 +2048,19 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
         // already terminally settled (never replayable) and does not
         // block. The veto runs inside the same serialized lane as every
         // engine pass, so no dispatch of this engine can interleave.
+        // Fail closed on unverifiable intent state (4D.7r3): the
+        // blocking check below reads IN-MEMORY state — meaningful only
+        // when the ledger was verifiably loaded from durable storage.
+        // A store still hydrating (or one whose cache read was corrupt
+        // or timed out) can hold bound intents it has not loaded yet;
+        // starting a batch then would strand them exactly as the audit
+        // describes. Zero startRun, zero journal writes until 'ready'.
+        if (remoteStore.intentsState() !== 'ready') {
+          throw new MigrationEngineError(
+            'intents-unverified',
+            'create-intent ledger not verifiably loaded — refusing to start a batch',
+          );
+        }
         const blocking = remoteStore
           .pendingCreates()
           .filter((c) => c.migration != null && !c.conflicted);

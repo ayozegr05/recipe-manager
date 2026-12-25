@@ -41,7 +41,11 @@ import {
   type RecipeStore,
   type StoredRecipe,
 } from '../lib/local-recipe-store';
-import { RemoteRecipeStoreError, type RemoteOwner } from '../lib/remote-recipe-store';
+import {
+  RemoteRecipeStoreError,
+  remoteCacheKey,
+  type RemoteOwner,
+} from '../lib/remote-recipe-store';
 import { RecipesProvider, useRecipes, type RecipesAuthSeam } from '../lib/RecipesProvider';
 import { FavoritesProvider, useFavorites } from '../lib/FavoritesProvider';
 import type { FavoritesRecipesSeam } from '../lib/FavoritesProvider';
@@ -715,6 +719,7 @@ type MigrationEngineDeps = Parameters<typeof createMigrationEngine>[0];
 
 interface CapturedMigration {
   deps: MigrationEngineDeps | null;
+  engine?: ReturnType<typeof createMigrationEngine>;
 }
 
 function MigrationTree({
@@ -739,7 +744,9 @@ function MigrationTree({
           migrationPollIntervalMs={40}
           migrationEngineFactory={(deps) => {
             captured.deps = deps;
-            return createMigrationEngine(deps);
+            const engine = createMigrationEngine(deps);
+            captured.engine = engine;
+            return engine;
           }}
         >
           <CaptureRecipes />
@@ -1296,5 +1303,133 @@ describe('E4D.48 — truthful migration progress across pause/resume', () => {
     const kept = guestNow.recipes.find((x) => x.id === 'local-3') as LocalRecipe | undefined;
     expect(kept?.title).toBe('Edited during migration');
     expect(kept?.migrationReview).toBe(true);
+  });
+});
+
+describe('P1 — hydration interleaving: no batch before verifiable intents (4D.7r3)', () => {
+  it('delayed remote hydration gates UI+engine; release surfaces the blocker; discard allows a clean new run', async () => {
+    // ── Step 1: persist an unresolved migration-bound create intent of
+    // an aborted run — a real uncertain create, then the abort act.
+    const inner = memoryStorage();
+    seedGuestPartition(inner, [makeLocalRecipe('local-h1', 'Held across restart')]);
+    const backend = new FakeRecipesBackend();
+    const { api, gate } = gatedMigrationApi(backend);
+    gate.failCreateTimes = 1;
+    const captured: CapturedMigration = { deps: null };
+    const first = await render(
+      <MigrationTree auth={authSeam(OWNER_A)} api={api} storage={inner} captured={captured} />,
+    );
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    await waitFor(() =>
+      expect(recipesCtx.migration.entries.some((e) => e.status === 'uncertain')).toBe(true),
+    );
+    await act(async () => {
+      await recipesCtx.migration.abortMigration();
+    });
+    await waitFor(() => expect(recipesCtx.migration.decision).toBe('aborted'));
+    const abortedRunId = captured.deps!.journal.snapshot().doc!.run!.id;
+    await act(async () => {
+      first.unmount();
+    });
+
+    // ── Step 2: remount with the remote-store cache read DELAYED while
+    // journal + guest store hydrate normally (different storage keys).
+    let releaseCacheRead!: () => void;
+    const cacheGate = new Promise<void>((resolve) => {
+      releaseCacheRead = resolve;
+    });
+    const delayedStorage = {
+      ...inner,
+      getItem: async (key: string) => {
+        if (key === remoteCacheKey(OWNER_A.userId)) await cacheGate;
+        return inner.getItem(key);
+      },
+    };
+    const captured2: CapturedMigration = { deps: null };
+    await render(
+      <MigrationTree
+        auth={authSeam(OWNER_A)}
+        api={api}
+        storage={delayedStorage}
+        captured={captured2}
+      />,
+    );
+
+    // Journal + guest hydrate: the persisted decision surfaces while the
+    // create-intent ledger is still unverifiable.
+    await waitFor(() => expect(recipesCtx.migration.decision).toBe('aborted'));
+
+    // ── Step 3a: the UI surface stays in honest loading — never a
+    // start act, never a blocked/empty verdict based on half state.
+    expect(recipesCtx.migration.status).toBe('loading');
+    expect(screen.queryByTestId('migration-settings-start')).toBeNull();
+    expect(screen.queryByTestId('migration-settings-blocked')).toBeNull();
+    expect(screen.getByTestId('migration-settings')).toBeTruthy();
+
+    // ── Step 3b: the ENGINE vetoes a direct start — fail closed, zero
+    // startRun, zero journal writes while the ledger is unverifiable.
+    const seqBefore = captured2.deps!.journal.snapshot().doc!.writeSeq;
+    let engineError: { reason?: string } | null = null;
+    await act(async () => {
+      await captured2.engine!.startMigration().catch((e: unknown) => {
+        engineError = e as { reason?: string };
+      });
+    });
+    expect(engineError).toMatchObject({ reason: 'intents-unverified' });
+    // The surface act is equally closed.
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    expect(recipesCtx.migration.actError).toBeTruthy();
+    // Zero journal writes, zero new run — the aborted run is untouched.
+    const snapVetoed = captured2.deps!.journal.snapshot();
+    expect(snapVetoed.doc!.writeSeq).toBe(seqBefore);
+    expect(snapVetoed.doc!.run!.id).toBe(abortedRunId);
+    expect(snapVetoed.decision).toBe('aborted');
+    // And zero create traffic was ever attempted for a new batch.
+    expect(gate.createCalls).toHaveLength(1); // only the session-1 create
+
+    // ── Step 4: release hydration — the persisted intent must surface
+    // as the blocker and the start stays blocked.
+    await act(async () => {
+      releaseCacheRead();
+    });
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    await waitFor(() => expect(recipesCtx.migration.unresolvedMigrationCreates.length).toBe(1));
+    expect(screen.queryByTestId('migration-settings-start')).toBeNull();
+    expect(screen.getByTestId('migration-settings-blocked')).toBeTruthy();
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    expect(recipesCtx.migration.decision).toBe('aborted'); // still no new run
+
+    // ── Step 5: explicit confirmed discard → a new batch starts with a
+    // NEW runId and completes.
+    jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const clientId = recipesCtx.migration.unresolvedMigrationCreates[0]!.clientId;
+    await act(async () => {
+      fireEvent.press(screen.getByTestId(`pending-create-discard-${clientId}`));
+    });
+    const alertCalls = jest.spyOn(Alert, 'alert').mock.calls;
+    const confirm = alertCalls[alertCalls.length - 1]![2]!.find(
+      (b: { style?: string }) => b.style === 'destructive',
+    )!;
+    await act(async () => {
+      confirm.onPress!();
+    });
+    await waitFor(() => expect(recipesCtx.migration.unresolvedMigrationCreates.length).toBe(0));
+    await waitFor(() => expect(screen.getByTestId('migration-settings-start')).toBeTruthy());
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    await waitFor(() => expect(recipesCtx.migration.decision).toBe('done'));
+    const newRunId = captured2.deps!.journal.snapshot().doc!.run!.id;
+    expect(newRunId).not.toBe(abortedRunId);
+    // The batch completed truthfully — the recipe is server-side now.
+    expect(recipesCtx.migration.progress?.done).toBe(1);
+    (Alert.alert as jest.Mock).mockRestore();
   });
 });

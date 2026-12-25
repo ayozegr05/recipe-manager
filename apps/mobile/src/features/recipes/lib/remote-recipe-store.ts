@@ -204,6 +204,18 @@ export interface RemoteRecipeStore extends RecipeStore {
   /** Persisted create intents — held (bound), uncertain or conflicted. */
   pendingCreates(): PendingCreate[];
   /**
+   * Verifiable hydration state of the create-intent ledger (4D.7r3):
+   * `'loading'` — no hydrate ever completed (the in-memory list is
+   * EMPTY BY ABSENCE OF KNOWLEDGE, never proof of zero intents);
+   * `'unknown'` — a hydrate completed but the cache read was
+   * corrupt/timeout/error, so persisted intents cannot be verified;
+   * `'ready'` — the ledger was loaded and validated from durable state
+   * (possibly empty — that IS proof). Fail-closed consumers (the
+   * migration batch veto) must treat anything other than `'ready'` as
+   * "cannot prove zero blocking intents".
+   */
+  intentsState(): 'loading' | 'unknown' | 'ready';
+  /**
    * Engine-driven replay of a migration-bound create (§10): the binding
    * must match the persisted `{runId, entrySeq}` EXACTLY and `authorize`
    * is re-evaluated immediately before every transport handoff. Any
@@ -403,6 +415,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
   const { isOwner } = deps;
 
   let hydrated = false;
+  let intentsVerifiable: 'loading' | 'unknown' | 'ready' = 'loading';
   let writeAllowed = false;
   // True while the committed cache may diverge from persisted state —
   // cleared only by a reliable hydrate (mirrors the local store).
@@ -1165,9 +1178,15 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       if (file === 'corrupt' || file === 'timeout' || file === 'error') {
         hydrated = true;
         writeAllowed = false;
+        // The ledger is NOT verifiable from this read — unless a
+        // previous successful hydrate already loaded it (its in-memory
+        // state is still the verified one: a failed re-read does not
+        // erase verified knowledge, it proves nothing new either way).
+        if (intentsVerifiable === 'loading') intentsVerifiable = 'unknown';
         return { status: file, recipes: [] };
       }
       hydrated = true;
+      intentsVerifiable = 'ready';
       if (file) {
         cache = file.recipes;
         sinceSeq = file.sinceSeq;
@@ -1482,6 +1501,10 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         () => undefined,
       );
       return run;
+    },
+
+    intentsState(): 'loading' | 'unknown' | 'ready' {
+      return intentsVerifiable;
     },
 
     pendingCreates(): PendingCreate[] {

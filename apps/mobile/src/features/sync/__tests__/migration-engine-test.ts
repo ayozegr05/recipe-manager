@@ -44,6 +44,7 @@ import {
 } from '../../recipes/lib/local-recipe-store';
 import {
   createRemoteRecipeStore,
+  remoteCacheKey,
   type RemoteOwner,
   type RemoteRecipeStore,
 } from '../../recipes/lib/remote-recipe-store';
@@ -1478,5 +1479,73 @@ describe('new batch after abort with uncertain create (P1 — 4D.7r2)', () => {
       .pendingCreates()
       .filter((c) => c.migration != null && !c.conflicted);
     expect(blocking).toHaveLength(0);
+  });
+});
+
+// ─── Fail-closed start while intent state is unverifiable (P1, 4D.7r3) ───
+
+describe('start vetoed until the intent ledger is verifiably hydrated (P1 — 4D.7r3)', () => {
+  const buildUnhydrated = async (corruptCache: boolean) => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    const seam = ownerSeam(OWNER);
+    const { api, gate } = gatedApi(backend);
+    const journal = createMigrationJournal(storage, OWNER.userId);
+    const localStore = createLocalRecipeStore(storage);
+    if (corruptCache) {
+      storage.map.set(remoteCacheKey(OWNER.userId), '{not json');
+    }
+    const remoteStore = createRemoteRecipeStore({
+      api,
+      authedRequest: (run) => seam.authedRequest(run),
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+    });
+    const favorites = createFavoritesStore(storage);
+    const engine = createMigrationEngine({
+      journal,
+      localStore,
+      remoteStore,
+      favorites,
+      storage,
+      isOwner: seam.isOwner,
+    });
+    await journal.hydrate();
+    await localStore.hydrate();
+    return { storage, backend, seam, journal, localStore, remoteStore, favorites, engine, gate };
+  };
+
+  it('ledger still LOADING (hydrate never settled) → veto intents-unverified, zero journal writes', async () => {
+    const h = await buildUnhydrated(false);
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    // The remote store was NEVER hydrated — its in-memory ledger reads
+    // empty but proves nothing. intentsState is 'loading'.
+    expect(h.remoteStore.intentsState()).toBe('loading');
+    await expect(h.engine.startMigration()).rejects.toMatchObject({
+      reason: 'intents-unverified',
+    });
+    // Zero writes: no run exists at all.
+    expect(h.journal.snapshot().doc?.run ?? null).toBeNull();
+    // Once the ledger verifiably loads (empty), the same act proceeds.
+    await h.remoteStore.hydrate();
+    expect(h.remoteStore.intentsState()).toBe('ready');
+    await h.engine.startMigration();
+    expect(journalDoc(h).run).toBeTruthy();
+  });
+
+  it('cache CORRUPT on first hydrate → ledger unknown → veto persists until a verifiable read', async () => {
+    const h = await buildUnhydrated(true);
+    const a = makeLocalRecipe('A');
+    await seedRecipes(h, [a]);
+    await h.remoteStore.hydrate();
+    // The first read of the cache was corrupt — the ledger state is
+    // unknown, never a guessed empty.
+    expect(h.remoteStore.intentsState()).toBe('unknown');
+    await expect(h.engine.startMigration()).rejects.toMatchObject({
+      reason: 'intents-unverified',
+    });
+    expect(h.journal.snapshot().doc?.run ?? null).toBeNull();
   });
 });
