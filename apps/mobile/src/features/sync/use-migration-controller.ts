@@ -364,7 +364,13 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
   const quarantined = snapshot?.quarantined === true;
 
   const promptVisible = useMemo(() => {
-    if (!hydrated || quarantined || migratableCount < 1) return false;
+    // The prompt is itself a start surface: it stays hidden until the
+    // create-intent ledger is VERIFIABLY loaded (4D.7r4) — otherwise
+    // the user would see a 'Sync now' act that can only error out.
+    // Fail closed: 'loading'/'unknown' never count as an empty ledger;
+    // when the state turns 'ready' the memo recomputes and the prompt
+    // appears if the consent conditions hold.
+    if (!hydrated || quarantined || ledgerState !== 'ready' || migratableCount < 1) return false;
     if (decision === 'prompt') return true;
     // 'later' suppresses ONLY within the sign-in it was chosen — the
     // marker records gen|sid|userId; a rotated binding re-prompts (§3).
@@ -372,7 +378,16 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
       return laterMarker != null ? laterMarker !== ownerKey : true;
     }
     return false;
-  }, [hydrated, quarantined, migratableCount, decision, consent, laterMarker, ownerKey]);
+  }, [
+    hydrated,
+    quarantined,
+    ledgerState,
+    migratableCount,
+    decision,
+    consent,
+    laterMarker,
+    ownerKey,
+  ]);
 
   const runAct = useCallback(
     async (act: () => Promise<void>) => {

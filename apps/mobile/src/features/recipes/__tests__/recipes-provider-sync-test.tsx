@@ -1433,3 +1433,120 @@ describe('P1 — hydration interleaving: no batch before verifiable intents (4D.
     (Alert.alert as jest.Mock).mockRestore();
   });
 });
+
+describe('P1 — prompt gating on verifiable intent ledger (4D.7r4)', () => {
+  const delayedCacheStorage = (
+    inner: ReturnType<typeof memoryStorage>,
+    gate: Promise<void>,
+  ): ReturnType<typeof memoryStorage> => ({
+    ...inner,
+    getItem: async (key: string) => {
+      if (key === remoteCacheKey(OWNER_A.userId)) await gate;
+      return inner.getItem(key);
+    },
+  });
+
+  it('pending consent + guest recipes + cache read HELD → loading, no prompt, zero journal writes', async () => {
+    const inner = memoryStorage();
+    seedGuestPartition(inner, [makeLocalRecipe('local-g1', 'Guest held')]);
+    const backend = new FakeRecipesBackend();
+    const { api } = gatedMigrationApi(backend);
+    let releaseCacheRead!: () => void;
+    const cacheGate = new Promise<void>((resolve) => {
+      releaseCacheRead = resolve;
+    });
+    const captured: CapturedMigration = { deps: null };
+    await render(
+      <MigrationTree
+        auth={authSeam(OWNER_A)}
+        api={api}
+        storage={delayedCacheStorage(inner, cacheGate)}
+        captured={captured}
+      />,
+    );
+    // Journal + guest hydrate: the count surfaces — but the ledger is
+    // not verifiable yet, so the surface stays loading and the prompt
+    // (a start surface itself) never appears.
+    await waitFor(() => expect(recipesCtx.migration.migratableCount).toBe(1));
+    expect(recipesCtx.migration.status).toBe('loading');
+    expect(recipesCtx.migration.promptVisible).toBe(false);
+    expect(screen.queryByTestId('migration-prompt')).toBeNull();
+    expect(screen.queryByTestId('migration-sync-now')).toBeNull();
+    // Even the programmatic surface act vetoes — zero startRun, zero
+    // journal writes caused by the act (the initial consent-pending
+    // doc is hydration state; its writeSeq must not move at all).
+    const beforeAct1 = JSON.stringify(captured.deps!.journal.snapshot().doc);
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    expect(recipesCtx.migration.actError).toBeTruthy();
+    expect(JSON.stringify(captured.deps!.journal.snapshot().doc)).toBe(beforeAct1);
+    expect(captured.deps!.journal.snapshot().doc!.run).toBeNull();
+    releaseCacheRead(); // release so unmount leaves nothing hanging
+  });
+
+  it('pending consent + guest recipes + CORRUPT cache → error, prompt/start hidden, zero writes', async () => {
+    const inner = memoryStorage();
+    seedGuestPartition(inner, [makeLocalRecipe('local-g2', 'Guest corrupt')]);
+    inner.map.set(remoteCacheKey(OWNER_A.userId), '{not json');
+    const backend = new FakeRecipesBackend();
+    const { api } = gatedMigrationApi(backend);
+    const captured: CapturedMigration = { deps: null };
+    await render(
+      <MigrationTree auth={authSeam(OWNER_A)} api={api} storage={inner} captured={captured} />,
+    );
+    // The first cache read is corrupt — the ledger state is unknown,
+    // never a guessed empty: the surface fails closed to error.
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('error'));
+    expect(recipesCtx.migration.promptVisible).toBe(false);
+    expect(screen.queryByTestId('migration-prompt')).toBeNull();
+    expect(screen.queryByTestId('migration-sync-now')).toBeNull();
+    expect(screen.queryByTestId('migration-settings-start')).toBeNull();
+    const beforeAct2 = JSON.stringify(captured.deps!.journal.snapshot().doc);
+    await act(async () => {
+      await recipesCtx.migration.startMigration();
+    });
+    expect(recipesCtx.migration.actError).toBeTruthy();
+    expect(JSON.stringify(captured.deps!.journal.snapshot().doc)).toBe(beforeAct2);
+    expect(captured.deps!.journal.snapshot().doc!.run).toBeNull();
+  });
+
+  it('after a valid empty-ledger read releases, the prompt appears and the explicit act works', async () => {
+    const inner = memoryStorage();
+    seedGuestPartition(inner, [makeLocalRecipe('local-g3', 'Guest released')]);
+    const backend = new FakeRecipesBackend();
+    const { api } = gatedMigrationApi(backend);
+    let releaseCacheRead!: () => void;
+    const cacheGate = new Promise<void>((resolve) => {
+      releaseCacheRead = resolve;
+    });
+    const captured: CapturedMigration = { deps: null };
+    await render(
+      <MigrationTree
+        auth={authSeam(OWNER_A)}
+        api={api}
+        storage={delayedCacheStorage(inner, cacheGate)}
+        captured={captured}
+      />,
+    );
+    await waitFor(() => expect(recipesCtx.migration.migratableCount).toBe(1));
+    expect(recipesCtx.migration.promptVisible).toBe(false);
+    expect(screen.queryByTestId('migration-prompt')).toBeNull();
+    // Release — the cache simply does not exist yet (valid empty
+    // ledger): the gating recomputes and the prompt appears.
+    await act(async () => {
+      releaseCacheRead();
+    });
+    await waitFor(() => expect(recipesCtx.migration.status).toBe('ready'));
+    await waitFor(() => expect(recipesCtx.migration.promptVisible).toBe(true));
+    expect(screen.getByTestId('migration-prompt')).toBeTruthy();
+    // The explicit act works: sync-now drives the batch to completion.
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('migration-sync-now'));
+    });
+    await waitFor(() => expect(recipesCtx.migration.decision).toBe('done'));
+    expect(captured.deps!.journal.snapshot().doc!.run).toBeTruthy();
+    expect(recipesCtx.migration.progress?.done).toBe(1);
+    expect(recipesCtx.migration.promptVisible).toBe(false);
+  });
+});
