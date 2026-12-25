@@ -449,7 +449,7 @@ export const es: Messages = {
   'migration.progress.abortPending': 'Cancelando…',
   'migration.progress.aborted': 'Sincronización cancelada',
   'migration.progress.abortedBody':
-    'Las recetas sin terminar se conservan en este dispositivo. Puedes reanudar para completarlas.',
+    'Las recetas ya sincronizadas permanecen en tu cuenta. Las demás siguen en este dispositivo. Una sincronización cancelada no se puede reanudar.',
   'migration.progress.done': 'Sincronización completada',
   'migration.progress.doneBody': {
     one: '%{count} receta sincronizada con tu cuenta.',

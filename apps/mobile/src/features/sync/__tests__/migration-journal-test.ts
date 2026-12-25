@@ -4,11 +4,15 @@ let mockUuidCounter = 0;
 jest.mock('expo-crypto', () => ({ randomUUID: () => `uuid-${++mockUuidCounter}` }));
 
 import {
+  canFinishEntryWithoutPhotos,
   createMigrationJournal,
+  entryHasPhotoFailureEvidence,
   migrationJournalKey,
   readProtectedPhotoNames,
   MIGRATION_JOURNAL_VERSION,
+  type MigrationEntry,
   type MigrationJournalFile,
+  type MigrationPhoto,
 } from '../migration-journal';
 import type { LocalRecipe } from '../../recipes/data/local-recipe';
 import { memoryStorage } from '@/test-utils/fake-recipes-backend';
@@ -974,5 +978,71 @@ describe('readProtectedPhotoNames — obligation protection seam (4D.4: E4D.89�
     storage.map.set('@recipe-manager/local-recipes/user-c/v1', '{}');
     const withNoise = await readProtectedPhotoNames(storage);
     expect(withNoise.status).toBe('ok');
+  });
+});
+
+describe('canFinishEntryWithoutPhotos — act availability evidence (4D.7 fix 3-B)', () => {
+  const photo = (over: Partial<MigrationPhoto>): MigrationPhoto => ({
+    photoId: 'p1',
+    fileName: 'a.jpg',
+    state: 'pending',
+    ...over,
+  });
+  const entry = (over: Partial<MigrationEntry>): MigrationEntry => ({
+    seq: 0,
+    localId: 'local-x',
+    clientId: 'local-x',
+    status: 'photos',
+    ...over,
+  });
+
+  it('true only for photos entry with journaled photo failure and no register-dispatched', () => {
+    expect(
+      canFinishEntryWithoutPhotos(
+        entry({ photos: [photo({ lastError: { code: 'upload-uncertain', at: 1 } })] }),
+      ),
+    ).toBe(true);
+  });
+
+  it('false without failure evidence — a transfer merely in progress is not abandonable', () => {
+    expect(canFinishEntryWithoutPhotos(entry({ photos: [photo({})] }))).toBe(false);
+    expect(canFinishEntryWithoutPhotos(entry({ photos: [] }))).toBe(false);
+  });
+
+  it('false outside photos status regardless of evidence', () => {
+    for (const status of ['done', 'cleanup', 'review', 'created'] as const) {
+      expect(
+        canFinishEntryWithoutPhotos(
+          entry({ status, photos: [photo({ lastError: { code: 'x', at: 1 } })] }),
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it('FALSE when any photo is register-dispatched — the uncertain landing holds the act', () => {
+    expect(
+      canFinishEntryWithoutPhotos(
+        entry({
+          photos: [
+            photo({ photoId: 'p1', lastError: { code: 'attempts-exhausted', at: 1 } }),
+            photo({ photoId: 'p2', state: 'register-dispatched' }),
+          ],
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('entry-level lastError alone does NOT enable the act — evidence lives at photo level', () => {
+    expect(
+      canFinishEntryWithoutPhotos(entry({ lastError: { code: 'x', at: 1 }, photos: [photo({})] })),
+    ).toBe(false);
+  });
+
+  it('entryHasPhotoFailureEvidence reads the real per-photo field', () => {
+    expect(
+      entryHasPhotoFailureEvidence(entry({ photos: [photo({ lastError: { code: 'x', at: 1 } })] })),
+    ).toBe(true);
+    expect(entryHasPhotoFailureEvidence(entry({ photos: [photo({})] }))).toBe(false);
+    expect(entryHasPhotoFailureEvidence(entry({}))).toBe(false);
   });
 });

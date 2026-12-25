@@ -118,3 +118,57 @@ describe('loadLanguagePreference', () => {
     spy.mockRestore();
   });
 });
+
+describe('migration abort copy truthfulness (4D.7 fix 3-C)', () => {
+  // A cancelled run is TERMINAL by design — no resume exists for it.
+  // The copy must never promise one, in any catalog.
+  const flattenOne = (catalog: Record<string, unknown>, prefix = ''): Record<string, unknown> =>
+    Object.entries(catalog).reduce<Record<string, unknown>>((acc, [k, v]) => {
+      const path = `${prefix}${k}`;
+      if (typeof v === 'object' && v !== null) {
+        Object.assign(acc, flattenOne(v as Record<string, unknown>, `${path}.`));
+      } else {
+        acc[path] = v;
+      }
+      return acc;
+    }, {});
+
+  it('abortedBody never promises resumption and states the terminal truth — EN+ES', () => {
+    for (const [catalog, noWords, yesWords] of [
+      [
+        en,
+        ['you can resume', 'can resume to', 'resume to finish'],
+        ['cannot be resumed', 'stay in your account', 'remain on this device'],
+      ],
+      [
+        es,
+        ['reanudar para', 'puedes reanudar'],
+        ['no se puede reanudar', 'permanecen en tu cuenta', 'siguen en este dispositivo'],
+      ],
+    ] as const) {
+      const body = String(
+        flattenOne(catalog as Record<string, unknown>)['migration.progress.abortedBody'] ?? '',
+      ).toLowerCase();
+      expect(body.length).toBeGreaterThan(0);
+      for (const bad of noWords) {
+        // EN forbids the bare promise word entirely; ES forbids the
+        // promise phrasing while allowing the terminal negation.
+        expect(body.includes(bad.toLowerCase())).toBe(false);
+      }
+      for (const good of yesWords) {
+        expect(body).toContain(good.toLowerCase());
+      }
+    }
+  });
+
+  it('abortedBody does not promise that a new run is always available', () => {
+    for (const catalog of [en, es]) {
+      const body = String(
+        flattenOne(catalog as Record<string, unknown>)['migration.progress.abortedBody'] ?? '',
+      );
+      // Unresolved create intents can block a new batch — the copy must
+      // stay silent about future runs rather than promise one.
+      expect(body).not.toMatch(/whenever|siempre que|cuando quieras|any ?time/i);
+    }
+  });
+});

@@ -441,7 +441,7 @@ export const en = {
   'migration.progress.abortPending': 'Cancelling…',
   'migration.progress.aborted': 'Synchronization cancelled',
   'migration.progress.abortedBody':
-    'Unfinished recipes are kept on this device. You can resume to finish them.',
+    'Recipes already synced stay in your account. The rest remain on this device. A cancelled synchronization cannot be resumed.',
   'migration.progress.done': 'Synchronization complete',
   'migration.progress.doneBody': {
     one: '%{count} recipe synced to your account.',

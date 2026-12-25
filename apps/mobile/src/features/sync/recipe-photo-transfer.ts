@@ -15,6 +15,7 @@ import {
 } from '@/lib/api-client';
 import {
   assertUploadUrl,
+  buildPhotoUploadFormData,
   expoUploadTransport,
   type ProviderUploadTransport,
 } from '../recipes/lib/recipe-photo-upload';
@@ -125,13 +126,7 @@ export async function uploadMigrationPhoto(input: MigrationPhotoUploadInput): Pr
   timedOut.catch(() => {});
 
   try {
-    const form = new FormData();
-    for (const [key, value] of Object.entries(input.fields)) form.append(key, value);
-    form.append('file', {
-      uri: input.file.uri,
-      name: input.file.name,
-      type: input.file.mimeType,
-    } as unknown as Blob);
+    const form = buildPhotoUploadFormData(input.fields, input.file);
 
     const exchange = async () => {
       try {

@@ -883,6 +883,12 @@ export function createMigrationEngine(deps: MigrationEngineDeps) {
     photoId: string,
     code: string,
   ): Promise<void> {
+    // Evidence is durable truth, not a heartbeat: re-marking the SAME
+    // code adds nothing and a stuck photo would otherwise rewrite the
+    // journal on EVERY drive pass forever — unbounded storage churn and
+    // constant re-renders on device (4D.7 fix 3-B supporting fix).
+    const existing = freshPhotoOf(runId, seq, photoId);
+    if (existing?.photo.lastError?.code === code) return;
     const at = photosDeps?.now?.() ?? Date.now();
     await writePhotoState(
       runId,

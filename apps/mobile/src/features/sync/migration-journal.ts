@@ -170,6 +170,40 @@ export interface MigrationEntry {
   lastObservedOutcome?: string;
 }
 
+/**
+ * Evidence derivation (4D.7 physical-acceptance fix 3-B): per-photo
+ * failure is journaled at `photos[i].lastError` — NEVER at entry level
+ * — so any surface reasoning about photo failure must read the real
+ * evidence, not the wrong field.
+ */
+export function entryHasPhotoFailureEvidence(entry: MigrationEntry): boolean {
+  return (entry.photos ?? []).some((p) => p.lastError != null);
+}
+
+/**
+ * Availability of the explicit "finish without photos" act, derived
+ * from the REAL photo/engine state — mirroring exactly what the
+ * engine's act can honor:
+ *
+ *  - the entry must actually be awaiting its photos;
+ *  - at least one photo must carry journaled failure evidence (a
+ *    recoverable sign/upload/provenance failure the act abandons) —
+ *    a transfer merely in progress is NOT abandonable evidence;
+ *  - NO photo may be `register-dispatched`: its register was already
+ *    sent and the outcome is uncertain — the server may still bind
+ *    the bytes, so offering the act would promise a false "without
+ *    photos" outcome and risk discarding blobs a durable reference
+ *    needs. The engine HOLDs such entries; the UI must not offer the
+ *    act either.
+ */
+export function canFinishEntryWithoutPhotos(entry: MigrationEntry): boolean {
+  if (entry.status !== 'photos') return false;
+  const photos = entry.photos ?? [];
+  if (!photos.some((p) => p.lastError != null)) return false;
+  if (photos.some((p) => p.state === 'register-dispatched')) return false;
+  return true;
+}
+
 export interface MigrationRun {
   /** `mr-run-<uuid>`. */
   id: string;

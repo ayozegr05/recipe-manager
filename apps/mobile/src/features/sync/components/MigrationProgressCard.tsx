@@ -16,7 +16,12 @@ import { useI18n } from '@/i18n';
 import type { MessageKey } from '@/i18n/locales/en';
 import { spacing } from '@/design-system/tokens';
 import { AppText, Badge, Button, Card, ProgressBar } from '@/design-system/components';
-import type { MigrationEntry, MigrationEntryStatus } from '../migration-journal';
+import {
+  canFinishEntryWithoutPhotos,
+  entryHasPhotoFailureEvidence,
+  type MigrationEntry,
+  type MigrationEntryStatus,
+} from '../migration-journal';
 import type { MigrationSurface } from '../use-migration-controller';
 
 function entryTitle(entry: MigrationEntry, untitled: string): string {
@@ -54,8 +59,9 @@ function labelFor(entry: MigrationEntry): EntryLabel {
       };
     case 'photos':
       // A photo flow that cannot prove its outcome is NOT "in progress"
-      // — the journal evidence decides the honest label.
-      if (entry.lastError != null) {
+      // — the journal evidence decides the honest label. Per-photo
+      // failure is journaled at photos[i].lastError, not entry level.
+      if (entry.lastError != null || entryHasPhotoFailureEvidence(entry)) {
         return {
           key: 'migration.entry.photosHeld',
           badgeVariant: 'error',
@@ -112,7 +118,10 @@ export function MigrationProgressCard({ migration }: { migration: MigrationSurfa
   const attentionSeqs = [...progress.review, ...progress.conflicted, ...progress.deferred];
   const heldSeqs = progress.held.filter((seq) => {
     const entry = entriesBySeq.get(seq);
-    return entry != null && (entry.status === 'photos' || entry.lastError != null);
+    return (
+      entry != null &&
+      (entry.status === 'photos' || entry.lastError != null || entryHasPhotoFailureEvidence(entry))
+    );
   });
 
   const confirmAbort = () =>
@@ -224,8 +233,7 @@ export function MigrationProgressCard({ migration }: { migration: MigrationSurfa
                           {t(label.hintKey)}
                         </AppText>
                       ) : null}
-                      {entry.status === 'photos' &&
-                      entry.lastError != null &&
+                      {canFinishEntryWithoutPhotos(entry) &&
                       !terminal &&
                       decision !== 'abort-pending' ? (
                         <Button

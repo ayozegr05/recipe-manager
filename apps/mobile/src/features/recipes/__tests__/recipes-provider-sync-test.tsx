@@ -51,7 +51,7 @@ import { FavoritesProvider, useFavorites } from '../lib/FavoritesProvider';
 import type { FavoritesRecipesSeam } from '../lib/FavoritesProvider';
 import type { RecipesApi } from '../lib/sync-client';
 import { FakeRecipesBackend, memoryStorage } from '@/test-utils/fake-recipes-backend';
-import { createMigrationEngine } from '@/features/sync/migration-engine';
+import { createMigrationEngine, type MigrationPhotoDeps } from '@/features/sync/migration-engine';
 import { MigrationPromptCard } from '@/features/sync/components/MigrationPromptCard';
 import { MigrationProgressCard } from '@/features/sync/components/MigrationProgressCard';
 import { PendingCreatesBanner } from '@/features/sync/components/PendingCreatesBanner';
@@ -727,11 +727,13 @@ function MigrationTree({
   api,
   storage,
   captured,
+  photoDeps = null,
 }: PropsWithChildren<{
   auth: RecipesAuthSeam | null;
   api: RecipesApi;
   storage: ReturnType<typeof memoryStorage>;
   captured: CapturedMigration;
+  photoDeps?: MigrationPhotoDeps | null;
 }>) {
   return (
     <ThemeProvider>
@@ -740,7 +742,7 @@ function MigrationTree({
           auth={auth}
           api={api}
           storage={storage}
-          migrationPhotoDeps={null}
+          migrationPhotoDeps={photoDeps}
           migrationPollIntervalMs={40}
           migrationEngineFactory={(deps) => {
             captured.deps = deps;
