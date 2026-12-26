@@ -12,6 +12,7 @@ import {
   deleteEligiblePhotos,
   listEligiblePhotos,
   type DeleteResult,
+  type ManagePhotosDeps,
   type PhotoListing,
 } from './manage-photos';
 import { createRemotePhotoVerifier } from './manage-photos-remote';
@@ -33,26 +34,33 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function ManagePhotosScreen() {
+export function ManagePhotosScreen({
+  depsOverride,
+}: {
+  /** Test seam — replaces the production wiring entirely. */
+  depsOverride?: ManagePhotosDeps;
+} = {}) {
   const { t } = useI18n();
   const { colors } = useTheme();
   const auth = useAuth();
 
-  const deps = useMemo(
-    () => ({
-      storage: AsyncStorage,
-      fs: createManagedPhotosFs(),
-      verifyRemote: createRemotePhotoVerifier({
-        api: getDefaultApiClient(),
-        authedRequest: (run) => auth.authedRequest(run),
-      }),
-    }),
-    [auth],
+  const deps = useMemo<ManagePhotosDeps>(
+    () =>
+      depsOverride ?? {
+        storage: AsyncStorage,
+        fs: createManagedPhotosFs(),
+        verifyRemote: createRemotePhotoVerifier({
+          api: getDefaultApiClient(),
+          authedRequest: (run) => auth.authedRequest(run),
+        }),
+      },
+    [auth, depsOverride],
   );
 
   const [listing, setListing] = useState<PhotoListing | null>(null);
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
+  const [deletionFailed, setDeletionFailed] = useState(false);
   const [lastResult, setLastResult] = useState<DeleteResult | null>(null);
 
   const refresh = useCallback(async () => {
@@ -75,12 +83,22 @@ export function ManagePhotosScreen() {
   const runDeletion = useCallback(async () => {
     if (listing == null || listing.status !== 'ok') return;
     setDeleting(true);
+    setDeletionFailed(false);
     try {
       const result = await deleteEligiblePhotos(
         listing.eligible.map((f) => f.fileName),
         deps,
       );
       setLastResult(result);
+    } catch {
+      // Exceptional rejection (e.g. the hash failing mid-revalidation):
+      // NOTHING is confirmed deleted — clear any stale result, surface
+      // the failure honestly and invalidate the previous listing; the
+      // refresh below re-derives the state safely (or keeps the action
+      // disabled behind the error surface).
+      setLastResult(null);
+      setDeletionFailed(true);
+      setListing(null);
     } finally {
       setDeleting(false);
     }
@@ -112,6 +130,14 @@ export function ManagePhotosScreen() {
       <AppText variant="body" color="textSecondary" style={styles.intro}>
         {t('settings.managePhotos.intro')}
       </AppText>
+
+      {deletionFailed && (
+        <Card style={styles.resultCard}>
+          <AppText variant="body" color="error" testID="manage-photos-delete-error">
+            {t('settings.managePhotos.deleteError')}
+          </AppText>
+        </Card>
+      )}
 
       {loading ? (
         <Card>

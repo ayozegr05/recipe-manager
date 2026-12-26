@@ -199,6 +199,25 @@ describe('migration abort copy truthfulness (4D.7 fix 3-C)', () => {
     }
   });
 
+  it('managePhotos result.partial stays neutral for EVERY kept reason — EN+ES', () => {
+    // Files are kept for many reasons — referenced, protected, in-use,
+    // hash mismatch, remote unverified, delete-failed. The partial
+    // result copy must not single out verification as the cause.
+    for (const catalog of [en, es]) {
+      const flat = catalog as unknown as Record<string, string>;
+      const text = String(flat['settings.managePhotos.result.partial'] ?? '').toLowerCase();
+      expect(text.length).toBeGreaterThan(0);
+      expect(text).not.toMatch(
+        /no longer verif|ya no se pudieron verificar|cannot verify|no se puede verificar/,
+      );
+      if (catalog === en) {
+        expect(text).toContain('kept for safety');
+      } else {
+        expect(text).toContain('conservadas por seguridad');
+      }
+    }
+  });
+
   it('abortedBody does not promise that a new run is always available', () => {
     for (const catalog of [en, es]) {
       const body = String(

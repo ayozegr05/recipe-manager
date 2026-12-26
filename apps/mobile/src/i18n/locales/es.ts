@@ -316,7 +316,9 @@ export const es: Messages = {
       'Se eliminaron %{count} copias locales. Sus fotos remotas se verificaron como disponibles justo antes del borrado.',
   },
   'settings.managePhotos.result.partial':
-    'Eliminadas %{deleted}; %{kept} conservadas — ya no se pudieron verificar.',
+    'Eliminadas %{deleted}; %{kept} conservadas por seguridad.',
+  'settings.managePhotos.deleteError':
+    'No se pudo completar el borrado. No hay nada confirmado como eliminado — la lista se derivó de nuevo.',
   'credits.title': 'Créditos de imágenes',
   'credits.recipes': 'Fotografías de recetas',
   'credits.ingredients': 'Fotografías de ingredientes',

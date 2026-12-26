@@ -314,8 +314,10 @@ export const en = {
     other:
       'Deleted %{count} local copies. Their remote photos were verified as available just before deletion.',
   },
-  'settings.managePhotos.result.partial':
-    'Deleted %{deleted}; %{kept} kept — they no longer verified.',
+  'settings.managePhotos.result.partial': 'Deleted %{deleted}; %{kept} kept for safety.',
+  'settings.managePhotos.deleteError':
+    'The deletion could not be completed. Nothing is confirmed deleted — the list was derived again.',
+
   'credits.title': 'Image credits',
   'credits.recipes': 'Recipe photos',
   'credits.ingredients': 'Ingredient photos',
