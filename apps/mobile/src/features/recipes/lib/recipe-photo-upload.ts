@@ -1,3 +1,4 @@
+import { File } from 'expo-file-system';
 import {
   recipeSchema,
   signPhotoResponseSchema,
@@ -123,6 +124,39 @@ export function assertUploadUrl(
 }
 
 /**
+ * Builds the signed multipart payload with a bytes-capable file part.
+ *
+ * Why not the React Native `{ uri, name, type }` convention: expo/fetch
+ * converts FormData through `convertFormDataAsync`, which supports
+ * strings, Blobs and objects exposing a `bytes()` method (expo's own
+ * converter contract, exercised in expo's test suite). The RN `{uri}`
+ * shape is rejected with `Unsupported FormDataPart implementation`
+ * BEFORE any network access — bytes never leave the device
+ * (expo/expo#33134, physical-acceptance finding 4D.7 3-A).
+ *
+ * The part is a plain object implementing that contract: `bytes()`
+ * lazily streams the REAL file bytes through expo-file-system at
+ * dispatch time — never a copy detached from the frozen per-attempt
+ * payload — while `name`/`type` control the multipart framing exactly
+ * as before. Nothing here downgrades failures: a read error rejects
+ * the dispatch promise like any transport failure.
+ */
+export function buildPhotoUploadFormData(
+  fields: Record<string, string>,
+  file: { uri: string; name: string; mimeType: string },
+): FormData {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.append(key, value);
+  const filePart = {
+    bytes: (): Promise<Uint8Array> => new File(file.uri).bytes(),
+    name: file.name,
+    type: file.mimeType,
+  };
+  form.append('file', filePart as unknown as Blob);
+  return form;
+}
+
+/**
  * sign → upload → register. The photoId/publicId bound at sign time is
  * echoed verbatim to register — the server re-proves the grant inside
  * its atomic commit, so a stale or foreign upload is rejected there.
@@ -161,13 +195,11 @@ export async function uploadRecipePhoto(
   timedOut.catch(() => {});
 
   try {
-    const form = new FormData();
-    for (const [key, value] of Object.entries(upload.fields)) form.append(key, value);
-    form.append('file', {
+    const form = buildPhotoUploadFormData(upload.fields, {
       uri: opts.file.uri,
       name: opts.file.name ?? 'photo.jpg',
-      type: opts.file.mimeType ?? 'image/jpeg',
-    } as unknown as Blob);
+      mimeType: opts.file.mimeType ?? 'image/jpeg',
+    });
 
     const exchange = async () => {
       try {
