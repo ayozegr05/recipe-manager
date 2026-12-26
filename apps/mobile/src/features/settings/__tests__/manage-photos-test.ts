@@ -589,6 +589,115 @@ describe('deletion honesty (E4D.116 + per-file outcomes)', () => {
     expect(relisting.eligible.map((f) => f.fileName)).toEqual(['b.jpg']);
   });
 
+  // ── Fresh protection re-check inside the delete hold (P1 fix) ────────
+
+  describe('fresh protection immediately before each delete (registry re-check)', () => {
+    /**
+     * Deterministic interleaving: verifyRemote pends mid-evaluation →
+     * the file is draft-registered while the predicate awaits → the
+     * registry snapshot taken at evaluation start is stale. The fresh
+     * re-check synchronous with the delete invocation must veto.
+     */
+    function gatedVerifier(h: Harness) {
+      let release!: (value: boolean) => void;
+      const gate = new Promise<boolean>((resolve) => {
+        release = resolve;
+      });
+      const entered = new Promise<void>((resolve) => {
+        h.verifier.mockImplementation((input) => {
+          const publicId = (input as { publicId?: string }).publicId;
+          if (publicId === 'recipme/o/r/p1/g1') {
+            resolve(); // signal: verification of a.jpg is now in flight
+            return gate;
+          }
+          return Promise.resolve(true);
+        });
+      });
+      return { release, entered };
+    }
+
+    it('draft registered during remote verification vetoes the delete — kept/in-use, bytes intact, delete never invoked', async () => {
+      const h = harness();
+      seedProvenFile(h, 'a.jpg', 'bytes-a');
+      // Positive control: a second eligible file with no new protection.
+      const bytesB = bytesOf('bytes-b');
+      h.memfs.files.set('b.jpg', bytesB);
+      seedPartition(
+        h.storage,
+        [],
+        [
+          proofFor('a.jpg', bytesOf('bytes-a')),
+          proofFor('b.jpg', bytesB, {
+            remotePhotoId: 'photo-remote-2',
+            publicId: 'recipme/o/r/p2/g2',
+            entrySeq: 1,
+          }),
+        ],
+      );
+      const { release, entered } = gatedVerifier(h);
+
+      const deleteSpy = jest.spyOn(h.memfs.fs, 'delete');
+      const pending = deleteEligiblePhotos(['a.jpg', 'b.jpg'], h.deps);
+
+      // The verification of a.jpg is in flight — register the draft NOW,
+      // after the evaluation's registry snapshot was already taken.
+      await entered;
+      registerDraftPhoto('a.jpg');
+      release(true);
+
+      const result = await pending;
+      expect(result.status).toBe('ok');
+      expect(result.outcomes).toEqual([
+        { fileName: 'a.jpg', outcome: 'kept', reason: 'in-use' },
+        { fileName: 'b.jpg', outcome: 'deleted' },
+      ]);
+      // fs.delete was never invoked for the protected file…
+      expect(deleteSpy).not.toHaveBeenCalledWith('a.jpg');
+      expect(deleteSpy).toHaveBeenCalledWith('b.jpg');
+      // …and its bytes are intact.
+      expect(h.memfs.files.get('a.jpg')).toEqual(bytesOf('bytes-a'));
+      releaseDraftPhoto('a.jpg');
+    });
+
+    it('inflight registration during remote verification vetoes the same way', async () => {
+      const h = harness();
+      seedProvenFile(h, 'a.jpg', 'bytes-a');
+      // Test-controlled inflight registry — the seam covers the same
+      // re-check path as draft/uncertain.
+      const inflight = new Set<string>();
+      const deps: ManagePhotosDeps = {
+        ...h.deps,
+        registries: () => ({ inflight, uncertain: new Set(), draft: new Set() }),
+      };
+      const { release, entered } = gatedVerifier(h);
+
+      const deleteSpy = jest.spyOn(h.memfs.fs, 'delete');
+      const pending = deleteEligiblePhotos(['a.jpg'], deps);
+      await entered;
+      inflight.add('a.jpg');
+      release(true);
+
+      const result = await pending;
+      expect(result.outcomes).toEqual([{ fileName: 'a.jpg', outcome: 'kept', reason: 'in-use' }]);
+      expect(deleteSpy).not.toHaveBeenCalled();
+      expect(h.memfs.files.get('a.jpg')).toEqual(bytesOf('bytes-a'));
+    });
+
+    it('positive control: no new protection → the eligible copy is still deleted', async () => {
+      const h = harness();
+      seedProvenFile(h, 'a.jpg', 'bytes-a');
+      const { release, entered } = gatedVerifier(h);
+
+      const pending = deleteEligiblePhotos(['a.jpg'], h.deps);
+      await entered;
+      release(true); // nothing registered — verification simply resolves
+
+      const result = await pending;
+      expect(result.outcomes).toEqual([{ fileName: 'a.jpg', outcome: 'deleted' }]);
+      expect(h.memfs.files.has('a.jpg')).toBe(false);
+    });
+  });
+
   it('empty selection is a no-op', async () => {
     const h = harness();
     const result = await deleteEligiblePhotos([], h.deps);

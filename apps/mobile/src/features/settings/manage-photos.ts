@@ -353,6 +353,23 @@ export async function deleteEligiblePhotos(
         });
         continue;
       }
+      // Final protection re-check — the CURRENT registries, read
+      // synchronously IMMEDIATELY before the delete invocation with no
+      // await in between. The evaluation above snapshots them once and
+      // then awaits (remote probes included): a file registered as
+      // inflight/uncertain/draft during those awaits would otherwise be
+      // deleted on stale protection state. Both the registration and
+      // this check are synchronous, so within the JS runtime no
+      // interleaving can open between the check and the invocation.
+      const protection = (deps.registries ?? photoProtectionRegistries)();
+      if (
+        protection.inflight.has(fileName) ||
+        protection.uncertain.has(fileName) ||
+        protection.draft.has(fileName)
+      ) {
+        outcomes.push({ fileName, outcome: 'kept', reason: 'in-use' });
+        continue;
+      }
       try {
         await deps.fs.delete(fileName);
         outcomes.push({ fileName, outcome: 'deleted' });

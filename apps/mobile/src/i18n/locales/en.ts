@@ -310,8 +310,9 @@ export const en = {
     other: 'Delete %{count} copies',
   },
   'settings.managePhotos.result.done': {
-    one: 'Deleted %{count} local copy. The remote photo stays in your account.',
-    other: 'Deleted %{count} local copies. The remote photos stay in your account.',
+    one: 'Deleted %{count} local copy. Its remote photo was verified as available just before deletion.',
+    other:
+      'Deleted %{count} local copies. Their remote photos were verified as available just before deletion.',
   },
   'settings.managePhotos.result.partial':
     'Deleted %{deleted}; %{kept} kept — they no longer verified.',

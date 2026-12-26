@@ -161,6 +161,44 @@ describe('migration abort copy truthfulness (4D.7 fix 3-C)', () => {
     }
   });
 
+  it('managePhotos copy never promises permanent remote availability — EN+ES', () => {
+    const keys = [
+      'settings.managePhotos.result.done',
+      'settings.managePhotos.confirm.body',
+      'settings.managePhotos.intro',
+    ];
+    for (const catalog of [en, es]) {
+      // The catalogs are flat dotted-key records — plural leaves are
+      // {one, other} objects at the exact key.
+      const flat = catalog as unknown as Record<string, { one?: string; other?: string } | string>;
+      for (const key of keys) {
+        const leaf = flat[key];
+        const text = (
+          typeof leaf === 'string' ? leaf : `${leaf?.one ?? ''} ${leaf?.other ?? ''}`
+        ).toLowerCase();
+        expect(text.length).toBeGreaterThan(0);
+        // No permanence claims — the verification is freshness, never
+        // a lock on the server (design §7.2 honest limitation).
+        expect(text).not.toMatch(
+          /stays? in your account|siguen? en tu cuenta|permanentemente|permanently|siempre disponible|always available/,
+        );
+      }
+      // The result copy states what IS true: local copy deleted, remote
+      // verified just before.
+      const flat2 = flat['settings.managePhotos.result.done'];
+      const result = (
+        typeof flat2 === 'string' ? flat2 : `${flat2?.one ?? ''} ${flat2?.other ?? ''}`
+      ).toLowerCase();
+      if (catalog === en) {
+        expect(result).toContain('local cop');
+        expect(result).toContain('verified as available just before deletion');
+      } else {
+        expect(result).toContain('copia local');
+        expect(result).toContain('justo antes del borrado');
+      }
+    }
+  });
+
   it('abortedBody does not promise that a new run is always available', () => {
     for (const catalog of [en, es]) {
       const body = String(

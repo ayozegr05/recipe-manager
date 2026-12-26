@@ -311,8 +311,9 @@ export const es: Messages = {
     other: 'Eliminar %{count} copias',
   },
   'settings.managePhotos.result.done': {
-    one: 'Se eliminó %{count} copia local. La foto remota sigue en tu cuenta.',
-    other: 'Se eliminaron %{count} copias locales. Las fotos remotas siguen en tu cuenta.',
+    one: 'Se eliminó %{count} copia local. Su foto remota se verificó como disponible justo antes del borrado.',
+    other:
+      'Se eliminaron %{count} copias locales. Sus fotos remotas se verificaron como disponibles justo antes del borrado.',
   },
   'settings.managePhotos.result.partial':
     'Eliminadas %{deleted}; %{kept} conservadas — ya no se pudieron verificar.',
