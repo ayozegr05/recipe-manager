@@ -1,6 +1,6 @@
 import { Pressable, StyleSheet, View } from 'react-native';
 import Constants from 'expo-constants';
-import { router } from 'expo-router';
+import { router, type Href } from 'expo-router';
 import { useI18n } from '@/i18n';
 import type { LanguagePreference } from '@/i18n';
 import type { MessageKey } from '@/i18n/locales/en';
@@ -52,6 +52,19 @@ export default function SettingsScreen() {
         {t('migration.settings.title')}
       </AppText>
       <MigrationSettingsCard migration={migration} />
+      <Card style={styles.section}>
+        <Pressable
+          onPress={() => router.push('/settings/manage-photos' as Href)}
+          accessibilityRole="button"
+          hitSlop={8}
+          style={styles.creditsRow}
+          testID="settings-manage-photos-link"
+        >
+          <AppText variant="body" color="primary">
+            {t('settings.managePhotos.title')}
+          </AppText>
+        </Pressable>
+      </Card>
 
       <AppText variant="heading" style={styles.sectionTitle} accessibilityRole="header">
         {t('common.appearance.title')}

@@ -283,6 +283,42 @@ export const es: Messages = {
   'settings.about.title': 'Acerca de',
   'settings.about.version': 'Versión %{version}',
   'settings.about.credits': 'Créditos de imágenes',
+  'settings.managePhotos.title': 'Gestionar fotos locales',
+  'settings.managePhotos.intro':
+    'Aquí se listan las copias de fotos migradas verificadas como eliminables con seguridad. ' +
+    'Solo se examinan los archivos del almacenamiento de la app — tus fotos de la galería nunca se tocan.',
+  'settings.managePhotos.loading': 'Verificando fotos…',
+  'settings.managePhotos.error':
+    'No se puede verificar el estado de las fotos ahora mismo. No se puede borrar nada — se conservan todos los archivos.',
+  'settings.managePhotos.retry': 'Reintentar',
+  'settings.managePhotos.empty': 'No hay copias de fotos verificadas que se puedan eliminar ahora.',
+  'settings.managePhotos.total': 'Total recuperable',
+  'settings.managePhotos.keptFooter': {
+    one: '%{count} archivo conservado — no se puede verificar',
+    other: '%{count} archivos conservados — no se pueden verificar',
+  },
+  'settings.managePhotos.deleteAction': {
+    one: 'Eliminar %{count} copia',
+    other: 'Eliminar %{count} copias',
+  },
+  'settings.managePhotos.confirm.title': '¿Eliminar las copias locales?',
+  'settings.managePhotos.confirm.body':
+    'Esto elimina las copias locales guardadas en la app. Cada foto remota se verificó como disponible ' +
+    'al listarla, y cada archivo se vuelve a comprobar antes de borrarlo — lo que ya no se verifique se conserva. ' +
+    'Esta acción no se puede deshacer.',
+  'settings.managePhotos.confirm.confirm': {
+    one: 'Eliminar %{count} copia',
+    other: 'Eliminar %{count} copias',
+  },
+  'settings.managePhotos.result.done': {
+    one: 'Se eliminó %{count} copia local. Su foto remota se verificó como disponible justo antes del borrado.',
+    other:
+      'Se eliminaron %{count} copias locales. Sus fotos remotas se verificaron como disponibles justo antes del borrado.',
+  },
+  'settings.managePhotos.result.partial':
+    'Eliminadas %{deleted}; %{kept} conservadas por seguridad.',
+  'settings.managePhotos.deleteError':
+    'No se pudo completar el borrado. No hay nada confirmado como eliminado — la lista se derivó de nuevo.',
   'credits.title': 'Créditos de imágenes',
   'credits.recipes': 'Fotografías de recetas',
   'credits.ingredients': 'Fotografías de ingredientes',

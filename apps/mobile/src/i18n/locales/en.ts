@@ -282,6 +282,42 @@ export const en = {
   'settings.about.title': 'About',
   'settings.about.version': 'Version %{version}',
   'settings.about.credits': 'Image credits',
+  'settings.managePhotos.title': 'Manage local photos',
+  'settings.managePhotos.intro':
+    'Migrated photo copies verified as safely removable are listed here. ' +
+    'Only files inside the app storage are ever scanned — your gallery photos are never touched.',
+  'settings.managePhotos.loading': 'Verifying photos…',
+  'settings.managePhotos.error':
+    'The photo state cannot be verified right now. Nothing can be deleted — every file is kept.',
+  'settings.managePhotos.retry': 'Retry',
+  'settings.managePhotos.empty': 'No verified photo copies can be removed right now.',
+  'settings.managePhotos.total': 'Total reclaimable',
+  'settings.managePhotos.keptFooter': {
+    one: '%{count} file kept — cannot verify',
+    other: '%{count} files kept — cannot verify',
+  },
+  'settings.managePhotos.deleteAction': {
+    one: 'Delete %{count} copy',
+    other: 'Delete %{count} copies',
+  },
+  'settings.managePhotos.confirm.title': 'Delete local copies?',
+  'settings.managePhotos.confirm.body':
+    'This deletes the local copies stored in the app. Each remote photo was verified as available ' +
+    'when listed, and every file is checked again before deletion — anything that no longer ' +
+    'verifies is kept. This action cannot be undone.',
+  'settings.managePhotos.confirm.confirm': {
+    one: 'Delete %{count} copy',
+    other: 'Delete %{count} copies',
+  },
+  'settings.managePhotos.result.done': {
+    one: 'Deleted %{count} local copy. Its remote photo was verified as available just before deletion.',
+    other:
+      'Deleted %{count} local copies. Their remote photos were verified as available just before deletion.',
+  },
+  'settings.managePhotos.result.partial': 'Deleted %{deleted}; %{kept} kept for safety.',
+  'settings.managePhotos.deleteError':
+    'The deletion could not be completed. Nothing is confirmed deleted — the list was derived again.',
+
   'credits.title': 'Image credits',
   'credits.recipes': 'Recipe photos',
   'credits.ingredients': 'Ingredient photos',

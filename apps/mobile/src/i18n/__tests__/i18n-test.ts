@@ -161,6 +161,63 @@ describe('migration abort copy truthfulness (4D.7 fix 3-C)', () => {
     }
   });
 
+  it('managePhotos copy never promises permanent remote availability — EN+ES', () => {
+    const keys = [
+      'settings.managePhotos.result.done',
+      'settings.managePhotos.confirm.body',
+      'settings.managePhotos.intro',
+    ];
+    for (const catalog of [en, es]) {
+      // The catalogs are flat dotted-key records — plural leaves are
+      // {one, other} objects at the exact key.
+      const flat = catalog as unknown as Record<string, { one?: string; other?: string } | string>;
+      for (const key of keys) {
+        const leaf = flat[key];
+        const text = (
+          typeof leaf === 'string' ? leaf : `${leaf?.one ?? ''} ${leaf?.other ?? ''}`
+        ).toLowerCase();
+        expect(text.length).toBeGreaterThan(0);
+        // No permanence claims — the verification is freshness, never
+        // a lock on the server (design §7.2 honest limitation).
+        expect(text).not.toMatch(
+          /stays? in your account|siguen? en tu cuenta|permanentemente|permanently|siempre disponible|always available/,
+        );
+      }
+      // The result copy states what IS true: local copy deleted, remote
+      // verified just before.
+      const flat2 = flat['settings.managePhotos.result.done'];
+      const result = (
+        typeof flat2 === 'string' ? flat2 : `${flat2?.one ?? ''} ${flat2?.other ?? ''}`
+      ).toLowerCase();
+      if (catalog === en) {
+        expect(result).toContain('local cop');
+        expect(result).toContain('verified as available just before deletion');
+      } else {
+        expect(result).toContain('copia local');
+        expect(result).toContain('justo antes del borrado');
+      }
+    }
+  });
+
+  it('managePhotos result.partial stays neutral for EVERY kept reason — EN+ES', () => {
+    // Files are kept for many reasons — referenced, protected, in-use,
+    // hash mismatch, remote unverified, delete-failed. The partial
+    // result copy must not single out verification as the cause.
+    for (const catalog of [en, es]) {
+      const flat = catalog as unknown as Record<string, string>;
+      const text = String(flat['settings.managePhotos.result.partial'] ?? '').toLowerCase();
+      expect(text.length).toBeGreaterThan(0);
+      expect(text).not.toMatch(
+        /no longer verif|ya no se pudieron verificar|cannot verify|no se puede verificar/,
+      );
+      if (catalog === en) {
+        expect(text).toContain('kept for safety');
+      } else {
+        expect(text).toContain('conservadas por seguridad');
+      }
+    }
+  });
+
   it('abortedBody does not promise that a new run is always available', () => {
     for (const catalog of [en, es]) {
       const body = String(

@@ -94,6 +94,10 @@ function RootShell() {
             options={{ title: t('settings.accountScreen.title') }}
           />
           <Stack.Screen
+            name="settings/manage-photos"
+            options={{ title: t('settings.managePhotos.title') }}
+          />
+          <Stack.Screen
             name="dev/design-system"
             options={{ title: t('dev.showcase.title'), presentation: 'modal' }}
           />
