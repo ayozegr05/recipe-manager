@@ -38,6 +38,8 @@ import {
   sha256Hex,
   type MigrationPhotoStaging,
 } from '../../sync/migration-photo-staging';
+import { Directory, File, Paths } from 'expo-file-system';
+import { RECIPE_PHOTOS_DIR } from '../data/local-recipe';
 import { GUEST_PARTITION_KEY } from './local-recipe-store';
 import type {
   HydrationResult,
@@ -528,6 +530,21 @@ export interface RemoteRecipeStoreDeps {
   photoFileExists?: (fileName: string) => Promise<boolean>;
 }
 
+/**
+ * Production local-copy existence check (P1-#49): the authoritative
+ * re-stat of the reference coordination — runs INSIDE the guest
+ * partition lock immediately before a publish write commits. ANY read
+ * error is fail-closed (`false` — unknown existence never publishes a
+ * reference). Injectable in tests via `deps.photoFileExists`.
+ */
+async function defaultPhotoFileExists(fileName: string): Promise<boolean> {
+  try {
+    return new File(new Directory(Paths.document, RECIPE_PHOTOS_DIR), fileName).exists;
+  } catch {
+    return false;
+  }
+}
+
 const LOAD_TIMEOUT = Symbol('load-timeout');
 
 // Cross-instance partition coordination (P1 storage) lives in the
@@ -748,6 +765,27 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       // double acquisition can happen by construction.
       withPartitionLock(GUEST_PARTITION_KEY, async () => {
         if (!holdsPartitionClaim(key, writerToken)) return false;
+        // Reference revalidation (P1-#49): newly published photo-add
+        // references are re-checked INSIDE this lock — a file deleted
+        // while the writer waited can never be committed as a dangling
+        // reference. A seam error is fail-closed (unknown existence
+        // never publishes). The check throws BEFORE setItem: zero
+        // partial write, zero traffic.
+        const validatedRefs: string[] = [];
+        for (const refName of pendingNewPhotoRefs) {
+          const existsNow = await photoFileExists(refName).catch(() => false);
+          if (!existsNow) {
+            throw new RemoteRecipeStoreError(
+              'gone',
+              `the local copy '${refName}' no longer exists — refusing to publish a dangling reference`,
+              [...cache],
+            );
+          }
+          validatedRefs.push(refName);
+        }
+        // Claim revalidated after the awaits — the partition may have
+        // rotated while the existence checks ran.
+        if (!holdsPartitionClaim(key, writerToken)) return false;
         await storage.setItem(
           key,
           JSON.stringify({
@@ -759,6 +797,8 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
             pendingIntents: [...pendingIntents, ...createIntents, ...photoIntents],
           } satisfies RemoteCacheFile),
         );
+        // The publish committed — the validated references are durable now.
+        for (const refName of validatedRefs) pendingNewPhotoRefs.delete(refName);
         return true;
       }),
     );
@@ -1458,6 +1498,16 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
   const legs = deps.photoLegs ?? productionPhotoLegs;
   const photoStaging = deps.photoStaging ?? createMigrationPhotoStaging();
   const uploadOrigins = deps.uploadOrigins ?? allowedUploadOrigins();
+  const photoFileExists = deps.photoFileExists ?? defaultPhotoFileExists;
+  /**
+   * fileNames of photo-add intents whose PUBLISH write has not yet
+   * committed (P1-#49): revalidated inside the guest partition lock
+   * immediately before setItem — the check and the write are mutually
+   * exclusive with any Manage-local-photos delete hold, so a file
+   * deleted while this writer waited for the lock can never end up
+   * referenced by the committed intents.
+   */
+  const pendingNewPhotoRefs = new Set<string>();
   /** Initial sign + at most 2 re-signs — the third consecutive uncertain
    *  outcome leaves the intent `operation-unresolved`, never a loop (P2.2). */
   const MAX_SIGNS_PER_INTENT = 3;
@@ -2568,10 +2618,11 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         }
         const recheck = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
         if (recheck) throw recheck;
-        // Re-stat inside the commit path (coordination §3.8.2): a file
-        // deleted before its reference commits must fail honestly —
-        // never publish a dangling reference.
-        if (deps.photoFileExists && !(await deps.photoFileExists(input.fileName))) {
+        // Early re-stat (coordination §3.8.2) — cheap rejection BEFORE
+        // any work. NOT authoritative: the decisive check runs inside
+        // the guest lock at publish time (P1-#49) — a deletion landing
+        // while this op waits for the lock is caught there.
+        if (!(await photoFileExists(input.fileName).catch(() => false))) {
           throw new RemoteRecipeStoreError(
             'gone',
             'the local copy no longer exists — refusing to publish a dangling reference',
@@ -2600,11 +2651,17 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         }
         // Durable intent BEFORE any traffic — a persistence failure
         // aborts before the first sign (same doctrine as text writes).
+        // The reference is registered for in-lock revalidation: the
+        // publish commit re-checks the file's existence inside the
+        // guest lock (P1-#49) and fails the write atomically if the
+        // file was deleted while this op waited.
+        pendingNewPhotoRefs.add(input.fileName);
         photoIntents = [...photoIntents, entry];
         try {
           await persistPhotoIntents();
         } catch (e) {
           photoIntents = photoIntents.filter((x) => x !== entry);
+          pendingNewPhotoRefs.delete(input.fileName);
           throw e;
         }
         if (entry.state === 'recovery-pending') {

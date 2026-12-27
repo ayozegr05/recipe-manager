@@ -35,6 +35,8 @@ import { FakeRecipesBackend, memoryStorage, ownerSeam } from '@/test-utils/fake-
 import { memoryStaging, bytesOf, type MemoryStaging } from '@/test-utils/photo-transfer-test-utils';
 import { draftToRecipe, emptyDraft } from '../lib/recipe-draft';
 import type { PhotoLegs } from '../lib/recipe-photo-legs';
+import { deleteEligiblePhotos } from '../../settings/manage-photos';
+import { LOCAL_RECIPES_STORAGE_KEY } from '../lib/local-recipe-store';
 
 jest.useFakeTimers({ legacyFakeTimers: false });
 
@@ -235,6 +237,7 @@ async function setupStore(opts: { withPhoto?: boolean } = {}): Promise<Setup> {
     photoLegs: harness.legs,
     photoStaging: ms.staging,
     uploadOrigins: ['https://provider.test'],
+    photoFileExists: async (fileName) => ms.originals.has(fileName),
   };
   const store = createRemoteRecipeStore(deps);
   await store.hydrate();
@@ -673,6 +676,7 @@ describe('E4F.11 — hydration never reactivates a cancelled intent', () => {
       photoLegs: harness2.legs,
       photoStaging: ms.staging,
       uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
     });
     await store2.hydrate();
     // Blanket authorization — the vetoed op must NOT be among the resumed.
@@ -707,6 +711,7 @@ describe('E4F.12 — hydration parks active intents in recovery-pending; explici
       photoLegs: harness2.legs,
       photoStaging: ms.staging,
       uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
     });
     await store2.hydrate();
     // NOTHING auto-dispatches after the restart.
@@ -747,6 +752,7 @@ describe('E4F.13 — hydration with missing staging → honest unresolved, zero 
       photoLegs: harness2.legs,
       photoStaging: ms.staging,
       uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
     });
     await store2.hydrate();
     await store2.resumePhotoOps();
@@ -880,6 +886,7 @@ describe('E4F.14c — crash after a FAILED cancel write → recovery-pending, ze
       photoLegs: harness2.legs,
       photoStaging: ms.staging,
       uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
     });
     await store2.hydrate();
     await flushMicrotasks(40);
@@ -1147,6 +1154,7 @@ describe('E4F.23g — crash between promotion and consume: reentry is idempotent
       photoLegs: harness2.legs,
       photoStaging: ms.staging,
       uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
     });
     await store2.hydrate();
     // The tampered proof is loadable data — the fail-closed surface is at
@@ -1206,5 +1214,198 @@ describe('E4F.23c — writer re-stat: a file deleted before its reference commit
     // Zero traffic — the refusal precedes every leg.
     expect(harnessX.calls.sign).toHaveLength(0);
     expect(harnessX.calls.upload).toHaveLength(0);
+  });
+});
+
+// ── P1-#49 regression: reference deleted while the writer waits for the lock ──
+describe('E4F.23c-p1 — delete wins the lock race: the publish NEVER commits a dangling reference', () => {
+  it('zero durable reference, zero traffic, honest error — and the inverse order vetoes the delete', async () => {
+    // Shared "filesystem": the SAME directory the store re-stats and
+    // manage-photos deletes from — the race is real, not mocked static.
+    const backend = new FakeRecipesBackend();
+    const storage = memoryStorage();
+    const ms = memoryStaging();
+    const harnessX = makeLegs(backend, ms);
+    const seam = ownerSeam(OWNER);
+    const dirFiles = new Map<string, Uint8Array>();
+    const FILE = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jpg';
+    const fileBytes = bytesOf('race-target-bytes');
+    dirFiles.set(FILE, fileBytes);
+    ms.originals.set(FILE, fileBytes);
+
+    // Make the file ELIGIBLE for manual deletion: exactly one migration
+    // proof binding it, verified remote, zero references.
+    const localKey = LOCAL_RECIPES_STORAGE_KEY;
+    storage.map.set(
+      localKey,
+      JSON.stringify({
+        version: 1,
+        recipes: [],
+        releaseReceipts: [],
+        migrationPhotoProofs: [
+          {
+            fileName: FILE,
+            localContentHash: sha256Hex(fileBytes),
+            uploadContentHash: sha256Hex(fileBytes),
+            ownerId: OWNER.userId,
+            localId: 'local-src-1',
+            recipeId: 'r'.repeat(24),
+            remotePhotoId: 'photo-remote-1',
+            publicId: 'recipme/o/r/p1/g1',
+            generation: 'g1',
+            runId: 'run-1',
+            entrySeq: 0,
+            at: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      }),
+    );
+
+    // The delete hold: fs.delete is called INSIDE the guest lock — gate
+    // it so the interleaving is deterministic.
+    let releaseDelete: (() => void) | null = null;
+    let deleteInsideLock = false;
+    const deleteDeps = {
+      storage,
+      verifyRemote: async () => true,
+      sha256: async (b: Uint8Array) => sha256Hex(b),
+      fs: {
+        async list() {
+          return [...dirFiles.keys()];
+        },
+        async readBytes(name: string) {
+          const b = dirFiles.get(name);
+          if (b == null) throw new Error('missing');
+          return b;
+        },
+        async delete(name: string) {
+          deleteInsideLock = true;
+          await new Promise<void>((resolve) => {
+            releaseDelete = resolve;
+          });
+          if (!dirFiles.has(name)) throw new Error('missing');
+          dirFiles.delete(name);
+        },
+      },
+    };
+
+    const store = createRemoteRecipeStore({
+      api: backend.asApi(),
+      authedRequest: seam.authedRequest,
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+      client: {} as never,
+      photoLegs: harnessX.legs,
+      photoStaging: ms.staging,
+      uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => dirFiles.has(fileName),
+    });
+    await store.hydrate();
+    const created = await store.save(makeDraft());
+
+    // 1. The manual deletion starts and sits INSIDE the guest lock.
+    const deletePromise = deleteEligiblePhotos([FILE], deleteDeps as never);
+    deletePromise.catch(() => undefined);
+    await waitFor(() => deleteInsideLock);
+
+    // 2. addSyncedPhoto starts with the file still present — the early
+    //    re-stat passes; the publish write queues behind the delete hold.
+    const addPromise = store.addSyncedPhoto({
+      recipeId: created.id,
+      photoId: 'photo-1',
+      fileName: FILE,
+    });
+    addPromise.catch(() => undefined);
+
+    // 3. The publish cannot commit while the delete holds the lock.
+    await flushMicrotasks(40);
+    expect(photoIntentsIn(storage)).toHaveLength(0);
+    expect(harnessX.calls.sign).toHaveLength(0);
+
+    // 4. The deletion completes — the file is gone — the lock releases.
+    releaseDelete!();
+    await deletePromise;
+    expect(dirFiles.has(FILE)).toBe(false);
+
+    // 5. The writer acquires the lock, revalidates and REFUSES.
+    const err = await expectReject(addPromise);
+    expect(err.message).toMatch(/no longer exists|dangling|gone/i);
+    expect(harnessX.calls.sign).toHaveLength(0);
+    expect(harnessX.calls.upload).toHaveLength(0);
+    expect(harnessX.calls.register).toHaveLength(0);
+    expect(photoIntentsIn(storage)).toHaveLength(0);
+  });
+
+  it('positive control: file present throughout → the publish commits and dispatches', async () => {
+    const { store, harness, ms, recipeId, backend } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('present-bytes'));
+    const result = await store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' });
+    expect(result.photos.some((p) => p.id === 'photo-1')).toBe(true);
+    expect(harness.calls.register).toHaveLength(1);
+    expect(backend.docs.get(recipeId)!.photos).toHaveLength(1);
+  });
+
+  it('inverse order: reference published FIRST → the manual delete is vetoed', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = memoryStorage();
+    const ms = memoryStaging();
+    const harnessX = makeLegs(backend, ms);
+    const seam = ownerSeam(OWNER);
+    const FILE = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jpg';
+    const fileBytes = bytesOf('inverse-race-bytes');
+    ms.originals.set(FILE, fileBytes);
+    // The file lives in the same directory seam manage-photos scans.
+    const dirFiles = new Map<string, Uint8Array>([[FILE, fileBytes]]);
+    storage.map.set(
+      LOCAL_RECIPES_STORAGE_KEY,
+      JSON.stringify({ version: 1, recipes: [], releaseReceipts: [], migrationPhotoProofs: [] }),
+    );
+    const store = createRemoteRecipeStore({
+      api: backend.asApi(),
+      authedRequest: seam.authedRequest,
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+      client: {} as never,
+      photoLegs: harnessX.legs,
+      photoStaging: ms.staging,
+      uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => dirFiles.has(fileName),
+    });
+    await store.hydrate();
+    const created = await store.save(makeDraft());
+    // Reference commits FIRST — while the intent is live, deletion must veto.
+    harnessX.gates.deafUpload = true;
+    const pending = store.addSyncedPhoto({
+      recipeId: created.id,
+      photoId: 'photo-1',
+      fileName: FILE,
+    });
+    pending.catch(() => undefined);
+    await waitFor(() => harnessX.calls.upload.length === 1);
+    const del = await deleteEligiblePhotos([FILE], {
+      storage,
+      verifyRemote: async () => true,
+      sha256: async (b: Uint8Array) => sha256Hex(b),
+      fs: {
+        async list() {
+          return [...dirFiles.keys()];
+        },
+        async readBytes(name: string) {
+          const b = dirFiles.get(name);
+          if (b == null) throw new Error('missing');
+          return b;
+        },
+        async delete(name: string) {
+          dirFiles.delete(name);
+        },
+      },
+    } as never);
+    void del;
+    // The file SURVIVES — the live intent reference vetoes the deletion.
+    expect(dirFiles.has(FILE)).toBe(true);
+    await store.cancelPhotoOp(created.id, 'photo-1');
+    await expectReject(pending);
   });
 });
