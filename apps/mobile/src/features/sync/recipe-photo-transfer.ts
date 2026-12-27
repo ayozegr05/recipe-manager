@@ -6,9 +6,6 @@ import {
 } from '@recipe-manager/shared';
 import {
   abortError,
-  ApiError,
-  ApiNetworkError,
-  ApiTimeoutError,
   DEFAULT_DEADLINE_MS,
   type ApiClient,
   type ResponseSchema,
@@ -16,7 +13,10 @@ import {
 import {
   assertUploadUrl,
   buildPhotoUploadFormData,
+  dispatchProviderUpload,
   expoUploadTransport,
+  measurePayloadBytes,
+  uploadDeadlineMs,
   type ProviderUploadTransport,
 } from '../recipes/lib/recipe-photo-upload';
 
@@ -106,49 +106,24 @@ export interface MigrationPhotoUploadInput {
  * reconciled, never assumed either way.
  */
 export async function uploadMigrationPhoto(input: MigrationPhotoUploadInput): Promise<void> {
-  const deadlineMs = input.deadlineMs ?? DEFAULT_DEADLINE_MS;
+  // Proportional to the frozen payload size (see uploadDeadlineMs) —
+  // this deadline covers ONLY the provider-upload leg; sign/register
+  // keep their own api-client deadlines. An explicit override wins.
+  const deadlineMs = input.deadlineMs ?? uploadDeadlineMs(measurePayloadBytes(input.file.uri));
   const transport = input.transport ?? expoUploadTransport;
   const uploadUrl = assertUploadUrl(input.url, input.allowedUploadOrigins, {
     dev: typeof __DEV__ !== 'undefined' && __DEV__,
   });
 
   if (input.signal?.aborted) throw abortError();
-  const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
-  input.signal?.addEventListener('abort', onExternalAbort, { once: true });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(new ApiTimeoutError(deadlineMs));
-    }, deadlineMs);
+  const form = buildPhotoUploadFormData(input.fields, input.file);
+  await dispatchProviderUpload({
+    transport,
+    url: uploadUrl.toString(),
+    form,
+    signal: input.signal,
+    deadlineMs,
   });
-  timedOut.catch(() => {});
-
-  try {
-    const form = buildPhotoUploadFormData(input.fields, input.file);
-
-    const exchange = async () => {
-      try {
-        return await transport(uploadUrl.toString(), {
-          method: 'POST',
-          body: form,
-          redirect: 'error',
-          signal: controller.signal,
-        });
-      } catch (err) {
-        if (input.signal?.aborted) throw abortError();
-        throw err instanceof ApiTimeoutError ? err : new ApiNetworkError();
-      }
-    };
-    const res = await Promise.race([exchange(), timedOut]);
-    if (res.status < 200 || res.status >= 300) {
-      throw new ApiError(res.status, 'PHOTO_PROVIDER_REJECTED');
-    }
-  } finally {
-    clearTimeout(timer);
-    input.signal?.removeEventListener('abort', onExternalAbort);
-  }
 }
 
 const recipeEnvelopeSchema: ResponseSchema<{ recipe: Recipe; meta?: { replayed?: boolean } }> = {
