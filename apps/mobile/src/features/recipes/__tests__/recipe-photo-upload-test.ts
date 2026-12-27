@@ -311,3 +311,83 @@ describe('uploadRecipePhoto — size-proportional upload deadline (4E follow-up)
     await assertion;
   });
 });
+
+describe('uploadRecipePhoto — uncooperative transport (audit P2, PR #48)', () => {
+  beforeEach(() => {
+    mockFileSize = null;
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const monoInput = (
+    transport: ProviderUploadTransport,
+    signal?: AbortSignal,
+  ): Parameters<typeof uploadRecipePhoto>[0] => ({
+    api: fakeApi('https://api.cloudinary.com/v1_1/x/image/upload').api,
+    bearer: 't',
+    recipeId: recipe.id,
+    photoId: 'p1',
+    baseRev: 1,
+    file,
+    allowedUploadOrigins: ALLOWED,
+    transport,
+    signal,
+  });
+
+  const deafHanging = (): ProviderUploadTransport =>
+    jest.fn((_url: string, _init: { signal: AbortSignal }) => new Promise(() => {})) as never;
+
+  it('1. transport ignores abort and never answers: cancel at 200 ms rejects immediately — zero extra clock', async () => {
+    mockFileSize = 10 * 1024 * 1024;
+    const controller = new AbortController();
+    const promise = uploadRecipePhoto(monoInput(deafHanging(), controller.signal));
+    const assertion = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    await jest.advanceTimersByTimeAsync(200);
+    controller.abort();
+    // Zero additional time — the rejection cannot be deadline-driven.
+    await jest.advanceTimersByTimeAsync(0);
+    await assertion;
+    await jest.advanceTimersByTimeAsync(120000);
+  });
+
+  it('2. transport answers 200 in the same tick the caller cancels: vetoed, never a success', async () => {
+    let resolveTransport!: (v: { status: number }) => void;
+    const transport = jest.fn(
+      (_url: string, _init: { signal: AbortSignal }) =>
+        new Promise<{ status: number }>((res) => {
+          resolveTransport = res;
+        }),
+    ) as never;
+    const controller = new AbortController();
+    const promise = uploadRecipePhoto(monoInput(transport, controller.signal));
+    const assertion = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    await jest.advanceTimersByTimeAsync(200);
+    // Exchange settles first, abort lands in the same synchronous batch —
+    // the late-result veto must refuse the success.
+    resolveTransport({ status: 200 });
+    controller.abort();
+    await jest.advanceTimersByTimeAsync(0);
+    await assertion;
+  });
+
+  it('3. already-aborted signal: zero transport dispatch', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const transport = deafHanging();
+    await expect(uploadRecipePhoto(monoInput(transport, controller.signal))).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('4. a cooperative 200 inside the proportional deadline still completes sign→upload→register', async () => {
+    mockFileSize = 1430810;
+    const transport = okTransport();
+    await expect(uploadRecipePhoto(monoInput(transport))).resolves.toMatchObject({
+      replayed: false,
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+});

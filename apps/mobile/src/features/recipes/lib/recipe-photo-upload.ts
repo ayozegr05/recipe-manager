@@ -224,6 +224,85 @@ export function buildPhotoUploadFormData(
 }
 
 /**
+ * Provider upload dispatch — a THREE-way race between the transport,
+ * the deadline timer and the caller's abort signal as independent
+ * promises (audit P2, PR #48). Cancellation and the deadline must
+ * never depend on the transport honouring the AbortSignal it was
+ * handed: a transport that ignores the signal can no longer hold the
+ * operation hostage until the deadline — with the size-proportional
+ * deadline that could mean up to 120 s — nor convert a cancelled
+ * operation into a late success, because the signal is re-checked
+ * before any result is accepted and a resolution landing after
+ * cancellation is vetoed into `abortError()`.
+ *
+ * The abort is still propagated to the transport's own signal
+ * (best-effort socket teardown — bytes already in flight are exactly
+ * why outcomes after the handoff stay uncertain server-side and are
+ * reconciled, never assumed). Timers and listeners are cleaned up on
+ * every path and losing promises are swallow-guarded, so no unhandled
+ * rejection can escape. Outcome classification is unchanged:
+ * `ApiTimeoutError` on the deadline, `ApiNetworkError` on transport
+ * failure, `ApiError(PHOTO_PROVIDER_REJECTED)` on a non-2xx provider
+ * answer, `abortError()` on caller cancellation.
+ */
+export async function dispatchProviderUpload(d: {
+  transport: ProviderUploadTransport;
+  url: string;
+  form: FormData;
+  signal?: AbortSignal;
+  deadlineMs: number;
+}): Promise<void> {
+  if (d.signal?.aborted) throw abortError();
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onExternalAbort: (() => void) | undefined;
+
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new ApiTimeoutError(d.deadlineMs));
+    }, d.deadlineMs);
+  });
+  timedOut.catch(() => {});
+
+  const externallyAborted = new Promise<never>((_, reject) => {
+    onExternalAbort = () => {
+      controller.abort();
+      reject(abortError());
+    };
+    d.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  });
+  externallyAborted.catch(() => {});
+
+  try {
+    const exchange = (async () => {
+      try {
+        return await d.transport(d.url, {
+          method: 'POST',
+          body: d.form,
+          redirect: 'error',
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (d.signal?.aborted) throw abortError();
+        throw err instanceof ApiTimeoutError ? err : new ApiNetworkError();
+      }
+    })();
+    exchange.catch(() => {});
+    const res = await Promise.race([exchange, timedOut, externallyAborted]);
+    // Late-result veto: a transport resolving after the caller
+    // cancelled must never convert the operation into a success.
+    if (d.signal?.aborted) throw abortError();
+    if (res.status < 200 || res.status >= 300) {
+      throw new ApiError(res.status, 'PHOTO_PROVIDER_REJECTED');
+    }
+  } finally {
+    clearTimeout(timer);
+    if (onExternalAbort) d.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+/**
  * sign → upload → register. The photoId/publicId bound at sign time is
  * echoed verbatim to register — the server re-proves the grant inside
  * its atomic commit, so a stale or foreign upload is rejected there.
@@ -253,46 +332,18 @@ export async function uploadRecipePhoto(
   });
 
   if (opts.signal?.aborted) throw abortError();
-  const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
-  opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(new ApiTimeoutError(uploadLegDeadlineMs));
-    }, uploadLegDeadlineMs);
+  const form = buildPhotoUploadFormData(upload.fields, {
+    uri: opts.file.uri,
+    name: opts.file.name ?? 'photo.jpg',
+    mimeType: opts.file.mimeType ?? 'image/jpeg',
   });
-  timedOut.catch(() => {});
-
-  try {
-    const form = buildPhotoUploadFormData(upload.fields, {
-      uri: opts.file.uri,
-      name: opts.file.name ?? 'photo.jpg',
-      mimeType: opts.file.mimeType ?? 'image/jpeg',
-    });
-
-    const exchange = async () => {
-      try {
-        return await transport(uploadUrl.toString(), {
-          method: 'POST',
-          body: form,
-          redirect: 'error',
-          signal: controller.signal,
-        });
-      } catch (err) {
-        if (opts.signal?.aborted) throw abortError();
-        throw err instanceof ApiTimeoutError ? err : new ApiNetworkError();
-      }
-    };
-    const res = await Promise.race([exchange(), timedOut]);
-    if (res.status < 200 || res.status >= 300) {
-      throw new ApiError(res.status, 'PHOTO_PROVIDER_REJECTED');
-    }
-  } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener('abort', onExternalAbort);
-  }
+  await dispatchProviderUpload({
+    transport,
+    url: uploadUrl.toString(),
+    form,
+    signal: opts.signal,
+    deadlineMs: uploadLegDeadlineMs,
+  });
 
   const registered = await opts.api.send<{ recipe: Recipe; meta?: { replayed?: boolean } }>({
     method: 'POST',
