@@ -69,6 +69,73 @@ export interface UploadRecipePhotoOptions {
   deadlineMs?: number;
 }
 
+/**
+ * Size-proportional upload deadline (Phase 4E follow-up, analysis
+ * `phase-4e-upload-timeout-analysis.md`). The fixed 15 s deadline is
+ * blind to payload size: a photo needing more than ~95 KB/s of real
+ * bandwidth can NEVER finish inside it, so on slow networks every
+ * attempt timed out identically until `MAX_PHOTO_ATTEMPTS` exhaustion
+ * — a permanent dead end for large photos, with orphaned provider
+ * bytes per failed attempt.
+ *
+ * Budget decomposition — every term explicit and auditable:
+ *  - `UPLOAD_FLOOR_BANDWIDTH_BPS` 20 KB/s: worst-case still-usable
+ *    mobile link (congested edge / poor signal). Slower than that,
+ *    multi-MB transfers are effectively impossible anyway and the
+ *    honest failure path (bounded retries) is the right outcome.
+ *  - `UPLOAD_DEADLINE_MARGIN_MS` 5 s: multipart framing, server-side
+ *    receive+write time and the response round-trip over the same
+ *    slow link — the transfer estimate covers payload bytes only.
+ *  - `UPLOAD_MIN_DEADLINE_MS` 15 s: never less than the legacy fixed
+ *    deadline — zero regression for small payloads or fast networks.
+ *  - `UPLOAD_MAX_DEADLINE_MS` 120 s: the deadline must stay a real
+ *    bound — a stalled connection may not hold a photo hostage.
+ *    Photos up to ~2.3 MB are fully covered at floor bandwidth;
+ *    larger ones get best-effort within the same hard cap. Worst-case
+ *    hold per photo is 3 attempts × 120 s, still far inside the
+ *    server-side grant TTL (1 h), so grant expiry semantics are
+ *    untouched.
+ *
+ * Applies ONLY to the provider-upload leg: sign/register are small
+ * JSON RPCs that keep the shared api-client deadline.
+ */
+export const UPLOAD_FLOOR_BANDWIDTH_BPS = 20 * 1024;
+export const UPLOAD_DEADLINE_MARGIN_MS = 5_000;
+export const UPLOAD_MIN_DEADLINE_MS = 15_000;
+export const UPLOAD_MAX_DEADLINE_MS = 120_000;
+
+/**
+ * Deadline for a payload of `payloadBytes`, clamped into
+ * [UPLOAD_MIN_DEADLINE_MS, UPLOAD_MAX_DEADLINE_MS]. Unknown or invalid
+ * sizes fall back to the legacy fixed deadline — never worse than the
+ * pre-existing contract. Pure, so the math is directly testable.
+ */
+export function uploadDeadlineMs(payloadBytes: number | null | undefined): number {
+  if (payloadBytes == null || !(payloadBytes > 0)) return DEFAULT_DEADLINE_MS;
+  const transferMs = Math.ceil((payloadBytes / UPLOAD_FLOOR_BANDWIDTH_BPS) * 1000);
+  return Math.min(
+    UPLOAD_MAX_DEADLINE_MS,
+    Math.max(UPLOAD_MIN_DEADLINE_MS, transferMs + UPLOAD_DEADLINE_MARGIN_MS),
+  );
+}
+
+/**
+ * Exact size of the frozen payload file. The measured file IS the
+ * immutable staged/per-attempt blob handed to the transport, so a
+ * measurement at dispatch time cannot disagree with the bytes sent.
+ * Any failure (missing file, unreadable native handle) degrades to
+ * `null` → legacy deadline — measurement must never break an upload
+ * that the fixed deadline would have attempted.
+ */
+export function measurePayloadBytes(uri: string): number | null {
+  try {
+    const size = new File(uri).size;
+    return typeof size === 'number' && size > 0 ? size : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface UploadRecipePhotoResult {
   recipe: Recipe;
   replayed: boolean;
@@ -165,6 +232,10 @@ export async function uploadRecipePhoto(
   opts: UploadRecipePhotoOptions,
 ): Promise<UploadRecipePhotoResult> {
   const deadlineMs = opts.deadlineMs ?? DEFAULT_DEADLINE_MS;
+  // Upload leg only: proportional to the frozen payload size — an
+  // explicit `deadlineMs` override still wins verbatim (seam contract).
+  const uploadLegDeadlineMs =
+    opts.deadlineMs ?? uploadDeadlineMs(measurePayloadBytes(opts.file.uri));
   const transport = opts.transport ?? expoUploadTransport;
 
   const { upload } = await opts.api.send<SignPhotoResponse>({
@@ -189,8 +260,8 @@ export async function uploadRecipePhoto(
   const timedOut = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
-      reject(new ApiTimeoutError(deadlineMs));
-    }, deadlineMs);
+      reject(new ApiTimeoutError(uploadLegDeadlineMs));
+    }, uploadLegDeadlineMs);
   });
   timedOut.catch(() => {});
 

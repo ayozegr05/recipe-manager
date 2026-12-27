@@ -17,6 +17,8 @@ import {
   assertUploadUrl,
   buildPhotoUploadFormData,
   expoUploadTransport,
+  measurePayloadBytes,
+  uploadDeadlineMs,
   type ProviderUploadTransport,
 } from '../recipes/lib/recipe-photo-upload';
 
@@ -106,7 +108,10 @@ export interface MigrationPhotoUploadInput {
  * reconciled, never assumed either way.
  */
 export async function uploadMigrationPhoto(input: MigrationPhotoUploadInput): Promise<void> {
-  const deadlineMs = input.deadlineMs ?? DEFAULT_DEADLINE_MS;
+  // Proportional to the frozen payload size (see uploadDeadlineMs) —
+  // this deadline covers ONLY the provider-upload leg; sign/register
+  // keep their own api-client deadlines. An explicit override wins.
+  const deadlineMs = input.deadlineMs ?? uploadDeadlineMs(measurePayloadBytes(input.file.uri));
   const transport = input.transport ?? expoUploadTransport;
   const uploadUrl = assertUploadUrl(input.url, input.allowedUploadOrigins, {
     dev: typeof __DEV__ !== 'undefined' && __DEV__,

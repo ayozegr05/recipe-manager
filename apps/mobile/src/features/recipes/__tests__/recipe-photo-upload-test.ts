@@ -2,9 +2,25 @@ import type { Recipe } from '@recipe-manager/shared';
 import { ApiConfigError, ApiTimeoutError, type ApiClient } from '@/lib/api-client';
 import {
   assertUploadUrl,
+  uploadDeadlineMs,
   uploadRecipePhoto,
   type ProviderUploadTransport,
 } from '../lib/recipe-photo-upload';
+
+// expo-file-system: controllable payload size for the proportional
+// upload deadline; null size reproduces the legacy fixed-deadline path
+// every pre-existing test in this file relies on.
+let mockFileSize: number | null = null;
+jest.mock('expo-file-system', () => ({
+  File: class {
+    get size() {
+      return mockFileSize;
+    }
+    bytes() {
+      return Promise.resolve(new Uint8Array(0));
+    }
+  },
+}));
 
 /**
  * E4B.7 — client upload transport: host validation before dispatch,
@@ -213,5 +229,85 @@ describe('uploadRecipePhoto (E4B.7)', () => {
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     expect(send).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('uploadRecipePhoto — size-proportional upload deadline (4E follow-up)', () => {
+  beforeEach(() => {
+    mockFileSize = null;
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('the upload leg scales with the payload while sign/register keep the shared api-client deadline', async () => {
+    mockFileSize = 1430810;
+    const deadlines: number[] = [];
+    const send = jest.fn(async (req: { path: string; deadlineMs?: number }) => {
+      if (typeof req.deadlineMs === 'number') deadlines.push(req.deadlineMs);
+      if (req.path.endsWith('/photos/sign'))
+        return signBody('https://api.cloudinary.com/v1_1/x/image/upload');
+      if (req.path.endsWith('/photos')) return { recipe };
+      throw new Error(`unexpected path ${req.path}`);
+    });
+    const hanging: ProviderUploadTransport = (_u, init) =>
+      new Promise((_res, rej) =>
+        init.signal.addEventListener('abort', () => rej(new Error('aborted'))),
+      );
+    const pending = uploadRecipePhoto({
+      api: { send } as unknown as ApiClient,
+      bearer: 't',
+      recipeId: recipe.id,
+      photoId: 'p1',
+      baseRev: 1,
+      file,
+      allowedUploadOrigins: ALLOWED,
+      transport: hanging,
+    });
+    const expected = uploadDeadlineMs(1430810);
+    const assertion = expect(pending).rejects.toMatchObject({
+      name: 'ApiTimeoutError',
+      deadlineMs: expected,
+    });
+    // In flight beyond the legacy fixed deadline…
+    await jest.advanceTimersByTimeAsync(15000);
+    let settled = false;
+    pending.catch(() => {
+      settled = true;
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+    // …and times out exactly at the proportional one.
+    await jest.advanceTimersByTimeAsync(expected - 15000);
+    await assertion;
+    // The sign RPC carried the unchanged shared deadline — never the
+    // proportional upload budget.
+    expect(deadlines).toEqual([15000]);
+  });
+
+  it('a small payload keeps the legacy 15 s floor on the upload leg', async () => {
+    mockFileSize = 20 * 1024;
+    const { api } = fakeApi('https://api.cloudinary.com/u');
+    const hanging: ProviderUploadTransport = (_u, init) =>
+      new Promise((_res, rej) =>
+        init.signal.addEventListener('abort', () => rej(new Error('aborted'))),
+      );
+    const pending = uploadRecipePhoto({
+      api,
+      bearer: 't',
+      recipeId: recipe.id,
+      photoId: 'p1',
+      baseRev: 1,
+      file,
+      allowedUploadOrigins: ALLOWED,
+      transport: hanging,
+    });
+    const assertion = expect(pending).rejects.toMatchObject({
+      name: 'ApiTimeoutError',
+      deadlineMs: 15000,
+    });
+    await jest.advanceTimersByTimeAsync(15000);
+    await assertion;
   });
 });
