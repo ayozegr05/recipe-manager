@@ -6,6 +6,8 @@ import {
   type MigrationPhotoProof,
 } from '../recipes/lib/local-recipe-store';
 import { photoProtectionRegistries } from '../recipes/lib/recipe-photos';
+import { readAllOwnerManualProofs } from '../recipes/lib/recipe-photo-proofs';
+import { REMOTE_CACHE_PREFIX } from '../recipes/lib/remote-recipe-store';
 import { readProtectedPhotoNames } from '../sync/migration-journal';
 import { sha256Hex } from '../sync/migration-photo-staging';
 import { withPartitionLock } from '../sync/storage-partitions';
@@ -180,6 +182,58 @@ const IMAGE_FILE = /\.(jpe?g|png)$/i;
  * restricted to that subset (the delete revalidation path); the
  * protection reads are always complete.
  */
+/**
+ * Photo references held by EVERY owner partition (Phase 4F.1 §3.8.2):
+ * live photo-add intents in the owners' remote caches bind their
+ * local copies — a file referenced by ANY owner's intent is never
+ * disposable. Fail-closed by doctrine: an unreadable or malformed
+ * owner file means references cannot be proven absent — the caller
+ * treats the state as unknown and disables deletion entirely.
+ */
+async function readOwnerPhotoIntentFileNames(storage: {
+  getItem(key: string): Promise<string | null>;
+  getAllKeys(): Promise<readonly string[]>;
+}): Promise<{ status: 'ready'; fileNames: Set<string> } | { status: 'unresolvable' }> {
+  let keys: readonly string[];
+  try {
+    keys = await storage.getAllKeys();
+  } catch {
+    return { status: 'unresolvable' };
+  }
+  const fileNames = new Set<string>();
+  for (const key of keys.filter((k) => k.startsWith(REMOTE_CACHE_PREFIX) && k.endsWith('/v1'))) {
+    let raw: string | null;
+    try {
+      raw = await storage.getItem(key);
+    } catch {
+      return { status: 'unresolvable' };
+    }
+    if (raw == null) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { status: 'unresolvable' };
+    }
+    const intents = (parsed as { pendingIntents?: unknown }).pendingIntents;
+    if (intents == null) continue;
+    if (!Array.isArray(intents)) return { status: 'unresolvable' };
+    for (const intent of intents) {
+      if (typeof intent !== 'object' || intent === null) return { status: 'unresolvable' };
+      const rec = intent as Record<string, unknown>;
+      if (rec.kind === 'photo-add') {
+        if (typeof rec.fileName !== 'string' || rec.fileName.length === 0) {
+          return { status: 'unresolvable' };
+        }
+        // A consumed-or-cancelled op still protects while it is
+        // persisted — only terminal removal from the file releases.
+        fileNames.add(rec.fileName);
+      }
+    }
+  }
+  return { status: 'ready', fileNames };
+}
+
 async function evaluateEligibility(
   deps: ManagePhotosDeps,
   onlyFiles?: ReadonlySet<string>,
@@ -199,6 +253,12 @@ async function evaluateEligibility(
   if (partition.status === 'unreadable') return { status: 'error' };
   const protectedNames = await readProtectedPhotoNames(deps.storage);
   if (protectedNames.status === 'unresolvable') return { status: 'error' };
+  // 4F.1 coordination — owner photo intents (protection) + manual
+  // proofs (eligibility evidence) across EVERY owner partition.
+  const ownerPhotoRefs = await readOwnerPhotoIntentFileNames(deps.storage);
+  if (ownerPhotoRefs.status === 'unresolvable') return { status: 'error' };
+  const manualProofs = await readAllOwnerManualProofs(deps.storage);
+  if (manualProofs.status === 'corrupt') return { status: 'error' };
 
   let files: readonly string[];
   try {
@@ -213,7 +273,26 @@ async function evaluateEligibility(
       for (const name of localPhotoFileNames(recipe)) references.add(name);
     }
   }
-  const proofs = partition.status === 'ready' ? partition.migrationPhotoProofs : [];
+  const proofs = [
+    ...(partition.status === 'ready' ? partition.migrationPhotoProofs : []),
+    // Manual proofs share the exact verification contract — mapped
+    // into the migration-proof shape so exactly-one-binding and the
+    // remote identity probe apply unchanged.
+    ...manualProofs.proofs.map((p) => ({
+      fileName: p.fileName,
+      localContentHash: p.localContentHash,
+      uploadContentHash: p.uploadContentHash,
+      ownerId: p.ownerId,
+      localId: '',
+      recipeId: p.recipeId,
+      remotePhotoId: p.photoId,
+      publicId: p.publicId,
+      generation: p.generation,
+      runId: '',
+      entrySeq: 0,
+      at: p.confirmedAt,
+    })),
+  ];
 
   const eligible: EligiblePhoto[] = [];
   const kept: { fileName: string; reason: KeptReason }[] = [];
@@ -227,6 +306,10 @@ async function evaluateEligibility(
       continue;
     }
     if (protectedNames.names.has(fileName)) {
+      kept.push({ fileName, reason: 'protected' });
+      continue;
+    }
+    if (ownerPhotoRefs.fileNames.has(fileName)) {
       kept.push({ fileName, reason: 'protected' });
       continue;
     }
