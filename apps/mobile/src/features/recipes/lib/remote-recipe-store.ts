@@ -783,9 +783,13 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           }
           validatedRefs.push(refName);
         }
-        // Claim revalidated after the awaits — the partition may have
-        // rotated while the existence checks ran.
+        // Claim AND owner revalidated after the last await, immediately
+        // before setItem (P2-#49): the partition claim survives a logout
+        // — only isOwner() proves this write still belongs to the live
+        // session. A stale owner aborts the write entirely: nothing is
+        // committed for a session that no longer exists.
         if (!holdsPartitionClaim(key, writerToken)) return false;
+        if (!isOwner()) throw staleOwnerError();
         await storage.setItem(
           key,
           JSON.stringify({

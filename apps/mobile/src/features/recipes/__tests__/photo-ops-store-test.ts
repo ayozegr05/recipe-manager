@@ -1409,3 +1409,75 @@ describe('E4F.23c-p1 — delete wins the lock race: the publish NEVER commits a 
     await expectReject(pending);
   });
 });
+
+describe('E4F-p2 — logout mid-publish inside the guest lock: stale-owner aborts the write', () => {
+  it('zero setItem of the intent, zero traffic, stale-owner error, refs rolled back', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = memoryStorage();
+    const ms = memoryStaging();
+    const harnessX = makeLegs(backend, ms);
+    const seam = ownerSeam(OWNER);
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    // The in-lock revalidation is HELD — the owner flips while the
+    // writer sits inside the guest lock with a still-valid claim.
+    let existsCalls = 0;
+    let releaseExists: (() => void) | null = null;
+    const existsSeam = async (fileName: string): Promise<boolean> => {
+      existsCalls += 1;
+      if (existsCalls === 1) return ms.originals.has(fileName); // early re-stat — passes
+      await new Promise<void>((resolve) => {
+        releaseExists = resolve;
+      });
+      return ms.originals.has(fileName);
+    };
+    const store = createRemoteRecipeStore({
+      api: backend.asApi(),
+      authedRequest: seam.authedRequest,
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+      client: {} as never,
+      photoLegs: harnessX.legs,
+      photoStaging: ms.staging,
+      uploadOrigins: ['https://provider.test'],
+      photoFileExists: existsSeam,
+    });
+    await store.hydrate();
+    const created = await store.save(makeDraft());
+
+    // 1-2. Start the op; the in-lock existence check is held mid-publish.
+    const pending = store.addSyncedPhoto({
+      recipeId: created.id,
+      photoId: 'photo-1',
+      fileName: 'p1.jpg',
+    });
+    pending.catch(() => undefined);
+    await waitFor(() => releaseExists != null);
+
+    // 3. Logout — isOwner() flips false while the partition claim stays
+    //    valid (claims are session-independent storage tokens).
+    seam.flip();
+
+    // 4. Release the check — the write must abort before setItem.
+    releaseExists!();
+    const err = await expectReject(pending);
+    expect(err.message).toMatch(/stale|owner|superseded/i);
+
+    // 5. Zero durable intent, zero traffic.
+    expect(photoIntentsIn(storage)).toHaveLength(0);
+    expect(harnessX.calls.sign).toHaveLength(0);
+    expect(harnessX.calls.upload).toHaveLength(0);
+    expect(harnessX.calls.register).toHaveLength(0);
+    // The pending reference was rolled back — in-memory state is clean.
+    expect(store.pendingPhotoOps().filter((x) => x.photoId === 'photo-1')).toHaveLength(0);
+  });
+
+  it('positive control: owner valid throughout → the publish commits', async () => {
+    const { store, harness, ms, recipeId, backend } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    const result = await store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' });
+    expect(result.photos.some((p) => p.id === 'photo-1')).toBe(true);
+    expect(harness.calls.register).toHaveLength(1);
+    expect(backend.docs.get(recipeId)!.photos).toHaveLength(1);
+  });
+});
