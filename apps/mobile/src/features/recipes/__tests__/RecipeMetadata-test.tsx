@@ -1,7 +1,10 @@
 import { screen, within } from '@testing-library/react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { DEMO_RECIPES } from '../data/demo-recipes';
 import { RecipeMetadata, metadataColumns } from '../components/RecipeMetadata';
+
+const LANGUAGE_KEY = '@recipme/language-preference';
 
 let mockWindow = { width: 392, height: 800, scale: 3, fontScale: 1 };
 jest.mock('react-native/Libraries/Utilities/useWindowDimensions', () => ({
@@ -74,5 +77,44 @@ describe('RecipeMetadata layout', () => {
     mockWindow = { ...mockWindow, fontScale: 1.5 };
     await renderWithProviders(<RecipeMetadata recipe={withCook} />);
     expect(rowSizes()).toEqual([2, 2]);
+  });
+});
+
+describe('RecipeMetadata empty values (editor preview)', () => {
+  // The preview serializes an unfinished draft: difficulty stays null
+  // behind the type cast. The chip must disappear — never render a
+  // `[missing …]` key — while valid values keep their exact labels.
+  const noDifficulty = { ...withCook, difficulty: null as never };
+
+  beforeEach(async () => {
+    mockWindow = { width: 392, height: 800, scale: 3, fontScale: 1 };
+    await AsyncStorage.setItem(LANGUAGE_KEY, 'es');
+  });
+
+  it('hides the difficulty chip when the draft has none — ES', async () => {
+    await renderWithProviders(<RecipeMetadata recipe={noDifficulty} />);
+    expect(screen.queryByTestId('meta-difficulty')).toBeNull();
+    expect(screen.queryByText(/missing .* translation/i)).toBeNull();
+    // The remaining facts still render, in Spanish.
+    expect(screen.getByTestId('meta-prep')).toBeTruthy();
+    expect(screen.getByTestId('meta-total')).toBeTruthy();
+  });
+
+  it('hides the difficulty chip when the draft has none — EN', async () => {
+    await AsyncStorage.setItem(LANGUAGE_KEY, 'en');
+    await renderWithProviders(<RecipeMetadata recipe={noDifficulty} />);
+    expect(screen.queryByTestId('meta-difficulty')).toBeNull();
+    expect(screen.queryByText(/missing .* translation/i)).toBeNull();
+  });
+
+  it('keeps the exact localized label for a valid difficulty — ES', async () => {
+    await renderWithProviders(<RecipeMetadata recipe={{ ...withCook, difficulty: 'easy' }} />);
+    expect(within(screen.getByTestId('meta-difficulty')).getByText('Fácil')).toBeTruthy();
+  });
+
+  it('keeps the exact localized label for a valid difficulty — EN', async () => {
+    await AsyncStorage.setItem(LANGUAGE_KEY, 'en');
+    await renderWithProviders(<RecipeMetadata recipe={{ ...withCook, difficulty: 'easy' }} />);
+    expect(within(screen.getByTestId('meta-difficulty')).getByText('Easy')).toBeTruthy();
   });
 });
