@@ -53,7 +53,12 @@ export function RecipeDetailView({
         />
       </View>
       <View style={styles.body}>
-        <Badge label={t(CATEGORY_LABEL_KEYS[recipe.categoryId])} variant="accent" />
+        {/* Hidden while the draft has no category yet (preview) — an
+            empty category has no honest label, same rule as the
+            conditional description below. */}
+        {CATEGORY_LABEL_KEYS[recipe.categoryId] != null ? (
+          <Badge label={t(CATEGORY_LABEL_KEYS[recipe.categoryId])} variant="accent" />
+        ) : null}
         <AppText variant="display" testID="detail-title" accessibilityRole="header">
           {recipe.title}
         </AppText>

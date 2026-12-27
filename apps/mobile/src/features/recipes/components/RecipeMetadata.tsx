@@ -57,20 +57,22 @@ export function RecipeMetadata({ recipe }: { recipe: Recipe }) {
       testID: 'meta-cook',
     });
   }
-  items.push(
-    {
-      icon: Clock,
-      label: t('recipeDetail.total'),
-      value: t('recipes.minutes', { count: recipe.minutes }),
-      testID: 'meta-total',
-    },
-    {
+  items.push({
+    icon: Clock,
+    label: t('recipeDetail.total'),
+    value: t('recipes.minutes', { count: recipe.minutes }),
+    testID: 'meta-total',
+  });
+  // Hidden while the draft has no difficulty yet (preview) — same rule
+  // as the cook column above; there is no honest empty-difficulty label.
+  if (recipe.difficulty != null) {
+    items.push({
       icon: Gauge,
       label: t('recipeDetail.difficultyLabel'),
       value: t(`recipeDetail.difficulty.${recipe.difficulty}`),
       testID: 'meta-difficulty',
-    },
-  );
+    });
+  }
 
   const columns = metadataColumns(
     items.length,
