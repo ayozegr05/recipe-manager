@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { RECIPE_DIFFICULTIES, type RecipeDifficulty } from '@recipe-manager/shared';
 import { useI18n } from '@/i18n';
@@ -27,6 +28,12 @@ export interface GeneralInfoStepProps {
     /** View-only strip — synced records keep server-managed photos. */
     readOnly?: boolean;
   };
+  /**
+   * Synced-recipe photo surface (Phase 4F.2) — when present it
+   * REPLACES the local PhotoManager wholesale: synced editing has no
+   * draft-level photo staging (ops are immediate, D1).
+   */
+  syncedStrip?: ReactNode;
   testID?: string;
 }
 
@@ -47,6 +54,7 @@ export function GeneralInfoStep({
   errors,
   onPatch,
   photoHandlers,
+  syncedStrip,
   testID = 'step-general',
 }: GeneralInfoStepProps) {
   const { t } = useI18n();
@@ -63,21 +71,23 @@ export function GeneralInfoStep({
 
   return (
     <View style={styles.stack} testID={testID}>
-      <PhotoManager
-        photos={draft.photos}
-        coverPhotoId={draft.coverPhotoId}
-        onPickGallery={photoHandlers.onPickGallery}
-        onCaptureCamera={photoHandlers.onCaptureCamera}
-        onSetCover={photoHandlers.onSetCover}
-        onRemove={photoHandlers.onRemove}
-        onReplace={photoHandlers.onReplace}
-        onMove={photoHandlers.onMove}
-        onReorder={photoHandlers.onReorder}
-        notice={photoHandlers.notice}
-        busy={photoHandlers.busy}
-        readOnly={photoHandlers.readOnly}
-        error={err('photos', { max: 3 })}
-      />
+      {syncedStrip ?? (
+        <PhotoManager
+          photos={draft.photos}
+          coverPhotoId={draft.coverPhotoId}
+          onPickGallery={photoHandlers.onPickGallery}
+          onCaptureCamera={photoHandlers.onCaptureCamera}
+          onSetCover={photoHandlers.onSetCover}
+          onRemove={photoHandlers.onRemove}
+          onReplace={photoHandlers.onReplace}
+          onMove={photoHandlers.onMove}
+          onReorder={photoHandlers.onReorder}
+          notice={photoHandlers.notice}
+          busy={photoHandlers.busy}
+          readOnly={photoHandlers.readOnly}
+          error={err('photos', { max: 3 })}
+        />
+      )}
 
       <TextInput
         label={t('recipeEditor.field.title')}

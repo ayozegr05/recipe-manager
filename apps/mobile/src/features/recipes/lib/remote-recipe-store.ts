@@ -387,6 +387,13 @@ export interface RemoteRecipeStore extends RecipeStore {
   discardHeldPhotoOps(recipeId: string): Promise<void>;
   /** Surfaced durable state of every photo intent (4F.2 consumes this). */
   pendingPhotoOps(): PendingPhotoOp[];
+  /**
+   * Read-only snapshot of the confirmed cache (4F.2 observation) — a
+   * shallow array copy; records themselves are never mutated in place
+   * by the echo-applier, so reference identity already detects change.
+   * Purely additive read: no write path, no lock, no traffic.
+   */
+  snapshotRecipes(): SyncedRecipe[];
 }
 
 /**
@@ -2965,6 +2972,10 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         markedAt: x.markedAt,
         ...(x.kind === 'photo-add' ? { fileName: x.fileName } : {}),
       }));
+    },
+
+    snapshotRecipes(): SyncedRecipe[] {
+      return [...cache];
     },
 
     intentsState(): 'loading' | 'unknown' | 'ready' {

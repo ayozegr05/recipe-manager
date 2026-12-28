@@ -219,6 +219,49 @@ export const en = {
   'recipeEditor.pickCategory': 'Choose a category',
   'recipeEditor.pickUnit': 'Select a unit',
 
+  // ── Phase 4F.2 — synced-recipe photo operations ──
+  // D1: photo ops are immediate, independent of the editor's Save —
+  // discarding text edits never reverts photo changes already applied.
+  'recipeEditor.photosImmediateHint':
+    'Photos are uploaded or removed right away — discarding your text edits will not undo photo changes already applied.',
+  // Op lifecycle states (overlays + accessibility labels).
+  'recipeEditor.photoState.queued': 'Photo queued for upload',
+  'recipeEditor.photoState.uploading': 'Uploading photo',
+  'recipeEditor.photoState.confirming': 'Confirming photo',
+  'recipeEditor.photoState.error': 'The photo operation could not be completed',
+  'recipeEditor.photoState.held': 'Photo paused',
+  'recipeEditor.photoState.cancelled': 'Upload cancelled',
+  'recipeEditor.photoState.recovery': 'Photo pending review',
+  'recipeEditor.photoState.deleting': 'Removing photo',
+  // Actions on a photo operation.
+  'recipeEditor.photoOp.retry': 'Retry',
+  'recipeEditor.photoOp.discard': 'Discard',
+  'recipeEditor.photoOp.cancel': 'Cancel upload',
+  'recipeEditor.photoOp.resume': 'Resume',
+  // P2.1 — chain HELD after a foreign write: resolution is explicit.
+  'recipeEditor.photoChainHeld': 'These photos are paused because the recipe changed elsewhere.',
+  'recipeEditor.photoChainHeldRetry': 'Retry',
+  'recipeEditor.photoChainHeldDiscard': 'Discard',
+  // P2.4 — cancelled op visible after restart: never auto-resumed.
+  'recipeEditor.photoCancelled': 'Upload cancelled — it will not resume on its own.',
+  // P2.4/§3.5 — recovery-pending after a restart: explicit authorization.
+  'recipeEditor.photoRecovery': 'These photos were left pending when the app closed.',
+  'recipeEditor.photoRecoveryResume': 'Resume',
+  'recipeEditor.photoRecoveryHint': 'Resuming continues all pending photo uploads.',
+  // D3 — remote deletion never touches the device copy.
+  'recipeEditor.photoRemoveConfirmTitle': 'Remove photo?',
+  'recipeEditor.photoRemoveConfirmBody':
+    'The photo is removed from the synced recipe on the server. Any copy stored on this device is kept.',
+  'recipeEditor.photoRemoveConfirmAction': 'Remove',
+  // D5 — capacity counts confirmed + in-flight + uncertain.
+  'recipeEditor.photoLimitHint': 'Photo limit reached — some photos are still being processed.',
+  // P1.3 — external text edit detected in an echo: rebase vetoed.
+  'recipeEditor.echoConflict':
+    'This recipe was edited elsewhere while you were editing. Your text is preserved — saving now will offer to keep it as a copy.',
+  // A remote photo discarded locally still landed server-side (P2.4).
+  'recipeEditor.photoLandedRemote':
+    'The photo reached the server after all. You can remove it from the recipe.',
+
   'units.g': 'g',
   'units.kg': 'kg',
   'units.ml': 'ml',
