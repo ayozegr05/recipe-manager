@@ -92,6 +92,7 @@ export default function RecipeFormScreen() {
     resumeHeldPhotoOps,
     discardHeldPhotoOps,
     resumePhotoOps,
+    ownerKey,
   } = useRecipes();
   const {
     draft,
@@ -177,6 +178,13 @@ export default function RecipeFormScreen() {
   //   surface, rebase vetoed — never a silent overwrite of foreign work.
   const [echoConflict, setEchoConflict] = useState(false);
   const vetoedEchoRevRef = useRef<number | null>(null);
+  // Session binding of the async picker round-trip: the gesture spans
+  // several awaits (the picker itself, then one persistence per asset).
+  // A logout/re-login in between must NEVER let the OLD session's
+  // selection dispatch against the NEW owner's store — the capture is
+  // re-validated after every await and before every dispatch.
+  const ownerSessionRef = useRef(ownerKey);
+  ownerSessionRef.current = ownerKey;
   useEffect(() => {
     // `syncedEditing` IS the edit base — rebase replaces it wholesale,
     // so every comparison runs against the freshest confirmed base.
@@ -498,16 +506,21 @@ export default function RecipeFormScreen() {
   const ingestSynced = async (
     outcome: Awaited<ReturnType<typeof pickPhotosFromGallery>>,
     recipeId: string,
+    sessionAtPick: string,
   ) => {
+    const sessionLive = () => ownerSessionRef.current === sessionAtPick;
     if (outcome.kind === 'denied') {
-      setPhotoNotice('recipeEditor.photoDenied');
+      if (sessionLive()) setPhotoNotice('recipeEditor.photoDenied');
       return;
     }
     if (outcome.kind === 'error') {
-      setPhotoNotice('recipeEditor.photoError');
+      if (sessionLive()) setPhotoNotice('recipeEditor.photoError');
       return;
     }
     if (outcome.kind !== 'assets') return;
+    // Re-validate right after the picker's await resolved — a session
+    // change during picking voids the whole selection before any copy.
+    if (!sessionLive()) return;
     // One op per asset — the store enforces capacity fail-closed in
     // dispatch position (D5), so a copy whose op is rejected stays on
     // disk as a retained orphan (NEVER auto-deleted, D3): the
@@ -517,11 +530,14 @@ export default function RecipeFormScreen() {
       try {
         fileName = await persistPickedPhoto(asset);
       } catch {
-        setPhotoNotice('recipeEditor.photoError');
+        if (sessionLive()) setPhotoNotice('recipeEditor.photoError');
         continue;
       }
+      // Re-validate after the persistence await, immediately BEFORE the
+      // dispatch — the copied bytes stay retained on disk either way.
+      if (!sessionLive()) continue;
       addSyncedPhoto({ recipeId, photoId: createId(), fileName }).catch(() => {
-        setSyncedPhotoError(true);
+        if (sessionLive()) setSyncedPhotoError(true);
       });
     }
   };
@@ -533,9 +549,12 @@ export default function RecipeFormScreen() {
     setPhotoNotice(null);
     setSyncedPhotoError(false);
     const recipeId = syncedEditing.id;
+    const sessionAtPick = ownerSessionRef.current;
     op()
-      .then((outcome) => ingestSynced(outcome, recipeId))
-      .catch(() => setPhotoNotice('recipeEditor.photoError'))
+      .then((outcome) => ingestSynced(outcome, recipeId, sessionAtPick))
+      .catch(() => {
+        if (ownerSessionRef.current === sessionAtPick) setPhotoNotice('recipeEditor.photoError');
+      })
       .finally(() => {
         photoBusyRef.current = false;
         setPhotosBusy(false);
@@ -863,7 +882,7 @@ export default function RecipeFormScreen() {
                     <Button
                       title={t('recipeEditor.photoRecoveryResume')}
                       variant="secondary"
-                      onPress={() => opAct(() => resumePhotoOps())}
+                      onPress={() => opAct(() => resumePhotoOps(syncedEditing.id))}
                       testID="photo-recovery-resume"
                     />
                   </View>

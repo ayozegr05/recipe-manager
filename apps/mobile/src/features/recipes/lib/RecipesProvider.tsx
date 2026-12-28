@@ -78,6 +78,14 @@ export interface RecipesAuthSeam {
 }
 
 interface RecipesContextValue {
+  /**
+   * Session binding token (`gen|sid|userId`, 'guest' for the local
+   * store). Async user gestures (the photo picker round-trip spans
+   * several awaits) capture it at start and re-validate before every
+   * dispatch: a selection minted under a previous session must never
+   * dispatch against a NEW owner's store after logout/re-login.
+   */
+  ownerKey: string;
   status: RecipesStatus;
   /** Demo first, then owned — stable merge order. */
   recipes: Recipe[];
@@ -148,7 +156,7 @@ interface RecipesContextValue {
   /** LOCAL consume of every held op of the recipe — zero traffic. */
   discardHeldPhotoOps(recipeId: string): Promise<void>;
   /** P2.4 — explicit authorization of recovery-pending ops (global). */
-  resumePhotoOps(): Promise<void>;
+  resumePhotoOps(recipeId?: string): Promise<void>;
 }
 
 const RecipesContext = createContext<RecipesContextValue | null>(null);
@@ -601,7 +609,7 @@ export function RecipesProvider({
     [runPhotoOp],
   );
   const resumePhotoOps = useCallback(
-    () => runPhotoOp((remote) => remote.resumePhotoOps()),
+    (recipeId?: string) => runPhotoOp((remote) => remote.resumePhotoOps(recipeId)),
     [runPhotoOp],
   );
 
@@ -615,6 +623,7 @@ export function RecipesProvider({
 
   const value = useMemo<RecipesContextValue>(
     () => ({
+      ownerKey,
       status,
       recipes: [...DEMO_RECIPES, ...localRecipes],
       localRecipes,
@@ -638,6 +647,7 @@ export function RecipesProvider({
       resumePhotoOps,
     }),
     [
+      ownerKey,
       status,
       localRecipes,
       syncState,

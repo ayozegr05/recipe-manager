@@ -122,6 +122,79 @@ export function SyncedPhotoStrip({
       : t('recipeEditor.photoState.uploading');
   };
 
+  // Overlay state machine for a photo-DEL op on a confirmed thumbnail:
+  // exactly the states of the store contract — in-progress (spinner +
+  // cancel), failed/uncertain or cancelled (retry + discard), held or
+  // recovery-pending (parked icon + discard). Never an endless spinner:
+  // a parked or failed delete shows NO activity indicator at all.
+  const renderDelOpOverlayContent = (op: PendingPhotoOp) => {
+    const failed =
+      !op.cancelled &&
+      op.state === 'active' &&
+      (op.settlement === 'conflicted' || op.settlement === 'operation-unresolved');
+    const inProgress = !op.cancelled && op.state === 'active' && !failed;
+    if (inProgress) {
+      return (
+        <>
+          <ActivityIndicator color={onOverlay} size="small" />
+          <Pressable
+            onPress={() => onCancelOp(op.photoId)}
+            accessibilityRole="button"
+            accessibilityLabel={t('recipeEditor.photoOp.cancel')}
+            style={styles.overlayAction}
+            testID={`${testID}-del-cancel-${op.photoId}`}
+          >
+            <X size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={onOverlay} />
+          </Pressable>
+        </>
+      );
+    }
+    if (op.state === 'held' || op.state === 'recovery-pending') {
+      return (
+        <View style={styles.overlayActionsRow}>
+          {op.state === 'held' ? (
+            <Pause size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={onOverlay} />
+          ) : (
+            <CloudOff size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={onOverlay} />
+          )}
+          <Pressable
+            onPress={() => onDiscardOp(op.photoId)}
+            accessibilityRole="button"
+            accessibilityLabel={t('recipeEditor.photoOp.discard')}
+            style={styles.overlayAction}
+            testID={`${testID}-del-discard-${op.photoId}`}
+          >
+            <Trash2 size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={onOverlay} />
+          </Pressable>
+        </View>
+      );
+    }
+    // failed or cancelled — retry re-fences the SAME photoId (the store
+    // replays the exact delete leg), discard consumes locally.
+    return (
+      <View style={styles.overlayActionsRow}>
+        <Pressable
+          onPress={() => onRetryOp(op.photoId)}
+          accessibilityRole="button"
+          accessibilityLabel={t('recipeEditor.photoOp.retry')}
+          style={styles.overlayAction}
+          testID={`${testID}-del-retry-${op.photoId}`}
+        >
+          <RotateCcw size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={onOverlay} />
+        </Pressable>
+        <Pressable
+          onPress={() => onDiscardOp(op.photoId)}
+          accessibilityRole="button"
+          accessibilityLabel={t('recipeEditor.photoOp.discard')}
+          style={styles.overlayAction}
+          testID={`${testID}-del-discard-${op.photoId}`}
+        >
+          <Trash2 size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={onOverlay} />
+        </Pressable>
+      </View>
+    );
+  };
+
   const renderAddOpTile = (op: PendingPhotoOp) => {
     const failed =
       !op.cancelled &&
@@ -282,7 +355,7 @@ export function SyncedPhotoStrip({
                   accessibilityState={{ selected: photo.id === selectedId }}
                   accessibilityLabel={
                     delOp != null
-                      ? t('recipeEditor.photoState.deleting')
+                      ? opLabel(delOp)
                       : t('recipeDetail.photoPosition', {
                           current: index + 1,
                           total: photos.length,
@@ -306,7 +379,7 @@ export function SyncedPhotoStrip({
                       accessibilityLiveRegion="polite"
                       testID={`${testID}-deleting-${photo.id}`}
                     >
-                      <ActivityIndicator color={onOverlay} size="small" />
+                      {renderDelOpOverlayContent(delOp)}
                     </View>
                   ) : null}
                 </Pressable>

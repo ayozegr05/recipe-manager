@@ -362,8 +362,11 @@ export interface RemoteRecipeStore extends RecipeStore {
    * ONLY way a photo op dispatches after a restart. Requires owner
    * binding + writes allowed + staging present per op; ops failing a
    * requirement stay recovery-pending (or settle unresolved honestly).
+   * When `recipeId` is given the authorization is scoped to that
+   * recipe's ops ONLY — an editor consenting to what it sees must
+   * never silently re-arm another recipe's pending deletions.
    */
-  resumePhotoOps(): Promise<void>;
+  resumePhotoOps(recipeId?: string): Promise<void>;
   /**
    * Explicit retry of an uncertain/failed/cancelled op: same stable
    * photoId, attempts history PRESERVED (late landings of pre-cancel
@@ -2799,14 +2802,17 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       }
     },
 
-    resumePhotoOps() {
+    resumePhotoOps(recipeId?: string) {
       const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
       if (guard) return Promise.reject(guard);
       const run = queue.then(async (): Promise<void> => {
         const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
         if (queueGuard) throw queueGuard;
         const resumable = photoIntents.filter(
-          (x) => x.state === 'recovery-pending' && x.cancelledAt == null,
+          (x) =>
+            x.state === 'recovery-pending' &&
+            x.cancelledAt == null &&
+            (recipeId == null || x.recipeId === recipeId),
         );
         for (const entry of resumable) {
           // Staging presence is part of the authorization (§3.5): a

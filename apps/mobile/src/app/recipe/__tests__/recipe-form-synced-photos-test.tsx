@@ -119,6 +119,8 @@ interface EditorGates {
   /** Sign response held — the intent is already persisted in dispatch
    *  position but attempts stays 0: the deterministic QUEUED window. */
   holdSign: boolean;
+  /** Delete response never arrives — the del op stays in-flight. */
+  holdDelete: boolean;
   /** Register commits server-side but the client sees a timeout — and
    *  the hook can interleave an EXTERNAL mutation before the probe. */
   registerUncertainTimes: number;
@@ -131,7 +133,12 @@ interface EditorGates {
 }
 
 function makeLegs(backend: FakeRecipesBackend, ms: MemoryStaging) {
-  const gates: EditorGates = { holdUpload: false, holdSign: false, registerUncertainTimes: 0 };
+  const gates: EditorGates = {
+    holdUpload: false,
+    holdSign: false,
+    holdDelete: false,
+    registerUncertainTimes: 0,
+  };
   const calls = {
     sign: [] as { recipeId: string; photoId: string }[],
     upload: [] as { publicId: string }[],
@@ -140,6 +147,7 @@ function makeLegs(backend: FakeRecipesBackend, ms: MemoryStaging) {
   };
   const heldUploadReleasers: (() => void)[] = [];
   const heldSignReleasers: (() => void)[] = [];
+  const heldDeleteReleasers: (() => void)[] = [];
 
   const legs: PhotoLegs = {
     async sign(input) {
@@ -193,10 +201,13 @@ function makeLegs(backend: FakeRecipesBackend, ms: MemoryStaging) {
         photoId: input.photoId,
         baseRev: input.baseRev,
       });
+      if (gates.holdDelete) {
+        await new Promise<void>((resolve) => heldDeleteReleasers.push(resolve));
+      }
       backend.deletePhoto(input.recipeId, input.photoId, input.baseRev);
     },
   };
-  return { legs, gates, calls, heldUploadReleasers, heldSignReleasers };
+  return { legs, gates, calls, heldUploadReleasers, heldSignReleasers, heldDeleteReleasers };
 }
 
 // ── Render harness ─────────────────────────────────────────────────
@@ -223,16 +234,18 @@ function Tree({
   store,
   backend,
   storage,
+  seam,
 }: PropsWithChildren<{
   store: RemoteRecipeStore;
   backend: FakeRecipesBackend;
   storage: ReturnType<typeof memoryStorage>;
+  seam?: RecipesAuthSeam;
 }>) {
   return (
     <I18nProvider>
       <ThemeProvider>
         <RecipesProvider
-          auth={authSeam()}
+          auth={seam ?? authSeam()}
           storeFactory={() => store}
           api={backend.asApi()}
           storage={storage}
@@ -883,5 +896,284 @@ describe('E4F.35 — cancellation survives restart', () => {
     expect(reborn.harness.calls.upload.length).toBe(0);
     expect(reborn.harness.calls.register.length).toBe(0);
     r2.unmount();
+  });
+});
+
+// ── FIX-1 — photo-del op states: honest overlays, never endless spinners ──
+describe('FIX-1 — photo-del state representation', () => {
+  const confirmDelete = async () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('synced-photo-strip-item-0'));
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('synced-photo-strip-remove'));
+    });
+    const [, , buttons] = alertSpy.mock.calls[0] as unknown as never[];
+    const destructive = (buttons as { style?: string; onPress?: () => void }[]).find(
+      (b) => b.style === 'destructive',
+    );
+    await act(async () => {
+      destructive?.onPress?.();
+    });
+    alertSpy.mockRestore();
+  };
+
+  it('in-flight delete shows spinner + cancel; cancelling swaps to retry/discard with zero spinner', async () => {
+    const h = await setupHarness({ photos: 1 });
+    await renderEditor(h);
+
+    h.harness.gates.holdDelete = true;
+    await confirmDelete();
+
+    // In-flight: the overlay carries the deleting announcement AND a
+    // working cancel control.
+    await waitFor(() => screen.getByTestId(/synced-photo-strip-deleting-/), { timeout: 3000 });
+    await waitFor(() => screen.getByTestId(/synced-photo-strip-del-cancel-/), { timeout: 3000 });
+
+    // Cancel it — the vetoed op keeps surfacing honestly: retry/discard
+    // controls, the cancelled label and NO indefinite spinner.
+    const opTile = screen.getByTestId(/synced-photo-strip-deleting-photo-pre-0/);
+    expect(opTile).toBeTruthy();
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('synced-photo-strip-del-cancel-photo-pre-0'));
+    });
+    if (alertSpy.mock.calls.length > 0) {
+      const [, , cButtons] = alertSpy.mock.calls[0] as unknown as never[];
+      const cConfirm = (cButtons as { style?: string; onPress?: () => void }[]).find(
+        (b) => b.style === 'destructive',
+      );
+      await act(async () => {
+        cConfirm?.onPress?.();
+      });
+    }
+    alertSpy.mockRestore();
+
+    await waitFor(() => screen.getByTestId('synced-photo-strip-del-retry-photo-pre-0'), {
+      timeout: 3000,
+    });
+    screen.getByTestId('synced-photo-strip-del-discard-photo-pre-0');
+    // The cancelled label is what a screen reader announces.
+    const thumb = screen.getByTestId('synced-photo-strip-item-0');
+    expect(thumb.props.accessibilityLabel).toBe(en['recipeEditor.photoState.cancelled']);
+    // And crucially: NO ActivityIndicator survives inside the overlay —
+    // a parked op never looks like work in progress. The retry/discard
+    // controls exist INSTEAD of the spinner+cancel pair, and the cancel
+    // control (only ever rendered alongside the spinner) is gone.
+    expect(screen.queryByTestId('synced-photo-strip-del-cancel-photo-pre-0')).toBeNull();
+    screen.getByTestId('synced-photo-strip-deleting-photo-pre-0');
+    // Process death hygiene — never release the dead runtime's leg.
+  });
+
+  it('after process death a pending delete rehydrates as recovery-pending: parked icon + discard, zero spinner, zero re-dispatch', async () => {
+    const h = await setupHarness({ photos: 1 });
+    const r = await renderEditor(h);
+
+    h.harness.gates.holdDelete = true;
+    await confirmDelete();
+    await waitFor(() => screen.getByTestId(/synced-photo-strip-del-cancel-/), { timeout: 3000 });
+
+    // Process death — the held delete leg is never released.
+    await act(async () => {
+      r.unmount();
+    });
+    const reborn = respawnStore(h);
+    const r2 = await render(
+      <Tree store={reborn.store} backend={h.backend} storage={h.storage}>
+        <RecipeFormScreen />
+      </Tree>,
+    );
+    await waitFor(() => screen.getByTestId('synced-photo-strip'), { timeout: 3000 });
+
+    // Recovery-pending delete: the recovery label, discard control,
+    // NO cancel control (nothing is in flight), NO spinner.
+    await waitFor(() => screen.getByTestId('synced-photo-strip-del-discard-photo-pre-0'), {
+      timeout: 3000,
+    });
+    expect(screen.queryByTestId('synced-photo-strip-del-cancel-photo-pre-0')).toBeNull();
+    const thumb = screen.getByTestId('synced-photo-strip-item-0');
+    expect(thumb.props.accessibilityLabel).toBe(en['recipeEditor.photoState.recovery']);
+    // Zero re-dispatch on the reborn runtime.
+    expect(reborn.harness.calls.delete.length).toBe(0);
+    r2.unmount();
+  });
+});
+
+// ── FIX-2 — resume authorization is scoped to the editor's recipe ──
+describe('FIX-2 — resumePhotoOps scoping', () => {
+  it('resuming from recipe A editor never re-arms recipe B ops — of either kind', async () => {
+    const h = await setupHarness({ photos: 1 });
+    // Seed a SECOND recipe with its own photo directly on the backend.
+    const docB = h.backend.serverCreate({
+      clientId: 'local-e4f2seedB',
+      contentHash: 'seed-hash-b',
+      title: 'Receta B',
+      categoryId: 'mains',
+      prepMinutes: 5,
+      minutes: 5,
+      difficulty: 'easy',
+      servings: 2,
+      ingredients: [{ id: 'i1', customName: 'agua', quantity: 1, unit: 'unit' }],
+      steps: [{ id: 's1', text: 'hervir' }],
+    } as never);
+    const grantB = h.backend.signPhotoGrant(docB.id, 'photo-b-0');
+    h.backend.providerAssets.set(grantB.fields.public_id!, new Uint8Array([1, 2, 3]));
+    h.backend.registerPhoto(docB.id, {
+      photoId: 'photo-b-0',
+      publicId: grantB.fields.public_id!,
+      baseRev: 1,
+    });
+
+    // RUNTIME 1 — recipe B gets a DELETE op held mid-leg; the process
+    // dies with the leg never released (the intent is already durable).
+    await act(async () => {
+      await (h.store as never as { hydrate(): Promise<unknown> }).hydrate();
+    });
+    h.harness.gates.holdDelete = true;
+    const delPromise = h.store.removeSyncedPhoto({ recipeId: docB.id, photoId: 'photo-b-0' });
+    delPromise.catch(() => undefined);
+    await waitFor(() => expect(h.harness.calls.delete.length).toBe(1), { timeout: 3000 });
+
+    // RUNTIME 2 — rehydrated, B's delete parks as recovery-pending.
+    // Now recipe A gets an ADD op held mid-upload; the process dies again.
+    const reborn1 = respawnStore(h);
+    await act(async () => {
+      await (reborn1.store as never as { hydrate(): Promise<unknown> }).hydrate();
+    });
+    expect(reborn1.store.pendingPhotoOps().find((x) => x.recipeId === docB.id)?.state).toBe(
+      'recovery-pending',
+    );
+    mockCopiedFiles.set('a-file.jpg', new Uint8Array([7]));
+    reborn1.harness.gates.holdUpload = true;
+    const addPromise = reborn1.store.addSyncedPhoto({
+      recipeId: h.recipeId,
+      photoId: 'photo-a-new',
+      fileName: 'a-file.jpg',
+    });
+    addPromise.catch(() => undefined);
+    await waitFor(() => expect(reborn1.harness.calls.upload.length).toBe(1), { timeout: 3000 });
+
+    // RUNTIME 3 — BOTH ops rehydrate as recovery-pending: A's add and
+    // B's delete. The editor of recipe A mounts here.
+    const reborn2 = respawnStore(h);
+    mockRouteParams = { id: h.recipeId };
+    const r2 = await render(
+      <Tree store={reborn2.store} backend={h.backend} storage={h.storage}>
+        <RecipeFormScreen />
+      </Tree>,
+    );
+    await waitFor(() => screen.getByTestId('synced-photo-strip'), { timeout: 3000 });
+    await waitFor(
+      () =>
+        expect(
+          reborn2.store.pendingPhotoOps().filter((x) => x.state === 'recovery-pending').length,
+        ).toBe(2),
+      { timeout: 3000 },
+    );
+
+    // The recovery banner offers the explicit resume — scoped to THIS
+    // editor's recipe (A) only.
+    await waitFor(() => screen.getByTestId('photo-recovery-banner'), { timeout: 4000 });
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('photo-recovery-resume'));
+    });
+
+    // A's op resumed: its legs fire on THIS runtime.
+    await waitFor(() => expect(reborn2.harness.calls.sign.length).toBeGreaterThanOrEqual(1), {
+      timeout: 4000,
+    });
+    // B's delete NEVER re-armed: zero delete traffic on this runtime,
+    // still parked in recovery-pending.
+    expect(reborn2.harness.calls.delete.length).toBe(0);
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 200));
+    });
+    expect(reborn2.harness.calls.delete.length).toBe(0);
+    const opB = reborn2.store
+      .pendingPhotoOps()
+      .find((x) => x.recipeId === docB.id && x.photoId === 'photo-b-0');
+    expect(opB?.state).toBe('recovery-pending');
+    r2.unmount();
+  });
+});
+
+// ── FIX-3 — picker selection is bound to the session that started it ──
+describe('FIX-3 — picker session binding', () => {
+  function mutableSeam() {
+    let cur = { gen: OWNER.gen, sid: OWNER.sid, userId: OWNER.userId, opSeq: 1 };
+    return {
+      seam: {
+        status: 'authenticated',
+        user: { id: OWNER.userId },
+        ownerContext: () => cur,
+        authedRequest: (run: (bearer: string) => Promise<unknown>) => run('test-bearer'),
+      } as RecipesAuthSeam,
+      rotate() {
+        cur = { gen: OWNER.gen + 1, sid: 'sid-rotated', userId: OWNER.userId, opSeq: 1 };
+      },
+    };
+  }
+
+  it('a selection whose picker resolves after a session rotation dispatches NOTHING', async () => {
+    const h = await setupHarness({ photos: 1 });
+    const session = mutableSeam();
+    const addSpy = jest.spyOn(h.store, 'addSyncedPhoto');
+    mockRouteParams = { id: h.recipeId };
+    const r = await render(
+      <Tree store={h.store} backend={h.backend} storage={h.storage} seam={session.seam}>
+        <RecipeFormScreen />
+      </Tree>,
+    );
+    await waitFor(() => screen.getByTestId('synced-photo-strip'), { timeout: 3000 });
+
+    // The picker is HELD — the gesture is in flight when the session dies.
+    let releasePicker: ((outcome: never) => void) | undefined;
+    mockPick.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releasePicker = resolve as never;
+        }),
+    );
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('synced-photo-strip-slot-1'));
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('synced-photo-strip-source-gallery'));
+    });
+
+    // Session rotation — re-login as a NEW session of the same user.
+    session.rotate();
+    await r.rerender(
+      <Tree store={h.store} backend={h.backend} storage={h.storage} seam={{ ...session.seam }}>
+        <RecipeFormScreen />
+      </Tree>,
+    );
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 120));
+    });
+
+    // The picker finally resolves — the stale selection must die here.
+    await act(async () => {
+      releasePicker?.({
+        kind: 'assets',
+        assets: [asset(`gal/rotated-${Date.now()}`)],
+      } as never);
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 200));
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+    expect(h.store.pendingPhotoOps()).toHaveLength(0);
+    addSpy.mockRestore();
+  });
+
+  it('positive control: the same selection WITHOUT rotation dispatches normally', async () => {
+    const h = await setupHarness({ photos: 1 });
+    const addSpy = jest.spyOn(h.store, 'addSyncedPhoto');
+    await renderEditor(h);
+    await addPhotoViaStrip('synced-photo-strip-slot-1');
+    await waitFor(() => expect(addSpy).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    addSpy.mockRestore();
   });
 });
