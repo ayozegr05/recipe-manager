@@ -213,6 +213,35 @@ export class FakeRecipesBackend implements RecipesApi {
     return { recipe: this.publicDoc(doc), replayed: false };
   }
 
+  readonly photoDeleteCalls = { count: 0 };
+
+  /**
+   * Full delete semantics (photos.service deletePhoto, 4B): the rev
+   * fence decides inside the commit — a miss classifies by re-read:
+   * photo already absent → 404 PHOTO_NOT_FOUND (post-commit evidence
+   * the desired state holds); rev moved → 409 carrying the current
+   * record; success removes the subdoc, destroys the provider asset,
+   * bumps rev and commits the feed event.
+   */
+  deletePhoto(recipeId: string, photoId: string, baseRev: number): void {
+    this.photoDeleteCalls.count += 1;
+    const doc = this.docs.get(recipeId);
+    if (!doc) throw new ApiError(404, 'RECIPE_NOT_FOUND', undefined, {});
+    if (doc.deletedAt != null) throw new ApiError(410, 'RECIPE_GONE', undefined, {});
+    const idx = doc.photos.findIndex((p) => p.id === photoId);
+    if (idx < 0) throw new ApiError(404, 'PHOTO_NOT_FOUND', undefined, {});
+    if (doc.rev !== baseRev) {
+      throw new ApiError(409, 'RECIPE_VERSION_CONFLICT', undefined, {
+        recipe: this.publicDoc(doc),
+      });
+    }
+    const [removed] = doc.photos.splice(idx, 1);
+    if (removed?.publicId) this.providerAssets.delete(removed.publicId);
+    doc.rev += 1;
+    doc.updatedAt = this.iso();
+    this.commit('upsert', doc);
+  }
+
   /** Expire every feed event below the given seq (TTL pruning). */
   pruneEvents(belowSeq: number): void {
     this.pruneBefore = Math.max(this.pruneBefore, belowSeq);

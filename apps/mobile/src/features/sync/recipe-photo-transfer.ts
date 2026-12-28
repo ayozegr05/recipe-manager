@@ -1,100 +1,40 @@
-import {
-  recipeSchema,
-  signPhotoResponseSchema,
-  type Recipe,
-  type SignPhotoResponse,
-} from '@recipe-manager/shared';
-import {
-  abortError,
-  DEFAULT_DEADLINE_MS,
-  type ApiClient,
-  type ResponseSchema,
-} from '@/lib/api-client';
-import {
-  assertUploadUrl,
-  buildPhotoUploadFormData,
-  dispatchProviderUpload,
-  expoUploadTransport,
-  measurePayloadBytes,
-  uploadDeadlineMs,
-  type ProviderUploadTransport,
-} from '../recipes/lib/recipe-photo-upload';
-
 /**
  * Granular migration photo transfer (Phase 4D.6, design §6) — the
- * sign/upload/register steps as SEPARATE operations so the migration
- * engine can re-evaluate its live authorization predicate immediately
- * before EVERY transport handoff and journal every boundary in
- * between. Same transport guarantees as `uploadRecipePhoto`:
- * allowlisted provider origin, one deadline per leg, caller signal
- * aborts both legs, uncertainty is honest — a transport failure or
- * deadline after bytes may have landed means "outcome unknown" and
- * the caller reconciles through the journaled attempts, never
- * assumes.
+ * migration-facing view over the NEUTRAL photo legs extracted in
+ * Phase 4F.1 (`recipes/lib/recipe-photo-legs.ts`). The migration
+ * engine consumes the same single implementation as the remote
+ * store's photo ops: allowlisted provider origin, size-proportional
+ * upload deadline, caller signal aborts every leg, honest
+ * uncertainty. This module only re-exports under the migration
+ * vocabulary — zero behavior change, zero duplicated logic.
  *
  * Nothing here decides state transitions — the engine owns the
- * journal; this module only moves bytes and reports outcomes.
+ * journal; the legs only move bytes and report outcomes.
  */
 
-export interface MigrationPhotoSignInput {
-  api: ApiClient;
-  bearer: string;
-  recipeId: string;
-  photoId: string;
-  signal?: AbortSignal;
-  deadlineMs?: number;
-}
+import {
+  fetchRecipePhotoStateLeg,
+  generationOfPublicId,
+  registerPhotoLeg,
+  signPhotoLeg,
+  uploadPhotoLeg,
+  type PhotoLegGrant,
+  type PhotoLegRegisterInput,
+  type PhotoLegRegisterResult,
+  type PhotoLegSignInput,
+  type PhotoLegUploadInput,
+} from '../recipes/lib/recipe-photo-legs';
 
-export interface MigrationPhotoGrant {
-  url: string;
-  fields: Record<string, string>;
-  publicId: string;
-  /** The generation embedded as the publicId's last path segment. */
-  generation: string;
-}
+export { generationOfPublicId };
 
-/** The generation is the last publicId segment by contract (§5.1). */
-export function generationOfPublicId(publicId: string): string {
-  const idx = publicId.lastIndexOf('/');
-  return idx >= 0 ? publicId.slice(idx + 1) : publicId;
-}
+export type MigrationPhotoSignInput = PhotoLegSignInput;
+export type MigrationPhotoGrant = PhotoLegGrant;
+export type MigrationPhotoUploadInput = PhotoLegUploadInput;
+export type MigrationPhotoRegisterInput = PhotoLegRegisterInput;
+export type MigrationPhotoRegisterResult = PhotoLegRegisterResult;
 
 /** sign — allocates a fresh server-side generation + pending grant. */
-export async function signMigrationPhoto(
-  input: MigrationPhotoSignInput,
-): Promise<MigrationPhotoGrant> {
-  const { upload } = await input.api.send<SignPhotoResponse>({
-    method: 'POST',
-    path: `/recipes/${input.recipeId}/photos/sign`,
-    body: { photoId: input.photoId },
-    bearer: input.bearer,
-    schema: signPhotoResponseSchema,
-    signal: input.signal,
-    deadlineMs: input.deadlineMs ?? DEFAULT_DEADLINE_MS,
-  });
-  return {
-    url: upload.url,
-    fields: upload.fields,
-    publicId: upload.publicId,
-    generation: generationOfPublicId(upload.publicId),
-  };
-}
-
-export interface MigrationPhotoUploadInput {
-  /** Exact origins the provider upload URL may target — required. */
-  allowedUploadOrigins: readonly string[];
-  url: string;
-  fields: Record<string, string>;
-  /**
-   * The frozen per-attempt payload — a private per-attempt file whose
-   * content is immutable for the whole transport read BY CONSTRUCTION
-   * (written once, never rewritten; design §6 URI fallback).
-   */
-  file: { uri: string; name: string; mimeType: string };
-  signal?: AbortSignal;
-  deadlineMs?: number;
-  transport?: ProviderUploadTransport;
-}
+export const signMigrationPhoto = signPhotoLeg;
 
 /**
  * upload — POSTs the frozen payload to the allowlisted provider host.
@@ -105,57 +45,7 @@ export interface MigrationPhotoUploadInput {
  * handoff is potentially uncertain server-side and must be
  * reconciled, never assumed either way.
  */
-export async function uploadMigrationPhoto(input: MigrationPhotoUploadInput): Promise<void> {
-  // Proportional to the frozen payload size (see uploadDeadlineMs) —
-  // this deadline covers ONLY the provider-upload leg; sign/register
-  // keep their own api-client deadlines. An explicit override wins.
-  const deadlineMs = input.deadlineMs ?? uploadDeadlineMs(measurePayloadBytes(input.file.uri));
-  const transport = input.transport ?? expoUploadTransport;
-  const uploadUrl = assertUploadUrl(input.url, input.allowedUploadOrigins, {
-    dev: typeof __DEV__ !== 'undefined' && __DEV__,
-  });
-
-  if (input.signal?.aborted) throw abortError();
-  const form = buildPhotoUploadFormData(input.fields, input.file);
-  await dispatchProviderUpload({
-    transport,
-    url: uploadUrl.toString(),
-    form,
-    signal: input.signal,
-    deadlineMs,
-  });
-}
-
-const recipeEnvelopeSchema: ResponseSchema<{ recipe: Recipe; meta?: { replayed?: boolean } }> = {
-  safeParse: (v) => {
-    const envelope = v as { recipe?: unknown; meta?: { replayed?: unknown } } | null;
-    const recipe = recipeSchema.safeParse(envelope?.recipe);
-    if (!recipe.success) return { success: false };
-    return {
-      success: true,
-      data: {
-        recipe: recipe.data,
-        ...(envelope?.meta?.replayed === true ? { meta: { replayed: true as const } } : {}),
-      },
-    };
-  },
-};
-
-export interface MigrationPhotoRegisterInput {
-  api: ApiClient;
-  bearer: string;
-  recipeId: string;
-  photoId: string;
-  publicId: string;
-  baseRev: number;
-  signal?: AbortSignal;
-  deadlineMs?: number;
-}
-
-export interface MigrationPhotoRegisterResult {
-  recipe: Recipe;
-  replayed: boolean;
-}
+export const uploadMigrationPhoto = uploadPhotoLeg;
 
 /**
  * register — binds the verified provider asset inside the server's
@@ -166,47 +56,11 @@ export interface MigrationPhotoRegisterResult {
  * `PHOTO_UPLOAD_INVALID` (verify failed — terminal for these bytes),
  * timeout/network — outcome unknown, reconcile by probe.
  */
-export async function registerMigrationPhoto(
-  input: MigrationPhotoRegisterInput,
-): Promise<MigrationPhotoRegisterResult> {
-  const registered = await input.api.send<{ recipe: Recipe; meta?: { replayed?: boolean } }>({
-    method: 'POST',
-    path: `/recipes/${input.recipeId}/photos`,
-    body: { photoId: input.photoId, publicId: input.publicId, baseRev: input.baseRev },
-    bearer: input.bearer,
-    schema: recipeEnvelopeSchema,
-    signal: input.signal,
-    deadlineMs: input.deadlineMs ?? DEFAULT_DEADLINE_MS,
-  });
-  return { recipe: registered.recipe, replayed: registered.meta?.replayed === true };
-}
+export const registerMigrationPhoto = registerPhotoLeg;
 
 /**
  * The reconcile probe — a plain authenticated GET. Read-only: it may
  * run even for a revoked run (evidence gathering never mutates
  * anything server-side).
  */
-export async function fetchMigrationRecipePhotoState(input: {
-  api: ApiClient;
-  bearer: string;
-  recipeId: string;
-  signal?: AbortSignal;
-  deadlineMs?: number;
-}): Promise<Recipe> {
-  const envelopeSchema: ResponseSchema<{ recipe: Recipe }> = {
-    safeParse: (v) => {
-      const recipe = recipeSchema.safeParse((v as { recipe?: unknown } | null)?.recipe);
-      if (!recipe.success) return { success: false };
-      return { success: true, data: { recipe: recipe.data } };
-    },
-  };
-  const out = await input.api.send<{ recipe: Recipe }>({
-    method: 'GET',
-    path: `/recipes/${input.recipeId}`,
-    bearer: input.bearer,
-    schema: envelopeSchema,
-    signal: input.signal,
-    deadlineMs: input.deadlineMs ?? DEFAULT_DEADLINE_MS,
-  });
-  return out.recipe;
-}
+export const fetchMigrationRecipePhotoState = fetchRecipePhotoStateLeg;

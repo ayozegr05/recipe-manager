@@ -1,8 +1,15 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { recipeSchema, type CreateRecipeRequest, type Recipe } from '@recipe-manager/shared';
-import { ApiError, ApiNetworkError, ApiTimeoutError, type ApiClient } from '@/lib/api-client';
+import {
+  ApiError,
+  ApiNetworkError,
+  ApiTimeoutError,
+  getDefaultApiClient,
+  type ApiClient,
+} from '@/lib/api-client';
 import { withTimeout } from '@/lib/withTimeout';
 import {
+  MAX_RECIPE_PHOTOS,
   isSyncedRecipe,
   validateStoredRecipe,
   validateSyncedRecipe,
@@ -23,6 +30,17 @@ import {
   type MutableContentLike,
   type RecipesApi,
 } from './sync-client';
+import { productionPhotoLegs, type PhotoLegs } from './recipe-photo-legs';
+import { upsertManualPhotoProof, type ManualPhotoProof } from './recipe-photo-proofs';
+import { allowedUploadOrigins } from './photo-upload-config';
+import {
+  createMigrationPhotoStaging,
+  sha256Hex,
+  type MigrationPhotoStaging,
+} from '../../sync/migration-photo-staging';
+import { Directory, File, Paths } from 'expo-file-system';
+import { RECIPE_PHOTOS_DIR } from '../data/local-recipe';
+import { GUEST_PARTITION_KEY } from './local-recipe-store';
 import type {
   HydrationResult,
   MigrationDispatchBinding,
@@ -171,6 +189,21 @@ interface PendingCreateIntent {
   settlement?: Settlement;
 }
 
+/** A surfaced photo intent — what `pendingPhotoOps()` exposes (4F.2). */
+export interface PendingPhotoOp {
+  kind: 'photo-add' | 'photo-del';
+  recipeId: string;
+  photoId: string;
+  state: PhotoOpState;
+  cancelled: boolean;
+  /** Durable cancellation write failed — session veto only (P2.4). */
+  cancelUndurable?: boolean;
+  settlement?: Settlement;
+  attempts: number;
+  markedAt: number;
+  fileName?: string;
+}
+
 /** A surfaced create intent — what `pendingCreates()` exposes. */
 export interface PendingCreate {
   clientId: string;
@@ -185,7 +218,71 @@ export interface PendingCreate {
   corrupt: boolean;
 }
 
-type PersistedIntent = PendingWriteIntent | PendingCreateIntent;
+// ── Phase 4F.1 — durable photo intents (design 4F v4) ───────────────
+
+/**
+ * One sign attempt of a photo-add intent — the generation history is
+ * NEVER forgotten (P2.2): a probe compares the remote subdoc against
+ * EVERY generation here, so a late landing of an older generation is
+ * recognized as our own, never mistaken for a foreign photo.
+ */
+export interface PhotoAttempt {
+  generation: string;
+  publicId: string;
+  signedAt: number;
+  outcome: 'in-flight' | 'uncertain' | 'retired' | 'confirmed';
+}
+
+export type PhotoOpState = 'active' | 'recovery-pending' | 'held';
+
+/**
+ * Durable photo-add intent — persisted BEFORE any traffic. `photoId`
+ * is stable end-to-end (D2): minted by the caller at attach time and
+ * reused verbatim by every retry/resume, so the server dedups
+ * exactly-once by `{photoId, publicId}`. `state` is the durable birth
+ * and recovery vocabulary: `active` (live flow), `recovery-pending`
+ * (born of a post-restart recovery OR interrupted by a crash — zero
+ * traffic until explicit user authorization, P2.4/P2.3-v4), `held`
+ * (chain halted by a foreign-write conflict, P2.1).
+ */
+export interface PendingPhotoAddIntent {
+  kind: 'photo-add';
+  recipeId: string;
+  photoId: string;
+  fileName: string;
+  mimeType: string;
+  localContentHash: string;
+  uploadContentHash: string;
+  /** Frozen payload blob key in the staging seam. */
+  stagingKey: string;
+  baseRev: number;
+  markedAt: number;
+  attempts: PhotoAttempt[];
+  state: PhotoOpState;
+  /** Durable explicit cancellation — a permanent traffic veto (P2.4). */
+  cancelledAt?: number;
+  settlement?: Settlement;
+}
+
+export interface PendingPhotoDelIntent {
+  kind: 'photo-del';
+  recipeId: string;
+  photoId: string;
+  /** The remote binding being deleted — reconcile discriminates generations. */
+  publicId: string;
+  generation: string;
+  baseRev: number;
+  markedAt: number;
+  state: PhotoOpState;
+  cancelledAt?: number;
+  settlement?: Settlement;
+  /** Exactly-one verbatim replay allowance after a proven not-landed probe (E4F.16). */
+  attemptsReplayed?: boolean;
+}
+
+type PendingPhotoIntent = PendingPhotoAddIntent | PendingPhotoDelIntent;
+
+type PersistedIntent = PendingWriteIntent | PendingCreateIntent | PendingPhotoIntent;
 
 interface RemoteCacheFile {
   version: number;
@@ -226,6 +323,70 @@ export interface RemoteRecipeStore extends RecipeStore {
   discardPendingCreate(clientId: string): Promise<void>;
   /** Last observed settlement for a server id (update/delete) or clientId (create). */
   settlementOf(key: string): Settlement | undefined;
+
+  // ── Phase 4F.1 — manual photo ops on synced recipes (design 4F v4) ──
+  /**
+   * Immediate photo attach on a SYNCED recipe (D1): copies nothing and
+   * deletes nothing itself — the local copy already exists (editor
+   * pipeline); this store freezes a staging payload, persists the
+   * durable intent BEFORE any traffic and dispatches
+   * sign→revalidate→register inside the serialized queue. Resolves
+   * with the echoed recipe on direct confirmation.
+   *
+   * `birthState` is the 4F.3 contract: `'recovery-pending'` births the
+   * intent with zero traffic until explicit authorization — used when
+   * the attaching evidence comes from a post-restart recovery replay.
+   */
+  addSyncedPhoto(input: {
+    recipeId: string;
+    photoId: string;
+    fileName: string;
+    birthState?: 'active' | 'recovery-pending';
+  }): Promise<SyncedRecipe>;
+  /**
+   * Remote photo delete — never touches the local copy (D3). The fence
+   * is captured at call time; a foreign write conflicts honestly.
+   */
+  removeSyncedPhoto(input: { recipeId: string; photoId: string }): Promise<void>;
+  /**
+   * Explicit cancellation (P2.4): the in-memory veto is synchronous —
+   * activated BEFORE any await, so no further leg dispatches — then
+   * `cancelledAt` is persisted. `durable: false` means the durable
+   * write failed: the veto still holds for this session, but after a
+   * crash the op is indistinguishable from an interrupted active one
+   * (recovered as recovery-pending — never auto-resumed).
+   */
+  cancelPhotoOp(recipeId: string, photoId: string): Promise<{ durable: boolean }>;
+  /**
+   * Explicit authorization for recovery-pending ops (P2.4/§3.5): the
+   * ONLY way a photo op dispatches after a restart. Requires owner
+   * binding + writes allowed + staging present per op; ops failing a
+   * requirement stay recovery-pending (or settle unresolved honestly).
+   */
+  resumePhotoOps(): Promise<void>;
+  /**
+   * Explicit retry of an uncertain/failed/cancelled op: same stable
+   * photoId, attempts history PRESERVED (late landings of pre-cancel
+   * generations are still reconciled as our own). Clears the durable
+   * cancellation for a photo-add the user deliberately re-drives.
+   */
+  retryPhotoOp(recipeId: string, photoId: string): Promise<void>;
+  /**
+   * LOCAL consume of an op — cancels nothing server-side; a late
+   * landing is probed once so the honest remote state surfaces in the
+   * result (`remotePhotoPresent` — the UI can offer deleting it).
+   */
+  discardPhotoOp(recipeId: string, photoId: string): Promise<{ remotePhotoPresent: boolean }>;
+  /**
+   * Explicit resolution of held chain ops after a foreign-write
+   * conflict (P2.1): re-fences every held photo-add of the recipe at
+   * the CURRENT cache rev — authorized by the user, never automatic.
+   */
+  resumeHeldPhotoOps(recipeId: string): Promise<void>;
+  /** LOCAL consume of every held op of the recipe — zero traffic. */
+  discardHeldPhotoOps(recipeId: string): Promise<void>;
+  /** Surfaced durable state of every photo intent (4F.2 consumes this). */
+  pendingPhotoOps(): PendingPhotoOp[];
 }
 
 /**
@@ -283,6 +444,72 @@ function isValidCreateIntent(p: Record<string, unknown>): boolean {
   );
 }
 
+const PHOTO_OP_STATES = new Set<string>(['active', 'recovery-pending', 'held']);
+const PHOTO_ATTEMPT_OUTCOMES = new Set<string>(['in-flight', 'uncertain', 'retired', 'confirmed']);
+const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function isValidPhotoAttempt(a: unknown): boolean {
+  return (
+    isPlainObject(a) &&
+    typeof a.generation === 'string' &&
+    a.generation.length > 0 &&
+    typeof a.publicId === 'string' &&
+    a.publicId.length > 0 &&
+    typeof a.signedAt === 'number' &&
+    Number.isFinite(a.signedAt) &&
+    typeof a.outcome === 'string' &&
+    PHOTO_ATTEMPT_OUTCOMES.has(a.outcome)
+  );
+}
+
+function isValidPhotoIntentCommon(p: Record<string, unknown>): boolean {
+  return (
+    typeof p.recipeId === 'string' &&
+    p.recipeId.length > 0 &&
+    typeof p.photoId === 'string' &&
+    SAFE_ID.test(p.photoId) &&
+    Number.isInteger(p.baseRev) &&
+    (p.baseRev as number) >= 1 &&
+    typeof p.markedAt === 'number' &&
+    Number.isFinite(p.markedAt) &&
+    typeof p.state === 'string' &&
+    PHOTO_OP_STATES.has(p.state) &&
+    (p.cancelledAt == null ||
+      (typeof p.cancelledAt === 'number' && Number.isFinite(p.cancelledAt))) &&
+    (p.settlement == null || SETTLEMENTS.has(p.settlement as string))
+  );
+}
+
+/** Full validation — a malformed photo intent corrupts the whole file (fail closed). */
+function isValidPhotoIntent(p: Record<string, unknown>): boolean {
+  if (!isValidPhotoIntentCommon(p)) return false;
+  if (p.kind === 'photo-add') {
+    return (
+      typeof p.fileName === 'string' &&
+      p.fileName.length > 0 &&
+      typeof p.mimeType === 'string' &&
+      p.mimeType.length > 0 &&
+      typeof p.localContentHash === 'string' &&
+      SHA256_HEX.test(p.localContentHash) &&
+      typeof p.uploadContentHash === 'string' &&
+      SHA256_HEX.test(p.uploadContentHash) &&
+      typeof p.stagingKey === 'string' &&
+      SAFE_ID.test(p.stagingKey) &&
+      Array.isArray(p.attempts) &&
+      (p.attempts as unknown[]).every(isValidPhotoAttempt)
+    );
+  }
+  if (p.kind === 'photo-del') {
+    return (
+      typeof p.publicId === 'string' &&
+      p.publicId.length > 0 &&
+      typeof p.generation === 'string' &&
+      p.generation.length > 0
+    );
+  }
+  return false;
+}
+
 export interface RemoteRecipeStoreDeps {
   api?: RecipesApi;
   /** Generation/session-bound authenticated request (AuthController). */
@@ -292,6 +519,30 @@ export interface RemoteRecipeStoreDeps {
   owner: RemoteOwner;
   storage?: StorageAdapter;
   client?: ApiClient;
+  // ── Phase 4F.1 photo-op seams — production defaults, injected in tests ──
+  /** Neutral transfer legs (sign/upload/register/probe/delete). */
+  photoLegs?: PhotoLegs;
+  /** Byte-provenance staging — the frozen per-attempt payload blobs. */
+  photoStaging?: MigrationPhotoStaging;
+  /** Exact origins the provider upload URL may target. */
+  uploadOrigins?: readonly string[];
+  /** Local-copy existence re-stat — coordination commit check (§3.8.2). */
+  photoFileExists?: (fileName: string) => Promise<boolean>;
+}
+
+/**
+ * Production local-copy existence check (P1-#49): the authoritative
+ * re-stat of the reference coordination — runs INSIDE the guest
+ * partition lock immediately before a publish write commits. ANY read
+ * error is fail-closed (`false` — unknown existence never publishes a
+ * reference). Injectable in tests via `deps.photoFileExists`.
+ */
+async function defaultPhotoFileExists(fileName: string): Promise<boolean> {
+  try {
+    return new File(new Directory(Paths.document, RECIPE_PHOTOS_DIR), fileName).exists;
+  } catch {
+    return false;
+  }
 }
 
 const LOAD_TIMEOUT = Symbol('load-timeout');
@@ -336,16 +587,23 @@ function parseCacheFile(raw: string, userId: string): RemoteCacheFile | null {
               // hash, bad binding) corrupts the file (E4D.40).
               (p.kind === 'create'
                 ? isValidCreateIntent(p)
-                : (p.kind === 'update' || p.kind === 'delete') &&
-                  typeof p.serverId === 'string' &&
-                  p.serverId.length > 0 &&
-                  Number.isInteger(p.baseRev) &&
-                  (p.baseRev as number) >= 0 &&
-                  (p.contentHash == null || typeof p.contentHash === 'string') &&
-                  (p.markedAt == null || typeof p.markedAt === 'number') &&
-                  (p.settlement == null || SETTLEMENTS.has(p.settlement as string)) &&
-                  (p.kind !== 'update' || isPlainObject(p.fields)) &&
-                  parsed.recipes.some((r) => (r as SyncedRecipe).id === p.serverId)),
+                : p.kind === 'photo-add' || p.kind === 'photo-del'
+                  ? // Photo intents are self-contained (they carry every
+                    // byte needed for replay) — no cache association is
+                    // required: the recipe may leave the cache
+                    // legitimately (server-side deletion) while the
+                    // intent is still resolving.
+                    isValidPhotoIntent(p)
+                  : (p.kind === 'update' || p.kind === 'delete') &&
+                    typeof p.serverId === 'string' &&
+                    p.serverId.length > 0 &&
+                    Number.isInteger(p.baseRev) &&
+                    (p.baseRev as number) >= 0 &&
+                    (p.contentHash == null || typeof p.contentHash === 'string') &&
+                    (p.markedAt == null || typeof p.markedAt === 'number') &&
+                    (p.settlement == null || SETTLEMENTS.has(p.settlement as string)) &&
+                    (p.kind !== 'update' || isPlainObject(p.fields)) &&
+                    parsed.recipes.some((r) => (r as SyncedRecipe).id === p.serverId)),
           ) ||
           // One create intent per clientId — a duplicate key is ambiguous.
           new Set(
@@ -427,6 +685,34 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
   let pendingIntents: PendingWriteIntent[] = [];
   /** Persisted create intents (4D.3) — frozen, keyed on clientId. */
   let createIntents: PendingCreateIntent[] = [];
+  /** Persisted photo intents (4F.1) — durable before any traffic. */
+  let photoIntents: PendingPhotoIntent[] = [];
+  /**
+   * In-memory cancel vetoes (P2.4) — keyed `recipeId/photoId`. Set
+   * SYNCHRONOUSLY at cancel-request time, before any await: the
+   * dispatch checks the veto at every leg boundary, so no further
+   * traffic can dispatch for a vetoed op even while the durable
+   * `cancelledAt` write is still in flight.
+   */
+  const cancelVetoes = new Set<string>();
+  /** In-flight abort controllers per photo op — cancellation aborts the transport too. */
+  const photoAbortControllers = new Map<string, AbortController>();
+  /**
+   * Ops whose durable `cancelledAt` write failed — the veto holds in
+   * memory for the session, but the crash-indistinguishability is
+   * surfaced honestly (`cancelUndurable`).
+   */
+  const undurableCancels = new Set<string>();
+  /**
+   * Rev of the last confirmed OWN queue write per recipe (P2.1) — the
+   * re-fence oracle: a photo op may re-fence internally ONLY when the
+   * cache rev is exactly the rev produced by the immediately-preceding
+   * confirmed own op (the chain is fully accounted); any other
+   * movement means a foreign write intervened → honest conflict.
+   * In-memory by design: after a restart there is no chain — resumed
+   * ops re-fence by explicit user authorization instead.
+   */
+  const ownChainRevs = new Map<string, number>();
   /**
    * clientIds whose frozen bytes fail their contentHash — corrupt
    * (altered/corrupted persistence). HELD for review: never dispatched,
@@ -465,21 +751,61 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
    * on the result: a skipped persist must never count as durable.
    */
   const persist = async (): Promise<boolean> =>
-    withPartitionLock(key, async () => {
-      if (!holdsPartitionClaim(key, writerToken)) return false;
-      await storage.setItem(
-        key,
-        JSON.stringify({
-          version: REMOTE_CACHE_VERSION,
-          ownerId: deps.owner.userId,
-          sinceSeq,
-          pendingWatermark,
-          recipes: cache,
-          pendingIntents: [...pendingIntents, ...createIntents],
-        } satisfies RemoteCacheFile),
-      );
-      return true;
-    });
+    withPartitionLock(key, async () =>
+      // Reference coordination (design 4F §3.8.2): photo intents are
+      // file references, and this write publishes them. The guest
+      // partition lock is the shared coordination point "Manage local
+      // photos" serializes its delete hold on — acquiring it INSIDE
+      // the owner lock follows the global order `owner → guest →
+      // journal` (never inverted anywhere: the guest store never
+      // touches owner partitions), so the delete hold is mutually
+      // exclusive with ANY reference commit. The lock is
+      // non-reentrant; this is the single acquisition path and the
+      // owner store never otherwise holds the guest lock, so no
+      // double acquisition can happen by construction.
+      withPartitionLock(GUEST_PARTITION_KEY, async () => {
+        if (!holdsPartitionClaim(key, writerToken)) return false;
+        // Reference revalidation (P1-#49): newly published photo-add
+        // references are re-checked INSIDE this lock — a file deleted
+        // while the writer waited can never be committed as a dangling
+        // reference. A seam error is fail-closed (unknown existence
+        // never publishes). The check throws BEFORE setItem: zero
+        // partial write, zero traffic.
+        const validatedRefs: string[] = [];
+        for (const refName of pendingNewPhotoRefs) {
+          const existsNow = await photoFileExists(refName).catch(() => false);
+          if (!existsNow) {
+            throw new RemoteRecipeStoreError(
+              'gone',
+              `the local copy '${refName}' no longer exists — refusing to publish a dangling reference`,
+              [...cache],
+            );
+          }
+          validatedRefs.push(refName);
+        }
+        // Claim AND owner revalidated after the last await, immediately
+        // before setItem (P2-#49): the partition claim survives a logout
+        // — only isOwner() proves this write still belongs to the live
+        // session. A stale owner aborts the write entirely: nothing is
+        // committed for a session that no longer exists.
+        if (!holdsPartitionClaim(key, writerToken)) return false;
+        if (!isOwner()) throw staleOwnerError();
+        await storage.setItem(
+          key,
+          JSON.stringify({
+            version: REMOTE_CACHE_VERSION,
+            ownerId: deps.owner.userId,
+            sinceSeq,
+            pendingWatermark,
+            recipes: cache,
+            pendingIntents: [...pendingIntents, ...createIntents, ...photoIntents],
+          } satisfies RemoteCacheFile),
+        );
+        // The publish committed — the validated references are durable now.
+        for (const refName of validatedRefs) pendingNewPhotoRefs.delete(refName);
+        return true;
+      }),
+    );
 
   /**
    * Flag + persist an uncertain intent — the record stays write-blocked
@@ -1170,6 +1496,700 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     }
   };
 
+  // ══ Phase 4F.1 — photo-op machinery (design 4F v4) ════════════════
+
+  const client = deps.client ?? getDefaultApiClient();
+  const legs = deps.photoLegs ?? productionPhotoLegs;
+  const photoStaging = deps.photoStaging ?? createMigrationPhotoStaging();
+  const uploadOrigins = deps.uploadOrigins ?? allowedUploadOrigins();
+  const photoFileExists = deps.photoFileExists ?? defaultPhotoFileExists;
+  /**
+   * fileNames of photo-add intents whose PUBLISH write has not yet
+   * committed (P1-#49): revalidated inside the guest partition lock
+   * immediately before setItem — the check and the write are mutually
+   * exclusive with any Manage-local-photos delete hold, so a file
+   * deleted while this writer waited for the lock can never end up
+   * referenced by the committed intents.
+   */
+  const pendingNewPhotoRefs = new Set<string>();
+  /** Initial sign + at most 2 re-signs — the third consecutive uncertain
+   *  outcome leaves the intent `operation-unresolved`, never a loop (P2.2). */
+  const MAX_SIGNS_PER_INTENT = 3;
+
+  const photoKeyOf = (recipeId: string, photoId: string) => `${recipeId}/${photoId}`;
+  const mimeOf = (fileName: string) => (/\.png$/i.test(fileName) ? 'image/png' : 'image/jpeg');
+
+  /** The op's own abort controller — cancellation aborts the transport too. */
+  const controllerFor = (key: string): AbortController => {
+    const existing = photoAbortControllers.get(key);
+    if (existing) return existing;
+    const created = new AbortController();
+    photoAbortControllers.set(key, created);
+    return created;
+  };
+
+  /**
+   * Cancellation must never depend on transport cooperation (P2.4): a
+   * leg raced against the op's abort signal rejects the moment the veto
+   * fires, even if the underlying transport is deaf and never settles.
+   * The abandoned leg may still complete in the background — that is
+   * exactly the late-landing case the reconciliation layer exists for.
+   */
+  const raceAbort = <T>(leg: Promise<T>, signal: AbortSignal): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      if (signal.aborted) {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+        return;
+      }
+      const onAbort = () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      leg.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
+
+  /**
+   * Synchronous veto check — evaluated at EVERY leg boundary. A vetoed
+   * op dispatches no further traffic regardless of what the transport
+   * is doing (P2.4: the veto never depends on transport cooperation).
+   */
+  const isVetoed = (entry: PendingPhotoIntent): boolean =>
+    entry.cancelledAt != null || cancelVetoes.has(photoKeyOf(entry.recipeId, entry.photoId));
+
+  /**
+   * Mutations of photo intents are IN PLACE by design: cancellation
+   * mutates them OUTSIDE the op queue (it cannot queue behind the op
+   * it cancels), so object identity must be stable across the
+   * concurrent settle — array-replacement copies could lose the
+   * cancellation in a last-write-wins persist race.
+   */
+  const persistPhotoIntents = async (): Promise<void> => {
+    const written = await persist();
+    if (!written) throw staleOwnerError();
+  };
+
+  /** Promote the durable proof BEFORE consuming the intent — every
+   *  confirmation path passes here (P2.3-v4). The proof is built from
+   *  the generation the SERVER actually recognized — a late landing
+   *  binds the older generation, never the freshest sign. Failure
+   *  leaves the intent alive and protected: no coverage gap, ever. */
+  const promoteProof = async (
+    entry: PendingPhotoAddIntent,
+    recognized: { generation: string; publicId: string },
+  ): Promise<void> => {
+    const proof: ManualPhotoProof = {
+      photoId: entry.photoId,
+      recipeId: entry.recipeId,
+      publicId: recognized.publicId,
+      generation: recognized.generation,
+      fileName: entry.fileName,
+      localContentHash: entry.localContentHash,
+      uploadContentHash: entry.uploadContentHash,
+      ownerId: deps.owner.userId,
+      confirmedAt: new Date().toISOString(),
+    };
+    await upsertManualPhotoProof(storage, deps.owner.userId, proof);
+  };
+
+  /** Consume the intent (post-promotion or non-proof path) + persist. */
+  const consumePhotoIntent = async (entry: PendingPhotoIntent): Promise<void> => {
+    photoIntents = photoIntents.filter((x) => x !== entry);
+    cancelVetoes.delete(photoKeyOf(entry.recipeId, entry.photoId));
+    undurableCancels.delete(photoKeyOf(entry.recipeId, entry.photoId));
+    photoAbortControllers.delete(photoKeyOf(entry.recipeId, entry.photoId));
+    await persist();
+  };
+
+  /** The re-fence oracle (P2.1): returns the rev to dispatch at, or
+   *  null when the movement is foreign — an honest chain conflict. */
+  const dispatchRevFor = (entry: PendingPhotoIntent): number | null => {
+    const cur = cache.find((r) => r.id === entry.recipeId);
+    if (!cur) return entry.baseRev; // absent from cache — the server fence decides honestly
+    if (cur.rev === entry.baseRev) return entry.baseRev;
+    if (ownChainRevs.get(entry.recipeId) === cur.rev) {
+      // Every intervening write is our own queue's — exact accounting,
+      // never a blind rebase. The re-fence is durable (in-place, then persist).
+      entry.baseRev = cur.rev;
+      return cur.rev;
+    }
+    return null; // foreign movement — conflict
+  };
+
+  /** Halt every other live photo op of the recipe (P2.1) — persisted,
+   *  zero traffic, awaiting explicit user resolution. */
+  /** Recipes whose photo chain is halted by a foreign-write conflict —
+   *  covers intents not yet created (the queue is serialized: later ops
+   *  persist their intent only after the conflict already settled). */
+  const haltedChainRecipes = new Set<string>();
+
+  const haltChain = (recipeId: string, except: PendingPhotoIntent): void => {
+    haltedChainRecipes.add(recipeId);
+    for (const other of photoIntents) {
+      if (other !== except && other.recipeId === recipeId && other.state === 'active') {
+        other.state = 'held';
+      }
+    }
+  };
+
+  /** Compare the remote subdoc against the FULL attempt history (P2.2). */
+  const classifyRemotePhoto = (
+    doc: { photos: { id: string; publicId: string }[] },
+    entry: PendingPhotoAddIntent,
+  ):
+    | { kind: 'absent' }
+    | { kind: 'own'; generation: string; publicId: string }
+    | { kind: 'foreign' } => {
+    const sub = doc.photos.find((x) => x.id === entry.photoId);
+    if (!sub) return { kind: 'absent' };
+    const exact = entry.attempts.find((a) => a.publicId === sub.publicId);
+    if (exact) return { kind: 'own', generation: exact.generation, publicId: sub.publicId };
+    const gen = sub.publicId.slice(sub.publicId.lastIndexOf('/') + 1);
+    const own = entry.attempts.find((a) => a.generation === gen);
+    if (own) return { kind: 'own', generation: own.generation, publicId: sub.publicId };
+    return { kind: 'foreign' };
+  };
+
+  /** Confirmed — promote proof FIRST, then consume + apply echo (4F §3.8). */
+  const settlePhotoAddConfirmed = async (
+    entry: PendingPhotoAddIntent,
+    recognized: { generation: string; publicId: string },
+    doc: Parameters<typeof applyItem>[0],
+  ): Promise<void> => {
+    if (!isOwner()) throw staleOwnerError();
+    await promoteProof(entry, recognized);
+    await consumePhotoIntent(entry);
+    await settleCache(() => applyItem(doc));
+    ownChainRevs.set(entry.recipeId, doc.rev);
+    settlements.set(photoKeyOf(entry.recipeId, entry.photoId), 'operation-confirmed');
+  };
+
+  /** Conflicted — consume honestly, halt the chain, surface. */
+  const settlePhotoConflict = async (
+    entry: PendingPhotoIntent,
+    doc: Parameters<typeof applyItem>[0] | null,
+    message: string,
+  ): Promise<never> => {
+    if (!isOwner()) throw staleOwnerError();
+    haltChain(entry.recipeId, entry);
+    entry.settlement = 'conflicted';
+    await consumePhotoIntent(entry);
+    if (doc) {
+      await settleCache(() => applyItem(doc));
+    } else {
+      await persist();
+    }
+    settlements.set(photoKeyOf(entry.recipeId, entry.photoId), 'conflicted');
+    throw new RemoteRecipeStoreError('conflict', message, [...cache]);
+  };
+
+  /** Unresolved — the intent STAYS active with an honest settlement;
+   *  never settles failed, never blocks the store's text writes. */
+  const settlePhotoUnresolved = async (
+    entry: PendingPhotoIntent,
+    settlement: 'not-landed-observed' | 'operation-unresolved',
+    message: string,
+  ): Promise<never> => {
+    if (!isOwner()) throw staleOwnerError();
+    entry.settlement = settlement;
+    await persist();
+    settlements.set(photoKeyOf(entry.recipeId, entry.photoId), settlement);
+    throw new RemoteRecipeStoreError('write-uncertain', message, [...cache]);
+  };
+
+  /** Cancelled mid-flight — durable state honest; zero further traffic. */
+  const settlePhotoCancelled = async (entry: PendingPhotoIntent): Promise<never> => {
+    entry.settlement = entry.settlement ?? 'operation-unresolved';
+    await persist().catch(() => undefined);
+    throw new RemoteRecipeStoreError(
+      'write-uncertain',
+      'photo operation cancelled — no further traffic will dispatch for it',
+      [...cache],
+    );
+  };
+
+  /** AbortError factory local to the veto path — same classification. */
+  function abortLike(): Error {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    return err;
+  }
+
+  /**
+   * The photo-add state machine — sign → upload → revalidate →
+   * register, with generation-history reconciliation at every
+   * decision point (design 4F §3.7). Runs INSIDE the serialized queue.
+   */
+  const dispatchPhotoAdd = async (entry: PendingPhotoAddIntent): Promise<SyncedRecipe> => {
+    const key = photoKeyOf(entry.recipeId, entry.photoId);
+    const controller = controllerFor(key);
+    const signal = controller.signal;
+    const authed = <T>(run: (input: { bearer: string; signal: AbortSignal }) => Promise<T>) =>
+      raceAbort(
+        call((bearer) => run({ bearer, signal })),
+        signal,
+      );
+
+    // Frozen payload must exist — a missing blob is honest unresolved,
+    // never a silent retry with different bytes.
+    const staged = await photoStaging.readStaged(entry.stagingKey);
+    if (staged == null) {
+      return settlePhotoUnresolved(
+        entry,
+        'operation-unresolved',
+        'the frozen upload payload is missing — cannot dispatch without byte provenance',
+      );
+    }
+    if ((await sha256Hex(staged)) !== entry.uploadContentHash) {
+      return settlePhotoUnresolved(
+        entry,
+        'operation-unresolved',
+        'the frozen upload payload fails its content hash — held, never dispatched',
+      );
+    }
+
+    for (;;) {
+      if (isVetoed(entry)) return settlePhotoCancelled(entry);
+      if (entry.state === 'held') {
+        throw new RemoteRecipeStoreError(
+          'writes-blocked',
+          'photo chain is held after a foreign-write conflict — resolve it explicitly',
+          [...cache],
+        );
+      }
+      if (entry.state === 'recovery-pending') {
+        throw new RemoteRecipeStoreError(
+          'writes-blocked',
+          'photo operation awaits explicit post-restart authorization',
+          [...cache],
+        );
+      }
+      const rev = dispatchRevFor(entry);
+      if (rev == null) {
+        const doc = await authed((i) =>
+          legs.fetchState({
+            api: client,
+            bearer: i.bearer,
+            recipeId: entry.recipeId,
+            signal: i.signal,
+          }),
+        ).catch(() => null);
+        return settlePhotoConflict(
+          entry,
+          doc,
+          'the recipe moved under a foreign write — photo chain halted, resolve explicitly',
+        );
+      }
+      if (entry.attempts.length >= MAX_SIGNS_PER_INTENT) {
+        return settlePhotoUnresolved(
+          entry,
+          'operation-unresolved',
+          'sign attempts exhausted — outcome cannot be proven; resolve explicitly',
+        );
+      }
+
+      // ── sign ──
+      let grant: Awaited<ReturnType<PhotoLegs['sign']>>;
+      try {
+        grant = await authed((i) =>
+          legs.sign({
+            api: client,
+            bearer: i.bearer,
+            recipeId: entry.recipeId,
+            photoId: entry.photoId,
+            signal: i.signal,
+          }),
+        );
+      } catch (e) {
+        if (isVetoed(entry)) return settlePhotoCancelled(entry);
+        if (!isOwner() || isStaleSession(e)) throw staleOwnerError();
+        if (e instanceof ApiError && (e.status === 404 || e.status === 410)) {
+          await consumePhotoIntent(entry);
+          throw new RemoteRecipeStoreError('gone', 'recipe was deleted on the server', [...cache]);
+        }
+        if (!isUncertain(e)) {
+          await consumePhotoIntent(entry);
+          throw e;
+        }
+        // Sign never committed bytes — but its outcome is unprovable;
+        // honest unresolved, explicit retry (never a silent loop).
+        return settlePhotoUnresolved(
+          entry,
+          'operation-unresolved',
+          'sign outcome unknown — no bytes were dispatched; retry explicitly',
+        );
+      }
+      // Persist the attempt BEFORE the upload — a crash must never lose
+      // the generation binding (P2.2 history is the reconcile oracle).
+      entry.attempts.push({
+        generation: grant.generation,
+        publicId: grant.publicId,
+        signedAt: Date.now(),
+        outcome: 'in-flight',
+      });
+      await persistPhotoIntents();
+
+      // ── upload the frozen payload ──
+      const attempt = entry.attempts[entry.attempts.length - 1]!;
+      try {
+        if (isVetoed(entry)) throw abortLike();
+        await raceAbort(
+          legs.upload({
+            allowedUploadOrigins: uploadOrigins,
+            url: grant.url,
+            fields: grant.fields,
+            file: {
+              uri: photoStaging.stagedUri(entry.stagingKey),
+              name: entry.fileName,
+              mimeType: entry.mimeType,
+            },
+            signal,
+          }),
+          signal,
+        );
+      } catch (e) {
+        if (isVetoed(entry)) return settlePhotoCancelled(entry);
+        if (!isOwner()) throw staleOwnerError();
+        attempt.outcome = 'uncertain';
+        await persistPhotoIntents();
+        if ((e as Error).name === 'AbortError') return settlePhotoCancelled(entry);
+        if (!isUncertain(e) && !(e instanceof ApiError && e.status >= 500)) {
+          // Clean refusal BEFORE bytes — the bounded loop may re-sign.
+          continue;
+        }
+        // Bytes may have landed — fall through to the reconcile probe.
+      }
+      if (isVetoed(entry)) return settlePhotoCancelled(entry);
+
+      // ── revalidate pre-register against the FULL history (P2.2) ──
+      let probe: Parameters<typeof applyItem>[0] | null;
+      try {
+        probe = await authed((i) =>
+          legs.fetchState({
+            api: client,
+            bearer: i.bearer,
+            recipeId: entry.recipeId,
+            signal: i.signal,
+          }),
+        );
+      } catch {
+        probe = null; // probe failure is unavailability, never evidence
+      }
+      if (isVetoed(entry)) return settlePhotoCancelled(entry);
+      if (probe) {
+        const cls = classifyRemotePhoto(probe, entry);
+        if (cls.kind === 'own') {
+          attempt.outcome = 'confirmed';
+          await settlePhotoAddConfirmed(
+            entry,
+            { generation: cls.generation, publicId: cls.publicId },
+            probe,
+          );
+          return toSyncedRecipe(probe);
+        }
+        if (cls.kind === 'foreign') {
+          return settlePhotoConflict(
+            entry,
+            probe,
+            'a foreign photo occupies this photoId — never overwritten',
+          );
+        }
+      }
+
+      // ── register ──
+      // The try covers the REGISTER LEG ONLY (E4F.23a): the settle
+      // machinery — proof promotion, consume, echo application — must run
+      // outside it, or a proof-write failure would be reclassified by the
+      // register catch below and the intent could be consumed without its
+      // durable proof. Inside this catch every error originates from the
+      // transport or the server, never from our own settlement writes.
+      let res: Awaited<ReturnType<PhotoLegs['register']>>;
+      try {
+        res = await authed((i) =>
+          legs.register({
+            api: client,
+            bearer: i.bearer,
+            recipeId: entry.recipeId,
+            photoId: entry.photoId,
+            publicId: grant.publicId,
+            baseRev: rev,
+            signal: i.signal,
+          }),
+        );
+      } catch (e) {
+        if (isVetoed(entry)) return settlePhotoCancelled(entry);
+        if (!isOwner() || isStaleSession(e)) throw staleOwnerError();
+        if (e instanceof ApiError) {
+          const carried = e.status === 409 ? detailsRecipe(e) : null;
+          if (e.status === 409 && e.code === 'PHOTO_GENERATION_RETIRED') {
+            attempt.outcome = 'retired';
+            await persistPhotoIntents();
+            continue; // bounded re-sign — the loop enforces MAX_SIGNS
+          }
+          if (e.status === 409) {
+            // Examine the carried recipe against the history FIRST —
+            // a late landing of an own generation IS our photo (E4F.6).
+            if (carried) {
+              const cls = classifyRemotePhoto(carried, entry);
+              if (cls.kind === 'own') {
+                attempt.outcome = 'confirmed';
+                await settlePhotoAddConfirmed(
+                  entry,
+                  { generation: cls.generation, publicId: cls.publicId },
+                  carried,
+                );
+                return toSyncedRecipe(carried);
+              }
+            }
+            return settlePhotoConflict(
+              entry,
+              carried,
+              'recipe revision moved — photo chain halted, resolve explicitly',
+            );
+          }
+          if (e.status === 404 || e.status === 410) {
+            await consumePhotoIntent(entry);
+            throw new RemoteRecipeStoreError('gone', 'recipe was deleted on the server', [
+              ...cache,
+            ]);
+          }
+          if (e.status === 422) {
+            // Terminal for these bytes — consume honestly, never retried.
+            await consumePhotoIntent(entry);
+            throw new RemoteRecipeStoreError('invalid', `server rejected the upload: ${e.code}`);
+          }
+          if (!isUncertain(e)) {
+            await consumePhotoIntent(entry);
+            throw e;
+          }
+        } else if (!isUncertain(e)) {
+          await consumePhotoIntent(entry);
+          throw e;
+        }
+        // Uncertain register — ONE bounded probe against the history.
+        attempt.outcome = 'uncertain';
+        await persistPhotoIntents();
+        let after: Parameters<typeof applyItem>[0] | null;
+        try {
+          after = await authed((i) =>
+            legs.fetchState({
+              api: client,
+              bearer: i.bearer,
+              recipeId: entry.recipeId,
+              signal: i.signal,
+            }),
+          );
+        } catch {
+          after = null;
+        }
+        if (!isOwner()) throw staleOwnerError();
+        if (after) {
+          const cls = classifyRemotePhoto(after, entry);
+          if (cls.kind === 'own') {
+            attempt.outcome = 'confirmed';
+            await settlePhotoAddConfirmed(
+              entry,
+              { generation: cls.generation, publicId: cls.publicId },
+              after,
+            );
+            return toSyncedRecipe(after);
+          }
+          if (cls.kind === 'foreign') {
+            return settlePhotoConflict(entry, after, 'a foreign photo occupies this photoId');
+          }
+          // Absent is NEVER proof of non-execution (P2.2) — loop to a
+          // bounded re-sign only while attempts remain; the loop's
+          // pre-register revalidation re-checks before any traffic.
+          continue;
+        }
+        return settlePhotoUnresolved(
+          entry,
+          'operation-unresolved',
+          'register outcome unknown and the probe failed — resolve explicitly',
+        );
+      }
+      // ── register landed — settle OUTSIDE the leg's try (E4F.23a) ──
+      if (isVetoed(entry)) {
+        // The register may have LANDED — apply the echo honestly
+        // (never hidden), but consume as cancelled: zero further ops.
+        await settleCache(() => applyItem(res.recipe));
+        return settlePhotoCancelled(entry);
+      }
+      attempt.outcome = 'confirmed';
+      await settlePhotoAddConfirmed(
+        entry,
+        { generation: grant.generation, publicId: grant.publicId },
+        res.recipe,
+      );
+      return toSyncedRecipe(res.recipe);
+    }
+  };
+
+  /**
+   * The photo-del state machine — delete with probe reconcile
+   * implementing the 4D §9 delete doctrine finally wired (E4F.15–18).
+   */
+  const dispatchPhotoDel = async (entry: PendingPhotoDelIntent): Promise<void> => {
+    const key = photoKeyOf(entry.recipeId, entry.photoId);
+    const controller = controllerFor(key);
+    const signal = controller.signal;
+    const authed = <T>(run: (input: { bearer: string; signal: AbortSignal }) => Promise<T>) =>
+      raceAbort(
+        call((bearer) => run({ bearer, signal })),
+        signal,
+      );
+
+    const probeState = async (): Promise<Parameters<typeof applyItem>[0] | null> => {
+      try {
+        return await authed((i) =>
+          legs.fetchState({
+            api: client,
+            bearer: i.bearer,
+            recipeId: entry.recipeId,
+            signal: i.signal,
+          }),
+        );
+      } catch {
+        return null;
+      }
+    };
+    const satisfied = async (doc: Parameters<typeof applyItem>[0] | null): Promise<void> => {
+      entry.settlement = 'desired-state-satisfied';
+      await consumePhotoIntent(entry);
+      if (doc) {
+        await settleCache(() => applyItem(doc));
+        ownChainRevs.set(entry.recipeId, doc.rev);
+      }
+      settlements.set(key, 'desired-state-satisfied');
+    };
+
+    for (;;) {
+      if (isVetoed(entry)) return settlePhotoCancelled(entry);
+      if (entry.state !== 'active') {
+        throw new RemoteRecipeStoreError(
+          'writes-blocked',
+          entry.state === 'held'
+            ? 'photo chain is held after a foreign-write conflict — resolve it explicitly'
+            : 'photo operation awaits explicit post-restart authorization',
+          [...cache],
+        );
+      }
+      const rev = dispatchRevFor(entry);
+      if (rev == null) {
+        return settlePhotoConflict(
+          entry,
+          await probeState(),
+          'the recipe moved under a foreign write — photo chain halted, resolve explicitly',
+        );
+      }
+      try {
+        await authed((i) =>
+          legs.delete({
+            api: client,
+            bearer: i.bearer,
+            recipeId: entry.recipeId,
+            photoId: entry.photoId,
+            baseRev: rev,
+            signal: i.signal,
+          }),
+        );
+        if (isVetoed(entry)) return settlePhotoCancelled(entry);
+        // 204 — direct confirmation. Probe once for fresh state
+        // (the contract carries no echo body).
+        entry.settlement = 'operation-confirmed';
+        const after = await probeState();
+        await consumePhotoIntent(entry);
+        if (after) {
+          await settleCache(() => applyItem(after));
+          ownChainRevs.set(entry.recipeId, after.rev);
+        }
+        settlements.set(key, 'operation-confirmed');
+        return;
+      } catch (e) {
+        if (isVetoed(entry)) return settlePhotoCancelled(entry);
+        if (!isOwner() || isStaleSession(e)) throw staleOwnerError();
+        if (e instanceof ApiError) {
+          // 404 post-commit — the photo is already absent: desired state.
+          if (e.status === 404) {
+            await satisfied(await probeState());
+            return;
+          }
+          if (e.status === 410) {
+            await consumePhotoIntent(entry);
+            throw new RemoteRecipeStoreError('gone', 'recipe was deleted on the server', [
+              ...cache,
+            ]);
+          }
+          if (e.status === 409) {
+            // Foreign write moved the rev — NEVER auto-replay (E4F.15).
+            return settlePhotoConflict(
+              entry,
+              detailsRecipe(e),
+              'recipe revision moved — delete did not apply; chain halted',
+            );
+          }
+          if (!isUncertain(e)) {
+            await consumePhotoIntent(entry);
+            throw e;
+          }
+        } else if (!isUncertain(e)) {
+          await consumePhotoIntent(entry);
+          throw e;
+        }
+        // Uncertain — ONE bounded probe with the delete doctrine.
+        const probe = await probeState();
+        if (!isOwner()) throw staleOwnerError();
+        if (!probe) {
+          return settlePhotoUnresolved(
+            entry,
+            'operation-unresolved',
+            'delete outcome unknown and the probe failed — resolve explicitly',
+          );
+        }
+        const sub = probe.photos.find((x) => x.id === entry.photoId);
+        if (!sub) {
+          await satisfied(probe);
+          return;
+        }
+        const probeGen = sub.publicId.slice(sub.publicId.lastIndexOf('/') + 1);
+        if (probeGen !== entry.generation || probe.rev > rev) {
+          // A newer replacement or a foreign write — conflicted, NO
+          // auto-retry (E4F.15 — the 4D doctrine finally implemented).
+          return settlePhotoConflict(
+            entry,
+            probe,
+            'the photo was replaced or the recipe moved — delete outcome conflicted, never auto-retried',
+          );
+        }
+        // Same generation at the fenced rev — the delete did NOT land;
+        // exactly ONE verbatim replay is allowed (E4F.16), then the
+        // outcome is honest either way.
+        if (entry.attemptsReplayed === true) {
+          return settlePhotoUnresolved(
+            entry,
+            'not-landed-observed',
+            'delete replay did not land either — resolve explicitly',
+          );
+        }
+        entry.attemptsReplayed = true;
+        await persistPhotoIntents();
+        continue;
+      }
+    }
+  };
+
   return {
     async hydrate(): Promise<HydrationResult> {
       const pull = ++pullSeq;
@@ -1193,8 +2213,24 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         pendingWatermark = file.pendingWatermark;
         // Fully validated at parse (§4) — legacy files carry no field.
         const persisted = file.pendingIntents ?? [];
-        pendingIntents = persisted.filter((p): p is PendingWriteIntent => p.kind !== 'create');
+        pendingIntents = persisted.filter(
+          (p): p is PendingWriteIntent =>
+            p.kind !== 'create' && p.kind !== 'photo-add' && p.kind !== 'photo-del',
+        );
         createIntents = persisted.filter((p): p is PendingCreateIntent => p.kind === 'create');
+        // Photo intents (4F.1): anything the process died in the middle
+        // of is INDISTINGUISHABLE from a cancelled op whose durable
+        // write failed (P2.4-v3) — so NOTHING photo-related ever
+        // auto-resumes after a restart: every non-cancelled intent
+        // flips durable `recovery-pending` and waits for the explicit
+        // user authorization of `resumePhotoOps`. Cancelled intents
+        // keep their permanent veto exactly as persisted.
+        photoIntents = persisted.filter(
+          (p): p is PendingPhotoIntent => p.kind === 'photo-add' || p.kind === 'photo-del',
+        );
+        for (const x of photoIntents) {
+          if (x.cancelledAt == null && x.state === 'active') x.state = 'recovery-pending';
+        }
         // Integrity scan BEFORE any replay (E4D.40 ext): an intent whose
         // frozen bytes no longer hash to its contentHash was altered or
         // corrupted on disk — HELD for review: zero dispatch, never
@@ -1203,6 +2239,11 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         corruptCreateIds = new Set();
         for (const c of createIntents) {
           if (!(await verifyCreateIntegrity(c))) corruptCreateIds.add(c.clientId);
+        }
+        // Persist the recovery-pending flip BEFORE any traffic — the
+        // durable record must never show resumable-active after a restart.
+        if (photoIntents.some((x) => x.state === 'recovery-pending')) {
+          await persist();
         }
         // Conservative recovery: a persisted intent means a write may
         // have dispatched before the process died — re-flag the record
@@ -1356,6 +2397,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           assertOwner();
           const synced = toSyncedRecipe(doc);
           await settleCache(() => applyItem(doc));
+          ownChainRevs.set(synced.id, synced.rev);
           settlements.set(synced.id, 'operation-confirmed');
           return synced;
         } catch (e) {
@@ -1501,6 +2543,428 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         () => undefined,
       );
       return run;
+    },
+
+    addSyncedPhoto(input) {
+      const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+      if (guard) return Promise.reject(guard);
+      if (
+        typeof input.recipeId !== 'string' ||
+        input.recipeId.length === 0 ||
+        typeof input.photoId !== 'string' ||
+        !SAFE_ID.test(input.photoId) ||
+        typeof input.fileName !== 'string' ||
+        input.fileName.length === 0 ||
+        (input.birthState != null &&
+          input.birthState !== 'active' &&
+          input.birthState !== 'recovery-pending')
+      ) {
+        return Promise.reject(
+          new RemoteRecipeStoreError('invalid', 'photo-add input fails validation'),
+        );
+      }
+      const enqueueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+      if (enqueueGuard) return Promise.reject(enqueueGuard);
+      const run = queue.then(async (): Promise<SyncedRecipe> => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const recipe = cache.find((r) => r.id === input.recipeId);
+        if (!recipe) {
+          throw new RemoteRecipeStoreError(
+            'gone',
+            'recipe is no longer in the confirmed collection',
+            [...cache],
+          );
+        }
+        const blocked = recordBlocked(recipe);
+        if (blocked) throw blocked;
+        if (
+          photoIntents.some((x) => x.recipeId === input.recipeId && x.photoId === input.photoId)
+        ) {
+          throw new RemoteRecipeStoreError(
+            'writes-blocked',
+            'a photo operation for this photoId is already pending — resolve it first',
+            [...cache],
+          );
+        }
+        // Advisory slot check at enqueue — the authoritative fail-closed
+        // check runs at dispatch position inside the queue (D5).
+        const live = photoIntents.filter(
+          (x) => x.recipeId === input.recipeId && x.kind === 'photo-add',
+        ).length;
+        if (recipe.photos.length + live >= MAX_RECIPE_PHOTOS) {
+          throw new RemoteRecipeStoreError(
+            'invalid',
+            'photo capacity reached — confirmed plus pending photos already occupy every slot',
+            [...cache],
+          );
+        }
+        // ── Byte provenance: read the local copy ONCE, freeze a staging
+        // blob, hash both sides — before any persistence or traffic. ──
+        const originalBytes = await photoStaging.readOriginalBytes(input.fileName);
+        const localContentHash = await sha256Hex(originalBytes);
+        const stagingKey = `pa-${input.photoId}`;
+        const existing = await photoStaging.readStaged(stagingKey);
+        let uploadContentHash: string;
+        if (existing != null) {
+          // Same photoId reattached after a discard — the frozen blob is
+          // write-once; reuse it ONLY when it is byte-identical.
+          uploadContentHash = await sha256Hex(existing);
+          if (uploadContentHash !== localContentHash) {
+            throw new RemoteRecipeStoreError(
+              'invalid',
+              'the frozen payload for this photoId does not match the local copy — held',
+            );
+          }
+        } else {
+          await photoStaging.stage(stagingKey, originalBytes);
+          uploadContentHash = localContentHash;
+        }
+        const recheck = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (recheck) throw recheck;
+        // Early re-stat (coordination §3.8.2) — cheap rejection BEFORE
+        // any work. NOT authoritative: the decisive check runs inside
+        // the guest lock at publish time (P1-#49) — a deletion landing
+        // while this op waits for the lock is caught there.
+        if (!(await photoFileExists(input.fileName).catch(() => false))) {
+          throw new RemoteRecipeStoreError(
+            'gone',
+            'the local copy no longer exists — refusing to publish a dangling reference',
+            [...cache],
+          );
+        }
+        const chainHalted =
+          haltedChainRecipes.has(input.recipeId) ||
+          photoIntents.some((x) => x.recipeId === input.recipeId && x.state === 'held');
+        const entry: PendingPhotoAddIntent = {
+          kind: 'photo-add',
+          recipeId: input.recipeId,
+          photoId: input.photoId,
+          fileName: input.fileName,
+          mimeType: mimeOf(input.fileName),
+          localContentHash,
+          uploadContentHash,
+          stagingKey,
+          baseRev: recipe.rev,
+          markedAt: Date.now(),
+          attempts: [],
+          state: chainHalted ? 'held' : (input.birthState ?? 'active'),
+        };
+        if (!isValidPhotoIntent(entry as unknown as Record<string, unknown>)) {
+          throw new RemoteRecipeStoreError('invalid', 'photo-add intent fails validation');
+        }
+        // Durable intent BEFORE any traffic — a persistence failure
+        // aborts before the first sign (same doctrine as text writes).
+        // The reference is registered for in-lock revalidation: the
+        // publish commit re-checks the file's existence inside the
+        // guest lock (P1-#49) and fails the write atomically if the
+        // file was deleted while this op waited.
+        pendingNewPhotoRefs.add(input.fileName);
+        photoIntents = [...photoIntents, entry];
+        try {
+          await persistPhotoIntents();
+        } catch (e) {
+          photoIntents = photoIntents.filter((x) => x !== entry);
+          pendingNewPhotoRefs.delete(input.fileName);
+          throw e;
+        }
+        if (entry.state === 'recovery-pending') {
+          // Born awaiting explicit authorization — zero traffic (4F.3).
+          throw new RemoteRecipeStoreError(
+            'writes-blocked',
+            'photo operation awaits explicit post-restart authorization',
+            [...cache],
+          );
+        }
+        if (entry.state === 'held') {
+          // Born into a halted chain (E4F.20) — durable, zero traffic,
+          // explicit resolution only.
+          throw new RemoteRecipeStoreError(
+            'writes-blocked',
+            'photo chain is held after a foreign-write conflict — resolve it explicitly',
+            [...cache],
+          );
+        }
+        return dispatchPhotoAdd(entry);
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
+    removeSyncedPhoto(input) {
+      const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+      if (guard) return Promise.reject(guard);
+      if (
+        typeof input.recipeId !== 'string' ||
+        input.recipeId.length === 0 ||
+        typeof input.photoId !== 'string' ||
+        !SAFE_ID.test(input.photoId)
+      ) {
+        return Promise.reject(
+          new RemoteRecipeStoreError('invalid', 'photo-del input fails validation'),
+        );
+      }
+      const snapshot = cache.find((r) => r.id === input.recipeId);
+      const subdoc = snapshot?.photos.find((x) => x.id === input.photoId);
+      const run = queue.then(async (): Promise<void> => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const recipe = cache.find((r) => r.id === input.recipeId);
+        if (!recipe) return; // confirmed no-op — the recipe is gone locally
+        const blocked = recordBlocked(recipe);
+        if (blocked) throw blocked;
+        const current = recipe.photos.find((x) => x.id === input.photoId);
+        if (!current) return; // already absent locally — desired state
+        if (
+          photoIntents.some((x) => x.recipeId === input.recipeId && x.photoId === input.photoId)
+        ) {
+          throw new RemoteRecipeStoreError(
+            'writes-blocked',
+            'a photo operation for this photoId is already pending — resolve it first',
+            [...cache],
+          );
+        }
+        const binding = subdoc ?? current;
+        if (typeof binding.publicId !== 'string' || binding.publicId.length === 0) {
+          throw new RemoteRecipeStoreError(
+            'invalid',
+            'the remote photo carries no provider binding — nothing to delete remotely',
+            [...cache],
+          );
+        }
+        const publicId = binding.publicId;
+        const generation = publicId.slice(publicId.lastIndexOf('/') + 1);
+        const entry: PendingPhotoDelIntent = {
+          kind: 'photo-del',
+          recipeId: input.recipeId,
+          photoId: input.photoId,
+          publicId,
+          generation,
+          baseRev: recipe.rev,
+          markedAt: Date.now(),
+          state: 'active',
+        };
+        if (!isValidPhotoIntent(entry as unknown as Record<string, unknown>)) {
+          throw new RemoteRecipeStoreError('invalid', 'photo-del intent fails validation');
+        }
+        photoIntents = [...photoIntents, entry];
+        try {
+          await persistPhotoIntents();
+        } catch (e) {
+          photoIntents = photoIntents.filter((x) => x !== entry);
+          throw e;
+        }
+        return dispatchPhotoDel(entry);
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
+    async cancelPhotoOp(recipeId, photoId) {
+      const key = photoKeyOf(recipeId, photoId);
+      // 1. SYNCHRONOUS in-memory veto — before ANY await (P2.4-v3): no
+      //    further leg of this op can dispatch from this instant, even
+      //    if the durable write below never completes.
+      cancelVetoes.add(key);
+      photoAbortControllers.get(key)?.abort();
+      // 2. Durable cancelledAt — IN PLACE (the op may be settling
+      //    concurrently; array copies could lose the cancellation).
+      const entry = photoIntents.find((x) => x.recipeId === recipeId && x.photoId === photoId);
+      if (!entry) return { durable: true }; // nothing persisted — the veto is moot but harmless
+      entry.cancelledAt = Date.now();
+      try {
+        const written = await persist();
+        if (!written) throw staleOwnerError();
+        return { durable: true };
+      } catch {
+        // 3. Durable write failed — the veto STAYS in memory for the
+        //    whole session and the surface is honest: after a crash
+        //    this op is indistinguishable from an interrupted active
+        //    one and will recover as recovery-pending (never auto-resumed).
+        undurableCancels.add(key);
+        return { durable: false };
+      }
+    },
+
+    resumePhotoOps() {
+      const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+      if (guard) return Promise.reject(guard);
+      const run = queue.then(async (): Promise<void> => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const resumable = photoIntents.filter(
+          (x) => x.state === 'recovery-pending' && x.cancelledAt == null,
+        );
+        for (const entry of resumable) {
+          // Staging presence is part of the authorization (§3.5): a
+          // missing payload settles unresolved honestly, never traffic.
+          if (entry.kind === 'photo-add') {
+            const staged = await photoStaging.readStaged(entry.stagingKey);
+            if (staged == null) {
+              entry.settlement = 'operation-unresolved';
+              await persist();
+              continue;
+            }
+          }
+          entry.state = 'active';
+          entry.settlement = undefined;
+          await persistPhotoIntents();
+          try {
+            if (entry.kind === 'photo-add') await dispatchPhotoAdd(entry);
+            else await dispatchPhotoDel(entry);
+          } catch {
+            // Each op's own settle decides what survives — the loop
+            // continues authorizing the rest.
+          }
+        }
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
+    retryPhotoOp(recipeId, photoId) {
+      const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+      if (guard) return Promise.reject(guard);
+      const run = queue.then(async (): Promise<void> => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const entry = photoIntents.find((x) => x.recipeId === recipeId && x.photoId === photoId);
+        if (!entry) {
+          throw new RemoteRecipeStoreError('no-pending', 'no persisted photo op for this photoId');
+        }
+        // Explicit user re-drive: the stable photoId and the FULL
+        // attempts history are preserved — late landings of pre-cancel
+        // generations keep reconciling as our own (P2.2/P2.4).
+        entry.cancelledAt = undefined;
+        cancelVetoes.delete(photoKeyOf(recipeId, photoId));
+        undurableCancels.delete(photoKeyOf(recipeId, photoId));
+        photoAbortControllers.delete(photoKeyOf(recipeId, photoId));
+        entry.state = 'active';
+        entry.settlement = undefined;
+        await persistPhotoIntents();
+        if (entry.kind === 'photo-add') await dispatchPhotoAdd(entry);
+        else await dispatchPhotoDel(entry);
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
+    discardPhotoOp(recipeId, photoId) {
+      const run = queue.then(async (): Promise<{ remotePhotoPresent: boolean }> => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const entry = photoIntents.find((x) => x.recipeId === recipeId && x.photoId === photoId);
+        if (!entry) return { remotePhotoPresent: false };
+        // LOCAL consume — cancels nothing server-side. Probe ONCE so a
+        // late landing surfaces honestly (the UI can offer deleting it).
+        let present = false;
+        try {
+          const doc = await call((bearer) =>
+            legs.fetchState({ api: client, bearer, recipeId, signal: undefined }),
+          );
+          present = doc.photos.some((x) => x.id === photoId);
+          await settleCache(() => applyItem(doc));
+        } catch {
+          // The probe is best-effort evidence — its failure never
+          // blocks the local discard.
+        }
+        await consumePhotoIntent(entry);
+        return { remotePhotoPresent: present };
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
+    resumeHeldPhotoOps(recipeId) {
+      const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+      if (guard) return Promise.reject(guard);
+      const run = queue.then(async (): Promise<void> => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const cur = cache.find((r) => r.id === recipeId);
+        if (!cur) {
+          throw new RemoteRecipeStoreError(
+            'gone',
+            'recipe is no longer in the confirmed collection',
+          );
+        }
+        const held = photoIntents.filter((x) => x.recipeId === recipeId && x.state === 'held');
+        // User-AUTHORIZED re-fence (P2.1): the current cache rev becomes
+        // the chain base — never automatic, never a blind rebase.
+        for (const entry of held) {
+          entry.baseRev = cur.rev;
+          entry.state = 'active';
+          entry.settlement = undefined;
+        }
+        if (held.length > 0) await persistPhotoIntents();
+        haltedChainRecipes.delete(recipeId);
+        ownChainRevs.set(recipeId, cur.rev);
+        for (const entry of held) {
+          try {
+            if (entry.kind === 'photo-add') await dispatchPhotoAdd(entry);
+            else await dispatchPhotoDel(entry);
+          } catch {
+            // Settled per-op — the rest of the chain continues.
+          }
+        }
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
+    discardHeldPhotoOps(recipeId) {
+      const run = queue.then(async (): Promise<void> => {
+        const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+        if (queueGuard) throw queueGuard;
+        const held = photoIntents.filter((x) => x.recipeId === recipeId && x.state === 'held');
+        for (const entry of held) {
+          photoIntents = photoIntents.filter((x) => x !== entry);
+        }
+        if (held.length > 0) await persist();
+        if (!photoIntents.some((x) => x.recipeId === recipeId && x.state === 'held')) {
+          haltedChainRecipes.delete(recipeId);
+        }
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
+    pendingPhotoOps(): PendingPhotoOp[] {
+      return photoIntents.map((x) => ({
+        kind: x.kind,
+        recipeId: x.recipeId,
+        photoId: x.photoId,
+        state: x.state,
+        cancelled: x.cancelledAt != null,
+        ...(undurableCancels.has(photoKeyOf(x.recipeId, x.photoId))
+          ? { cancelUndurable: true }
+          : {}),
+        ...(x.settlement ? { settlement: x.settlement } : {}),
+        attempts: x.kind === 'photo-add' ? x.attempts.length : x.attemptsReplayed === true ? 1 : 0,
+        markedAt: x.markedAt,
+        ...(x.kind === 'photo-add' ? { fileName: x.fileName } : {}),
+      }));
     },
 
     intentsState(): 'loading' | 'unknown' | 'ready' {

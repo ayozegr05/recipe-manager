@@ -12,6 +12,8 @@ import { registerDraftPhoto, releaseDraftPhoto } from '../../recipes/lib/recipe-
 import { migrationJournalKey, MIGRATION_JOURNAL_VERSION } from '../../sync/migration-journal';
 import type { LocalRecipe } from '../../recipes/data/local-recipe';
 import { memoryStorage } from '@/test-utils/fake-recipes-backend';
+import { withPartitionLock } from '../../sync/storage-partitions';
+import { GUEST_PARTITION_KEY } from '../../recipes/lib/local-recipe-store';
 
 /**
  * Phase 4D.8 — "Manage local photos" eligibility/deletion predicate.
@@ -729,5 +731,143 @@ describe('deletion honesty (E4D.116 + per-file outcomes)', () => {
       { fileName: 'a.jpg', outcome: 'kept', reason: 'unreadable' },
       { fileName: 'b.jpg', outcome: 'deleted' },
     ]);
+  });
+});
+
+// ── Phase 4F.1 coordination (E4F.23b–e) ──────────────────────────────
+// Owner photo intents + manual proofs are first-class protection and
+// provenance sources, read fail-closed under the shared guest lock.
+
+describe('E4F.23b — writer-first: a live photo-add intent protects its local copy', () => {
+  it('a file bound by any owner photo-add intent is never eligible', async () => {
+    const h = harness();
+    seedProvenFile(h, REFERENCED_NAME, 'proven-bytes');
+    // An owner's remote cache carries a LIVE photo-add intent binding
+    // the file — the reference commits BEFORE any delete evaluation.
+    const OWNER_CACHE = '@recipe-manager/recipes/user-owner-1/v1';
+    h.storage.map.set(
+      OWNER_CACHE,
+      JSON.stringify({
+        version: 1,
+        ownerId: OWNER,
+        sinceSeq: 1,
+        pendingWatermark: 0,
+        recipes: [],
+        pendingIntents: [
+          {
+            kind: 'photo-add',
+            recipeId: 'r'.repeat(24),
+            photoId: 'photo-1',
+            fileName: REFERENCED_NAME,
+            mimeType: 'image/jpeg',
+            localContentHash: 'a'.repeat(64),
+            uploadContentHash: 'a'.repeat(64),
+            stagingKey: 'pa-photo-1',
+            baseRev: 1,
+            markedAt: 1,
+            attempts: [],
+            state: 'active',
+          },
+        ],
+      }),
+    );
+    const result = await listEligiblePhotos(h.deps);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.eligible).toHaveLength(0);
+    expect(result.kept.find((k) => k.fileName === REFERENCED_NAME)?.reason).toBe('protected');
+    // And deletion is vetoed even when the user confirms everything.
+    const del = await deleteEligiblePhotos([REFERENCED_NAME], h.deps);
+    expect(h.memfs.files.has(REFERENCED_NAME)).toBe(true);
+    void del;
+  });
+
+  it('a manual proof alone (no intent) IS eligibility evidence — the manual provenance path', async () => {
+    const h = harness();
+    seedProvenFile(h, REFERENCED_NAME, 'proven-bytes');
+    // Remove the migration proof — replace provenance with a MANUAL proof.
+    seedPartition(h.storage, [], []);
+    h.storage.map.set(
+      '@recipe-manager/photo-proofs/user-owner-1/v1',
+      JSON.stringify({
+        version: 1,
+        ownerId: OWNER,
+        proofs: [
+          {
+            photoId: 'photo-remote-1',
+            recipeId: 'r'.repeat(24),
+            publicId: 'recipme/o/r/p1/g1',
+            generation: 'g1',
+            fileName: REFERENCED_NAME,
+            localContentHash: sha256HexSync(bytesOf('proven-bytes')),
+            uploadContentHash: sha256HexSync(bytesOf('proven-bytes')),
+            ownerId: OWNER,
+            confirmedAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      }),
+    );
+    const result = await listEligiblePhotos(h.deps);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.eligible.map((e) => e.fileName)).toContain(REFERENCED_NAME);
+  });
+});
+
+describe('E4F.23e — fail-closed on unknown owner/manual sources', () => {
+  it('corrupt owner remote cache → eligibility ∅, zero deletion', async () => {
+    const h = harness();
+    seedProvenFile(h, REFERENCED_NAME, 'proven-bytes');
+    h.storage.map.set('@recipe-manager/recipes/user-owner-1/v1', '{corrupt json');
+    const result = await listEligiblePhotos(h.deps);
+    expect(result.status).toBe('error');
+    const del = await deleteEligiblePhotos([REFERENCED_NAME], h.deps);
+    expect(h.memfs.files.has(REFERENCED_NAME)).toBe(true);
+    void del;
+  });
+
+  it('malformed photo-add intent (missing fileName) → fail-closed', async () => {
+    const h = harness();
+    seedProvenFile(h, REFERENCED_NAME, 'proven-bytes');
+    h.storage.map.set(
+      '@recipe-manager/recipes/user-owner-1/v1',
+      JSON.stringify({
+        version: 1,
+        ownerId: OWNER,
+        sinceSeq: 1,
+        pendingWatermark: 0,
+        recipes: [],
+        pendingIntents: [{ kind: 'photo-add', photoId: 'x' }],
+      }),
+    );
+    const result = await listEligiblePhotos(h.deps);
+    expect(result.status).toBe('error');
+  });
+
+  it('corrupt manual proofs store → eligibility ∅', async () => {
+    const h = harness();
+    seedProvenFile(h, REFERENCED_NAME, 'proven-bytes');
+    h.storage.map.set('@recipe-manager/photo-proofs/user-owner-1/v1', '{broken');
+    const result = await listEligiblePhotos(h.deps);
+    expect(result.status).toBe('error');
+    expect(h.memfs.files.has(REFERENCED_NAME)).toBe(true);
+  });
+});
+
+describe('E4F.23d — lock ordering: concurrent writer commit and delete evaluation never deadlock', () => {
+  it('guest-lock delete evaluation + owner-ordered commit both complete', async () => {
+    const h = harness();
+    seedProvenFile(h, REFERENCED_NAME, 'proven-bytes');
+    // Simulate the writer path order: owner partition THEN guest lock
+    // inside (the remote store's commit order), racing a delete
+    // evaluation that holds the guest lock directly. Both must finish.
+    const writer = withPartitionLock('@recipe-manager/recipes/user-owner-1/v1', async () => {
+      await withPartitionLock(GUEST_PARTITION_KEY, async () => {
+        await new Promise((r) => setTimeout(r, 1));
+      });
+    });
+    const reader = listEligiblePhotos(h.deps);
+    const [, result] = await Promise.all([writer, reader]);
+    expect(result.status).toBe('ok');
   });
 });
