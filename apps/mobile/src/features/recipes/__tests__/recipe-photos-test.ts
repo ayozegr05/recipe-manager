@@ -30,6 +30,16 @@ jest.mock('expo-image-manipulator', () => ({
 }));
 
 const mockFiles = new Map<string, string>();
+// PR51 DEFECT-1 regression controls — emulate the physical device's
+// deferred write visibility: `copy()` lands the bytes but a fresh stat
+// stays false for the next `deferVisibilityStats` reads (or forever
+// when `copyLandsBytes` is false — a write that never materializes).
+const fsControl = {
+  deferVisibilityStats: 0,
+  copyLandsBytes: true,
+  statsSinceCopy: -1,
+  existsReads: 0,
+};
 jest.mock('expo-file-system', () => {
   class MockFile {
     uri: string;
@@ -41,10 +51,18 @@ jest.mock('expo-file-system', () => {
       this.name = this.uri.split('/').pop() ?? '';
     }
     get exists() {
+      fsControl.existsReads += 1;
+      if (fsControl.statsSinceCopy >= 0) {
+        fsControl.statsSinceCopy += 1;
+        if (fsControl.statsSinceCopy <= fsControl.deferVisibilityStats) return false;
+      }
       return mockFiles.has(this.uri);
     }
     copy(target: MockFile) {
-      mockFiles.set(target.uri, mockFiles.get(this.uri) ?? 'copied');
+      if (fsControl.copyLandsBytes) {
+        mockFiles.set(target.uri, mockFiles.get(this.uri) ?? 'copied');
+      }
+      fsControl.statsSinceCopy = 0;
     }
     delete() {
       mockFiles.delete(this.uri);
@@ -80,6 +98,10 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockFiles.clear();
   mockUuidCounter = 0;
+  fsControl.deferVisibilityStats = 0;
+  fsControl.copyLandsBytes = true;
+  fsControl.statsSinceCopy = -1;
+  fsControl.existsReads = 0;
 });
 
 describe('pickPhotosFromGallery', () => {
@@ -332,4 +354,43 @@ describe('computePhotoKeepSet — references ∪ protected ∪ registries (E4D.9
     if (clean.status !== 'ok') throw new Error('unreachable');
     expect(clean.keep.has('never-protected.jpg')).toBe(false);
   });
+});
+
+describe('persistPickedPhoto — verify-after-write (PR51 DEFECT-1)', () => {
+  // Physical-device provenance: `File.copy()` completes on the JS thread
+  // before the bytes are observable to a fresh stat. The synced photo-op
+  // freeze stats the copy milliseconds later — inside that window the op
+  // died before persisting any intent (zero traffic, zero durable trace).
+  // The persistence promise must not resolve inside the invisibility
+  // window: the write is re-stated until observable.
+  it('resolves only once the copied bytes are observable to a fresh stat', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    fsControl.deferVisibilityStats = 3; // first three stats after copy lie
+    const readsBefore = fsControl.existsReads;
+    const name = await persistPickedPhoto(asset(800, 600));
+    // The write landed and the promise survived the deferred window —
+    // proof: the poller re-stated at least until the fourth read (initial
+    // + three deferred misses), never resolving against an invisible write.
+    expect(mockFiles.has(`doc/recipe-photos/${name}`)).toBe(true);
+    expect(fsControl.existsReads - readsBefore).toBeGreaterThanOrEqual(4);
+  });
+
+  it('dispatches immediately when the write is visible at once — no fixed delay', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    const started = Date.now();
+    const name = await persistPickedPhoto(asset(800, 600));
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(mockFiles.has(`doc/recipe-photos/${name}`)).toBe(true);
+  });
+
+  it('rejects honestly when the write never materializes — no silent success', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    fsControl.copyLandsBytes = false; // the copy never lands any bytes
+    await expect(persistPickedPhoto(asset(800, 600))).rejects.toThrow(
+      'photo write never became visible',
+    );
+  }, 10000);
 });

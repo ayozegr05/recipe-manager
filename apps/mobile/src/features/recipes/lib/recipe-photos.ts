@@ -129,6 +129,33 @@ export function releaseDraftPhoto(fileName: string): void {
  * be removed the file is `uncertain` — retained until a fresh read
  * resolves it, never assumed disposable.
  */
+/**
+ * Bounded verify-after-write (PR51 DEFECT-1): `File.copy()` completes
+ * on the JS thread before the bytes are observable to a fresh stat —
+ * on physical devices the copied file can stay invisible for tens of
+ * milliseconds (proven: staging stat false at +ms, true moments later,
+ * bytes always present afterwards). Resolving the persistence promise
+ * inside that window is a lie the synced-op freeze cannot survive, so
+ * the write is re-stated until observable. A write that NEVER becomes
+ * visible is a failed write: the artifact is removed best-effort and
+ * the error propagates — callers get an honest rejection either way.
+ */
+const VISIBILITY_TIMEOUT_MS = 2000;
+const VISIBILITY_POLL_MS = 25;
+
+async function awaitVisibility(target: File): Promise<void> {
+  const deadline = Date.now() + VISIBILITY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      if (target.exists) return;
+    } catch {
+      // A throwing stat is unknown, not absent — keep polling.
+    }
+    if (Date.now() >= deadline) throw new Error('photo write never became visible');
+    await new Promise((r) => setTimeout(r, VISIBILITY_POLL_MS));
+  }
+}
+
 export async function persistPickedPhoto(asset: ImagePicker.ImagePickerAsset): Promise<string> {
   const dir = ensurePhotoDirectory();
   const fileName = `${Crypto.randomUUID()}.jpg`;
@@ -153,6 +180,7 @@ export async function persistPickedPhoto(asset: ImagePicker.ImagePickerAsset): P
     const target = new File(dir, fileName);
     try {
       new File(rendered.uri).copy(target);
+      await awaitVisibility(target);
     } catch (error) {
       // A failed copy may leave a partial file behind — remove it so the
       // aborted write can never be mistaken for a complete photo.

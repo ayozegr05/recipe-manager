@@ -116,6 +116,9 @@ const OWNER = { gen: 1, sid: 's1', userId: 'user-a' };
 interface EditorGates {
   /** Upload response never arrives (bytes may or may not land). */
   holdUpload: boolean;
+  /** Sign throws an uncertain transport error N times — no bytes
+   *  dispatched, outcome unprovable: the honest unresolved settle. */
+  signUncertainTimes: number;
   /** Sign response held — the intent is already persisted in dispatch
    *  position but attempts stays 0: the deterministic QUEUED window. */
   holdSign: boolean;
@@ -138,6 +141,7 @@ function makeLegs(backend: FakeRecipesBackend, ms: MemoryStaging) {
     holdSign: false,
     holdDelete: false,
     registerUncertainTimes: 0,
+    signUncertainTimes: 0,
   };
   const calls = {
     sign: [] as { recipeId: string; photoId: string }[],
@@ -154,6 +158,10 @@ function makeLegs(backend: FakeRecipesBackend, ms: MemoryStaging) {
       calls.sign.push({ recipeId: input.recipeId, photoId: input.photoId });
       if (gates.holdSign) {
         await new Promise<void>((resolve) => heldSignReleasers.push(resolve));
+      }
+      if (gates.signUncertainTimes > 0) {
+        gates.signUncertainTimes -= 1;
+        throw new ApiTimeoutError(15000);
       }
       return backend.signPhotoGrant(input.recipeId, input.photoId);
     },
@@ -1306,5 +1314,76 @@ describe('FIX-4 — picker session binding across editor unmount', () => {
     await waitFor(() => expect(addSpy).toHaveBeenCalledTimes(1), { timeout: 3000 });
     expect(h.store.pendingPhotoOps().length).toBeGreaterThanOrEqual(0);
     addSpy.mockRestore();
+  });
+});
+
+// ── PR51 DEFECT-1 — consecutive selections in one process ──
+// Physical acceptance proved the failure mode on device: in one process
+// only the FIRST pick dispatched; every later selection copied bytes yet
+// produced zero traffic and zero durable intent (root cause: deferred
+// write visibility racing the op freeze — fixed in persistPickedPhoto).
+// These regressions pin the end-to-end contract the defect violated:
+// EVERY legitimate selection must produce its intent, its network legs
+// and its honest strip state — consecutively, in the same session.
+describe('PR51 DEFECT-1 — consecutive picks in the same session', () => {
+  it('two sequential gallery picks both dispatch sign/upload/register and confirm', async () => {
+    const h = await setupHarness({ photos: 0 });
+    await renderEditor(h);
+
+    await addPhotoViaStrip('synced-photo-strip-empty');
+    await waitFor(() => screen.getByTestId('synced-photo-strip-item-0'), { timeout: 9000 });
+    expect(h.harness.calls.sign).toHaveLength(1);
+    expect(h.harness.calls.register).toHaveLength(1);
+
+    // Second selection in the SAME session, after the first CONFIRMED —
+    // the exact sequence the device starved before the fix.
+    await addPhotoViaStrip('synced-photo-strip-slot-1');
+    await waitFor(() => screen.getByTestId('synced-photo-strip-item-1'), { timeout: 9000 });
+    expect(h.harness.calls.sign).toHaveLength(2);
+    expect(h.harness.calls.upload).toHaveLength(2);
+    expect(h.harness.calls.register).toHaveLength(2);
+    expect(screen.getByTestId('synced-photo-strip-count')).toHaveTextContent('2/3');
+  });
+
+  it('a second pick after the first settles UNRESOLVED still dispatches fully', async () => {
+    const h = await setupHarness({ photos: 0 });
+    await renderEditor(h);
+
+    // First op: the sign leg is lost in transit — no bytes dispatched,
+    // outcome unprovable: the entry settles honestly unresolved. The
+    // next selection must not inherit any block. (The internal retry
+    // burst re-signs up to the intent budget — every sign uncertain.)
+    h.harness.gates.signUncertainTimes = 99;
+    await addPhotoViaStrip('synced-photo-strip-empty');
+    await waitFor(() => screen.getByTestId(/synced-photo-strip-op-/), { timeout: 9000 });
+    const starved = h.harness.calls.sign.length;
+    expect(starved).toBeGreaterThanOrEqual(1);
+
+    // Second selection in the same session — must sign its own intent
+    // even though the neighbour op sits unresolved in the strip.
+    h.harness.gates.signUncertainTimes = 0;
+    await addPhotoViaStrip('synced-photo-strip-slot-1');
+    await waitFor(() => expect(h.harness.calls.sign.length).toBeGreaterThan(starved), {
+      timeout: 9000,
+    });
+    await waitFor(() => expect(h.harness.calls.register).toHaveLength(1), { timeout: 9000 });
+  });
+
+  it('a multi-asset pick dispatches one op per asset — none starved', async () => {
+    const h = await setupHarness({ photos: 0 });
+    await renderEditor(h);
+
+    mockPick.mockResolvedValueOnce({
+      kind: 'assets',
+      assets: [asset('gal/multi-1'), asset('gal/multi-2'), asset('gal/multi-3')],
+    });
+    await fireEvent.press(screen.getByTestId('synced-photo-strip-empty'));
+    await fireEvent.press(screen.getByTestId('synced-photo-strip-source-gallery'));
+
+    await waitFor(() => screen.getByTestId('synced-photo-strip-item-2'), { timeout: 9000 });
+    expect(h.harness.calls.sign).toHaveLength(3);
+    expect(h.harness.calls.upload).toHaveLength(3);
+    expect(h.harness.calls.register).toHaveLength(3);
+    expect(screen.getByTestId('synced-photo-strip-count')).toHaveTextContent('3/3');
   });
 });
