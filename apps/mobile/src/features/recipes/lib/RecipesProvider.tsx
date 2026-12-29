@@ -86,6 +86,19 @@ interface RecipesContextValue {
    * dispatch against a NEW owner's store after logout/re-login.
    */
   ownerKey: string;
+  /**
+   * Live oracle for async gesture continuations: true iff the session
+   * key captured when the gesture started still matches the CURRENT
+   * owner binding. Reads the provider-level binding at call time —
+   * independent of the calling component's lifecycle: a continuation
+   * whose editor unmounted mid-gesture (the photo picker round-trip
+   * spans several awaits) still revalidates against the live session
+   * here, and dies after a logout/re-login instead of dispatching
+   * against the NEW owner's store. Live as long as this provider is
+   * mounted — it outlives every editor; on full app teardown the
+   * process itself is going away.
+   */
+  isOwnerSessionLive(sessionKey: string): boolean;
   status: RecipesStatus;
   /** Demo first, then owned — stable merge order. */
   recipes: Recipe[];
@@ -254,6 +267,12 @@ export function RecipesProvider({
   storeRef.current = store;
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
+  // Stable identity + call-time read: closures captured by async
+  // gestures outlive their component and must consult the LIVE binding.
+  const isOwnerSessionLive = useCallback(
+    (sessionKey: string) => ownerKeyRef.current === sessionKey,
+    [],
+  );
   // The confirmed collection — tagged with the ownerKey it belongs to.
   // State is mutated ONLY at points where the store confirmed a write
   // (hydration, save, remove, store-applied error state), never during
@@ -624,6 +643,7 @@ export function RecipesProvider({
   const value = useMemo<RecipesContextValue>(
     () => ({
       ownerKey,
+      isOwnerSessionLive,
       status,
       recipes: [...DEMO_RECIPES, ...localRecipes],
       localRecipes,
@@ -648,6 +668,7 @@ export function RecipesProvider({
     }),
     [
       ownerKey,
+      isOwnerSessionLive,
       status,
       localRecipes,
       syncState,

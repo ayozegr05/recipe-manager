@@ -1177,3 +1177,134 @@ describe('FIX-3 — picker session binding', () => {
     addSpy.mockRestore();
   });
 });
+
+// ── FIX-4 — session binding survives the editor's unmount ──────────
+// The picker continuation must revalidate against an oracle that is
+// independent of the editor's lifecycle: an editor that unmounts
+// mid-pick leaves no frozen snapshot the stale continuation could
+// trivially match against itself.
+describe('FIX-4 — picker session binding across editor unmount', () => {
+  function rotatingSeam() {
+    let cur = { gen: OWNER.gen, sid: OWNER.sid, userId: OWNER.userId, opSeq: 1 };
+    return {
+      seam: {
+        status: 'authenticated',
+        user: { id: OWNER.userId },
+        ownerContext: () => cur,
+        authedRequest: (run: (bearer: string) => Promise<unknown>) => run('test-bearer'),
+      } as RecipesAuthSeam,
+      rotate() {
+        cur = { gen: OWNER.gen + 1, sid: 'sid-rotated', userId: OWNER.userId, opSeq: 1 };
+      },
+    };
+  }
+
+  function heldPickerOnce() {
+    let release: ((outcome: never) => void) | undefined;
+    mockPick.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve as never;
+        }),
+    );
+    return () => release;
+  }
+
+  async function startHeldPick() {
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('synced-photo-strip-slot-1'));
+    });
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('synced-photo-strip-source-gallery'));
+    });
+  }
+
+  it('unmount + rotation: the stale selection dispatches NOTHING — zero intents, zero traffic', async () => {
+    const h = await setupHarness({ photos: 1 });
+    const session = rotatingSeam();
+    const addSpy = jest.spyOn(h.store, 'addSyncedPhoto');
+    mockRouteParams = { id: h.recipeId };
+    const tree = (withEditor: boolean) => (
+      <Tree store={h.store} backend={h.backend} storage={h.storage} seam={{ ...session.seam }}>
+        {withEditor ? <RecipeFormScreen /> : null}
+      </Tree>
+    );
+    const r = await render(tree(true));
+    await waitFor(() => screen.getByTestId('synced-photo-strip'), { timeout: 3000 });
+
+    const getRelease = heldPickerOnce();
+    await startHeldPick();
+
+    // Traffic baseline — everything before this point belongs to setup.
+    const traffic = () =>
+      h.harness.calls.sign.length +
+      h.harness.calls.upload.length +
+      h.harness.calls.register.length +
+      h.harness.calls.delete.length;
+    const baseline = traffic();
+
+    // The editor UNMOUNTS mid-pick (provider stays mounted), THEN the
+    // session rotates — logout/re-login of the same user mints a new
+    // gen/sid, so the owner binding key changes.
+    await r.rerender(tree(false));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 60));
+    });
+    session.rotate();
+    await r.rerender(tree(false));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 120));
+    });
+
+    // The picker finally resolves — the stale continuation must die
+    // here even though no editor render ever updated anything.
+    await act(async () => {
+      getRelease()?.({
+        kind: 'assets',
+        assets: [asset(`gal/rotated-unmounted-${Date.now()}`)],
+      } as never);
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 250));
+    });
+
+    expect(addSpy).not.toHaveBeenCalled();
+    expect(h.store.pendingPhotoOps()).toHaveLength(0);
+    expect(traffic()).toBe(baseline);
+    addSpy.mockRestore();
+  });
+
+  it('positive control: unmount WITHOUT rotation still dispatches (D4 — ops outlive the editor)', async () => {
+    const h = await setupHarness({ photos: 1 });
+    const session = rotatingSeam();
+    const addSpy = jest.spyOn(h.store, 'addSyncedPhoto');
+    mockRouteParams = { id: h.recipeId };
+    const tree = (withEditor: boolean) => (
+      <Tree store={h.store} backend={h.backend} storage={h.storage} seam={{ ...session.seam }}>
+        {withEditor ? <RecipeFormScreen /> : null}
+      </Tree>
+    );
+    const r = await render(tree(true));
+    await waitFor(() => screen.getByTestId('synced-photo-strip'), { timeout: 3000 });
+
+    const getRelease = heldPickerOnce();
+    await startHeldPick();
+
+    // Editor unmounts mid-pick — but the session NEVER rotates. The
+    // gesture was legitimate when it started and remains legitimate:
+    // the op must land (immediate ops outlive the editor, D1/D4).
+    await r.rerender(tree(false));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 120));
+    });
+    await act(async () => {
+      getRelease()?.({
+        kind: 'assets',
+        assets: [asset(`gal/live-unmounted-${Date.now()}`)],
+      } as never);
+    });
+    await waitFor(() => expect(addSpy).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    expect(h.store.pendingPhotoOps().length).toBeGreaterThanOrEqual(0);
+    addSpy.mockRestore();
+  });
+});

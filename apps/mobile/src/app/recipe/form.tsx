@@ -93,6 +93,7 @@ export default function RecipeFormScreen() {
     discardHeldPhotoOps,
     resumePhotoOps,
     ownerKey,
+    isOwnerSessionLive,
   } = useRecipes();
   const {
     draft,
@@ -183,8 +184,6 @@ export default function RecipeFormScreen() {
   // A logout/re-login in between must NEVER let the OLD session's
   // selection dispatch against the NEW owner's store — the capture is
   // re-validated after every await and before every dispatch.
-  const ownerSessionRef = useRef(ownerKey);
-  ownerSessionRef.current = ownerKey;
   useEffect(() => {
     // `syncedEditing` IS the edit base — rebase replaces it wholesale,
     // so every comparison runs against the freshest confirmed base.
@@ -508,7 +507,7 @@ export default function RecipeFormScreen() {
     recipeId: string,
     sessionAtPick: string,
   ) => {
-    const sessionLive = () => ownerSessionRef.current === sessionAtPick;
+    const sessionLive = () => isOwnerSessionLive(sessionAtPick);
     if (outcome.kind === 'denied') {
       if (sessionLive()) setPhotoNotice('recipeEditor.photoDenied');
       return;
@@ -549,11 +548,11 @@ export default function RecipeFormScreen() {
     setPhotoNotice(null);
     setSyncedPhotoError(false);
     const recipeId = syncedEditing.id;
-    const sessionAtPick = ownerSessionRef.current;
+    const sessionAtPick = ownerKey;
     op()
       .then((outcome) => ingestSynced(outcome, recipeId, sessionAtPick))
       .catch(() => {
-        if (ownerSessionRef.current === sessionAtPick) setPhotoNotice('recipeEditor.photoError');
+        if (isOwnerSessionLive(sessionAtPick)) setPhotoNotice('recipeEditor.photoError');
       })
       .finally(() => {
         photoBusyRef.current = false;
