@@ -631,9 +631,17 @@ function isValidBudgetCoherent(
   for (let i = 0; i < attemptGens.length; i += 1) {
     if (attemptGens[i] !== boundGens[i]) return false;
   }
-  // 4 — per-source ceilings
+  // 4 — per-source ceilings. CONSUMPTION rule aligned with the runtime
+  // (slotConsumes): `released` slots stay in the append-only history as
+  // evidence but NEVER consume budget — a live witness proved no byte
+  // flew. `reserved`, `sign-lost` and `bound` do consume. References
+  // and structural rules above still apply to every slot, released or not.
+  const consumes = (x: Record<string, unknown>): boolean => x.outcome !== 'released';
   const automaticGranted = b.automaticGranted as number;
-  if (slots.filter((x) => x.source === 'automatic').length > automaticGranted) return false;
+  if (automaticGranted !== 2) return false; // the design grants exactly 2 — anything else is crafted
+  if (slots.filter((x) => x.source === 'automatic' && consumes(x)).length > automaticGranted) {
+    return false;
+  }
   const extIds = new Set(extensions.map((e) => e.extensionId as string));
   for (const slot of slots) {
     if (typeof slot.source === 'object' && slot.source != null) {
@@ -643,7 +651,8 @@ function isValidBudgetCoherent(
         (x) =>
           typeof x.source === 'object' &&
           x.source != null &&
-          (x.source as { extensionId: string }).extensionId === id,
+          (x.source as { extensionId: string }).extensionId === id &&
+          consumes(x),
       ).length;
       if (used > 2) return false;
     }
@@ -679,6 +688,10 @@ function isValidPhotoIntent(p: Record<string, unknown>): boolean {
       // AND accounting-coherent — corruption fails closed (traffic
       // blocked, history and files conserved).
       (p.revision == null || (Number.isInteger(p.revision) && (p.revision as number) >= 0)) &&
+      // Budget and revision are born in the SAME atomic commit — a
+      // revision with no budget is never a genuine legacy intent and
+      // must not migrate silently into fresh accounting (fail closed).
+      (p.budget != null || p.revision == null) &&
       (p.budget == null ||
         (isValidBudget(p.budget) &&
           isValidBudgetCoherent(

@@ -2458,3 +2458,331 @@ describe('Audit — budget accounting coherence fails closed', () => {
     expect((await hydrateFresh(storage, backend, ms, seam)).result.status).toBe('corrupt');
   });
 });
+
+// ── Audit — released slots never consume (validation ≡ runtime) ────
+// A `released` slot is append-only evidence of a live-witness proven
+// non-dispatch: it stays in the journal but never consumes budget.
+// The coherence validation must count only consuming slots against the
+// per-source ceilings — otherwise legitimate journals with interleaved
+// releases would corrupt on rehydration.
+
+/** Wrapped storage that fires cancelPhotoOp synchronously when the
+ *  NEXT persisted reserved slot lands — the deterministic live witness
+ *  (pre-flight veto, T1b pattern). Arm/disarm per phase. */
+function cancelOnNextReserve(
+  baseStorage: ReturnType<typeof memoryStorage>,
+  armedRef: { armed: boolean },
+  storeRef: { current: { cancelPhotoOp(r: string, p: string): Promise<unknown> } | null },
+  recipeIdRef: { current: string },
+  photoId: string,
+) {
+  return {
+    ...baseStorage,
+    map: baseStorage.map,
+    getKeys: baseStorage.getKeys,
+    setKeys: baseStorage.setKeys,
+    getItem: baseStorage.getItem,
+    setItem: async (key: string, value: string) => {
+      if (
+        armedRef.armed &&
+        value.includes('"outcome":"reserved"') &&
+        storeRef.current &&
+        recipeIdRef.current
+      ) {
+        armedRef.armed = false;
+        void storeRef.current.cancelPhotoOp(recipeIdRef.current, photoId);
+      }
+      return baseStorage.setItem(key, value);
+    },
+  };
+}
+
+function makeVetoStore(
+  backend: FakeRecipesBackend,
+  storage: ReturnType<typeof memoryStorage>,
+  ms: MemoryStaging,
+  seam: ReturnType<typeof ownerSeam>,
+) {
+  const harness = makeLegs(backend, ms);
+  const store = createRemoteRecipeStore({
+    api: backend.asApi(),
+    authedRequest: seam.authedRequest,
+    isOwner: seam.isOwner,
+    owner: OWNER,
+    storage,
+    client: {} as never,
+    photoLegs: harness.legs,
+    photoStaging: ms.staging,
+    uploadOrigins: ['https://provider.test'],
+    photoFileExists: async (fileName) => ms.originals.has(fileName),
+  });
+  return { store, harness };
+}
+
+describe('Audit — released slots do not consume: validation aligned with runtime', () => {
+  it('automatic source: reserve → cancel pre-dispatch → released → retry consumes both units → restart hydrates with saldo conserved', async () => {
+    const backend = new FakeRecipesBackend();
+    const baseStorage = memoryStorage();
+    const ms = memoryStaging();
+    const seam = ownerSeam(OWNER);
+    const armed = { armed: true };
+    const storeRef = {
+      current: null as { cancelPhotoOp(r: string, p: string): Promise<unknown> } | null,
+    };
+    const recipeIdRef = { current: '' };
+    const storage = cancelOnNextReserve(baseStorage, armed, storeRef, recipeIdRef, 'photo-1');
+    const { store, harness } = makeVetoStore(backend, storage as never, ms, seam);
+    storeRef.current = store;
+    await store.hydrate();
+    const created = await store.save(makeDraft());
+    recipeIdRef.current = created.id;
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+
+    // PHASE 1 — reserve → cancel pre-dispatch → released (never flew).
+    await expectReject(
+      store.addSyncedPhoto({ recipeId: created.id, photoId: 'photo-1', fileName: 'p1.jpg' }),
+    );
+    expect(harness.calls.sign).toHaveLength(0);
+    let budget = budgetOf(storage as never, 'photo-1');
+    expect(budget?.slots).toHaveLength(1);
+    expect(budget?.slots[0]!.outcome).toBe('released');
+
+    // PHASE 2 — explicit retry re-drives the cancelled op: the released
+    // slot did NOT consume, so the automatic saldo is still 2 — both
+    // units fly (registers lost: each sign consumes honestly).
+    loseAllRegisters(harness);
+    const rev1 = revisionOf(storage as never, 'photo-1')!;
+    await expectReject(store.retryPhotoOp(created.id, 'photo-1', rev1));
+    expect(harness.calls.sign).toHaveLength(2);
+    budget = budgetOf(storage as never, 'photo-1');
+    // Journal: seq1 released + seq2/seq3 consuming — THREE automatic-source
+    // slots where the naive ceiling (counting released) would say 3 > 2.
+    expect(budget?.slots).toHaveLength(3);
+    expect(budget?.slots[0]!.outcome).toBe('released');
+    expect(budget?.slots.filter((x) => x.outcome !== 'released')).toHaveLength(2);
+    expect(budget?.slots.every((x) => x.source === 'automatic')).toBe(true);
+
+    // PHASE 3 — restart: the journal must hydrate CLEANLY (not corrupt)
+    // and the saldo is conserved: zero automatic balance left, so the
+    // recovery-pending op stays parked with zero automatic traffic.
+    const { store: store2, harness: harness2 } = await respawnStore(
+      backend,
+      storage as never,
+      ms,
+      seam,
+    );
+    const op = store2.pendingPhotoOps().find((x) => x.photoId === 'photo-1');
+    expect(op?.state).toBe('recovery-pending');
+    expect(op?.signsCommitted).toBe(2);
+    expect(harness2.calls.sign).toHaveLength(0);
+    // Saldo conservation proof: the automatic balance entering the
+    // resume is EXACTLY zero — the explicit authorization mints exactly
+    // ONE extension (+2) and both its units fly, no more (registers
+    // lost: every sign consumes deterministically).
+    loseAllRegisters(harness2);
+    const revAfter = revisionOf(storage as never, 'photo-1');
+    void revAfter;
+    await store2.resumePhotoOps();
+    await flushMicrotasks(60);
+    expect(harness2.calls.sign).toHaveLength(2);
+    const budget2 = budgetOf(storage as never, 'photo-1');
+    expect(budget2?.extensions).toHaveLength(1);
+    const committed = store2.pendingPhotoOps().find((x) => x.photoId === 'photo-1');
+    expect(committed?.signsCommitted).toBe(4);
+  });
+
+  it('extension source: released slot against an explicit extension does not consume its units — restart hydrates cleanly', async () => {
+    const backend = new FakeRecipesBackend();
+    const baseStorage = memoryStorage();
+    const ms = memoryStaging();
+    const seam = ownerSeam(OWNER);
+    const armed = { armed: false };
+    const storeRef = {
+      current: null as { cancelPhotoOp(r: string, p: string): Promise<unknown> } | null,
+    };
+    const recipeIdRef = { current: '' };
+    const storage = cancelOnNextReserve(baseStorage, armed, storeRef, recipeIdRef, 'photo-1');
+    const { store, harness } = makeVetoStore(backend, storage as never, ms, seam);
+    storeRef.current = store;
+    await store.hydrate();
+    const created = await store.save(makeDraft());
+    recipeIdRef.current = created.id;
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+
+    // PHASE 1 — consume BOTH automatic units honestly (registers lost).
+    loseAllRegisters(harness);
+    await expectReject(
+      store.addSyncedPhoto({ recipeId: created.id, photoId: 'photo-1', fileName: 'p1.jpg' }),
+    );
+    expect(harness.calls.sign).toHaveLength(2);
+
+    // PHASE 2 — explicit retry mints the extension; the FIRST reserved
+    // slot of the re-drive (extension source) is cancelled pre-dispatch:
+    // released against the EXTENSION, zero extension units consumed.
+    armed.armed = true;
+    const rev1 = revisionOf(storage as never, 'photo-1')!;
+    await expectReject(store.retryPhotoOp(created.id, 'photo-1', rev1));
+    const signsAfterRelease = harness.calls.sign.length;
+    expect(signsAfterRelease).toBe(2); // the release veto fired before the byte
+    let budget = budgetOf(storage as never, 'photo-1');
+    expect(budget?.extensions).toHaveLength(1);
+    const extSlots = budget!.slots.filter((x) => typeof x.source === 'object');
+    expect(extSlots).toHaveLength(1);
+    expect(extSlots[0]!.outcome).toBe('released');
+
+    // PHASE 3 — retry again: the extension saldo is STILL 2 (the release
+    // did not consume) — both extension units fly and consume.
+    const rev2 = revisionOf(storage as never, 'photo-1')!;
+    await expectReject(store.retryPhotoOp(created.id, 'photo-1', rev2));
+    expect(harness.calls.sign).toHaveLength(4); // 2 auto + 2 extension
+    budget = budgetOf(storage as never, 'photo-1');
+    const extSlots2 = budget!.slots.filter((x) => typeof x.source === 'object');
+    // THREE extension-source slots: 1 released + 2 consuming — over the
+    // naive ceiling of 2, coherent under the consumption rule.
+    expect(extSlots2).toHaveLength(3);
+    expect(extSlots2.filter((x) => x.outcome !== 'released')).toHaveLength(2);
+
+    // PHASE 4 — restart: hydration accepts the journal and the balance
+    // is conserved — extension fully spent, zero further traffic.
+    const { store: store2, harness: harness2 } = await respawnStore(
+      backend,
+      storage as never,
+      ms,
+      seam,
+    );
+    const op = store2.pendingPhotoOps().find((x) => x.photoId === 'photo-1');
+    expect(op?.state).toBe('recovery-pending');
+    expect(op?.signsCommitted).toBe(4);
+    expect(harness2.calls.sign).toHaveLength(0);
+    // Saldo conservation: the extension is fully spent — resume mints
+    // exactly ONE more extension and flies exactly its two units.
+    loseAllRegisters(harness2);
+    await store2.resumePhotoOps();
+    await flushMicrotasks(60);
+    expect(harness2.calls.sign).toHaveLength(2);
+    const budget3 = budgetOf(storage as never, 'photo-1');
+    expect(budget3?.extensions).toHaveLength(2);
+    expect(store2.pendingPhotoOps().find((x) => x.photoId === 'photo-1')?.signsCommitted).toBe(6);
+  });
+});
+
+describe('Audit — migration-shape coherence (legacy vs crafted)', () => {
+  it('CORRUPT — revision present with budget absent is NOT a legacy intent', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    // Crafted: post-v4 revision marker but no budget — the pair is born
+    // in one atomic commit, so this shape can never be genuine legacy.
+    const key = `@recipe-manager/recipes/${OWNER.userId}/v1`;
+    const file = JSON.parse(storage.map.get(key)!) as {
+      pendingIntents?: Record<string, unknown>[];
+    };
+    const hash = sha256Hex(bytesOf('crafted-bytes'));
+    file.pendingIntents = [
+      ...(file.pendingIntents ?? []),
+      {
+        kind: 'photo-add',
+        recipeId,
+        photoId: 'photo-crafted',
+        fileName: 'crafted.jpg',
+        mimeType: 'image/jpeg',
+        localContentHash: hash,
+        uploadContentHash: hash,
+        stagingKey: 'pa-photo-crafted',
+        baseRev: 1,
+        markedAt: Date.now(),
+        attempts: [],
+        state: 'active',
+        revision: 0, // ← revision WITHOUT budget: incoherent shape
+      },
+    ];
+    storage.map.set(key, JSON.stringify(file));
+    const harness = makeLegs(backend, ms);
+    const store = createRemoteRecipeStore({
+      api: backend.asApi(),
+      authedRequest: seam.authedRequest,
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+      client: {} as never,
+      photoLegs: harness.legs,
+      photoStaging: ms.staging,
+      uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
+    });
+    expect((await store.hydrate()).status).toBe('corrupt');
+    expect(store.pendingPhotoOps().some((x) => x.photoId === 'photo-crafted')).toBe(false);
+    expect(harness.calls.sign).toHaveLength(0);
+  });
+
+  it('CORRUPT — automaticGranted other than 2 is crafted', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      recipeId,
+      photoId: 'photo-crafted',
+      fileName: 'crafted.jpg',
+      bytes: bytesOf('crafted-bytes'),
+      baseRev: 1,
+      generations: ['g1'],
+      slots: [boundSlot(1, 'g1')],
+      extensions: [],
+      revision: 0,
+      automaticGranted: 5, // ← crafted: the design grants exactly 2
+    });
+    const harness = makeLegs(backend, ms);
+    const store = createRemoteRecipeStore({
+      api: backend.asApi(),
+      authedRequest: seam.authedRequest,
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+      client: {} as never,
+      photoLegs: harness.legs,
+      photoStaging: ms.staging,
+      uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
+    });
+    expect((await store.hydrate()).status).toBe('corrupt');
+    expect(harness.calls.sign).toHaveLength(0);
+  });
+
+  it('VALID CONTROL — a journal with interleaved released slots hydrates cleanly (crafted)', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    // seq1 released (no generation — nothing flew), seq2/seq3 bound:
+    // three automatic-source slots, TWO consuming — exactly the shape
+    // the runtime produces after a pre-flight cancel + full retry.
+    seedCraftedIntent(storage, {
+      recipeId,
+      photoId: 'photo-crafted',
+      fileName: 'crafted.jpg',
+      bytes: bytesOf('crafted-bytes'),
+      baseRev: 1,
+      generations: ['g1', 'g2'],
+      slots: [
+        { seq: 1, source: 'automatic', outcome: 'released' },
+        boundSlot(2, 'g1'),
+        boundSlot(3, 'g2'),
+      ],
+      extensions: [],
+      revision: 1,
+    });
+    const harness = makeLegs(backend, ms);
+    const store = createRemoteRecipeStore({
+      api: backend.asApi(),
+      authedRequest: seam.authedRequest,
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+      client: {} as never,
+      photoLegs: harness.legs,
+      photoStaging: ms.staging,
+      uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
+    });
+    const result = await store.hydrate();
+    expect(result.status).not.toBe('corrupt');
+    const op = store.pendingPhotoOps().find((x) => x.photoId === 'photo-crafted');
+    expect(op?.signsCommitted).toBe(2);
+  });
+});
