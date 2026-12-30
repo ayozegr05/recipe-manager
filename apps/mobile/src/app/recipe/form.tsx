@@ -885,16 +885,29 @@ export default function RecipeFormScreen() {
                     {t('recipeEditor.photoRecovery')}
                   </AppText>
                   <AppText variant="caption" color="textSecondary">
-                    {t('recipeEditor.photoRecoveryHint')}
+                    {recipeOps.some(
+                      (op) => op.state === 'recovery-pending' && op.retryOfferable !== false,
+                    )
+                      ? t('recipeEditor.photoRecoveryHint')
+                      : t('recipeEditor.photoRecoveryCappedHint')}
                   </AppText>
-                  <View style={styles.bannerActions}>
-                    <Button
-                      title={t('recipeEditor.photoRecoveryResume')}
-                      variant="secondary"
-                      onPress={() => opAct(() => resumePhotoOps(syncedEditing.id))}
-                      testID="photo-recovery-resume"
-                    />
-                  </View>
+                  {/* DEFECTO-2 audit: the resume action renders ONLY when at
+                      least one recovery-pending op is actually resumable —
+                      capped ops (8 committed signs) are skipped by the store,
+                      so a blanket button would be an inert action. Mixed
+                      batches still resume only the eligible ones. */}
+                  {recipeOps.some(
+                    (op) => op.state === 'recovery-pending' && op.retryOfferable !== false,
+                  ) ? (
+                    <View style={styles.bannerActions}>
+                      <Button
+                        title={t('recipeEditor.photoRecoveryResume')}
+                        variant="secondary"
+                        onPress={() => opAct(() => resumePhotoOps(syncedEditing.id))}
+                        testID="photo-recovery-resume"
+                      />
+                    </View>
+                  ) : null}
                 </View>
               ) : null}
             </View>

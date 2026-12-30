@@ -579,6 +579,85 @@ function isValidBudget(b: unknown): boolean {
   );
 }
 
+/**
+ * Accounting coherence invariants of the v4 design (audit hardening) —
+ * shape alone is not enough: a crafted intent with 8 attempts but empty
+ * slots would otherwise launder fresh budget. Fail-closed rules:
+ *
+ *  1. `seq` is exactly 1..N in order.
+ *  2. A slot carries a generation IFF it is `bound` — legitimate
+ *     `sign-lost`/`reserved`/`released` slots never have one.
+ *  3. attempts ↔ bound slots are in 1:1 correspondence by generation
+ *     (the binding is written in the same atomic commit as the attempt,
+ *     so no coherent durable state can violate this).
+ *  4. automatic-source slots never exceed automaticGranted; slots
+ *     referencing an extension never exceed the extension's units and
+ *     must reference a minted extension.
+ *  5. extensionIds are unique; boundRevisions are unique and strictly
+ *     below the current revision (minting is transactional with the
+ *     reactivation bump).
+ *  6. a present budget REQUIRES a present valid revision — post-v4
+ *     intents always carry both in the same commit.
+ *
+ * Any inconsistency corrupts the file (fail closed): traffic blocked,
+ * history and files fully conserved — nothing is ever dropped or
+ * "repaired" by rewriting evidence.
+ */
+function isValidBudgetCoherent(
+  b: Record<string, unknown>,
+  attempts: unknown[],
+  revision: unknown,
+): boolean {
+  if (!Number.isInteger(revision) || (revision as number) < 0) return false;
+  const rev = revision as number;
+  const slots = b.slots as Record<string, unknown>[];
+  const extensions = b.extensions as Record<string, unknown>[];
+  // 1 — seq 1..N in order
+  for (let i = 0; i < slots.length; i += 1) {
+    if (slots[i]!.seq !== i + 1) return false;
+  }
+  // 2 — generation ⟺ bound
+  for (const slot of slots) {
+    const hasGen = typeof slot.generation === 'string' && slot.generation.length > 0;
+    if (hasGen !== (slot.outcome === 'bound')) return false;
+  }
+  // 3 — attempts ↔ bound slots 1:1 by generation (multiset equality)
+  const attemptGens = (attempts as { generation: string }[]).map((a) => a.generation).sort();
+  const boundGens = slots
+    .filter((x) => x.outcome === 'bound')
+    .map((x) => x.generation as string)
+    .sort();
+  if (attemptGens.length !== boundGens.length) return false;
+  for (let i = 0; i < attemptGens.length; i += 1) {
+    if (attemptGens[i] !== boundGens[i]) return false;
+  }
+  // 4 — per-source ceilings
+  const automaticGranted = b.automaticGranted as number;
+  if (slots.filter((x) => x.source === 'automatic').length > automaticGranted) return false;
+  const extIds = new Set(extensions.map((e) => e.extensionId as string));
+  for (const slot of slots) {
+    if (typeof slot.source === 'object' && slot.source != null) {
+      const id = (slot.source as { extensionId: string }).extensionId;
+      if (!extIds.has(id)) return false;
+      const used = slots.filter(
+        (x) =>
+          typeof x.source === 'object' &&
+          x.source != null &&
+          (x.source as { extensionId: string }).extensionId === id,
+      ).length;
+      if (used > 2) return false;
+    }
+  }
+  // 5 — unique ids and boundRevisions strictly below the current revision
+  if (extIds.size !== extensions.length) return false;
+  const boundRevs = extensions.map((e) => e.boundRevision as number);
+  if (new Set(boundRevs).size !== boundRevs.length) return false;
+  for (const br of boundRevs) {
+    if (br >= rev) return false;
+  }
+  return true;
+}
+
 function isValidPhotoIntent(p: Record<string, unknown>): boolean {
   if (!isValidPhotoIntentCommon(p)) return false;
   if (p.kind === 'photo-add') {
@@ -597,9 +676,16 @@ function isValidPhotoIntent(p: Record<string, unknown>): boolean {
       (p.attempts as unknown[]).every(isValidPhotoAttempt) &&
       // DEFECTO-2 v4: absent budget/revision is the legacy pre-v4 shape
       // (migrated at hydrate, §9); when present they must be well-formed
-      // — a malformed budget corrupts the file (fail closed).
+      // AND accounting-coherent — corruption fails closed (traffic
+      // blocked, history and files conserved).
       (p.revision == null || (Number.isInteger(p.revision) && (p.revision as number) >= 0)) &&
-      (p.budget == null || isValidBudget(p.budget))
+      (p.budget == null ||
+        (isValidBudget(p.budget) &&
+          isValidBudgetCoherent(
+            p.budget as Record<string, unknown>,
+            p.attempts as unknown[],
+            p.revision,
+          )))
     );
   }
   if (p.kind === 'photo-del') {

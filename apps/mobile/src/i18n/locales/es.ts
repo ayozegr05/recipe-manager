@@ -242,6 +242,8 @@ export const es: Messages = {
   'recipeEditor.photoRecovery': 'Estas fotos quedaron pendientes al cerrarse la app.',
   'recipeEditor.photoRecoveryResume': 'Reanudar',
   'recipeEditor.photoRecoveryHint': 'Reanudar continúa todas las subidas de fotos pendientes.',
+  'recipeEditor.photoRecoveryCappedHint':
+    'Estas subidas ya agotaron todos los intentos disponibles. Descártalas para seguir editando; los archivos originales permanecen en este dispositivo.',
   'recipeEditor.photoRemoveConfirmTitle': '¿Eliminar foto?',
   'recipeEditor.photoRemoveConfirmBody':
     'La foto se elimina de la receta sincronizada en el servidor. La copia guardada en este dispositivo se conserva.',

@@ -1387,3 +1387,185 @@ describe('PR51 DEFECT-1 — consecutive picks in the same session', () => {
     expect(screen.getByTestId('synced-photo-strip-count')).toHaveTextContent('3/3');
   });
 });
+
+// ── Audit P2 — the resume banner is never an inert action ──────────
+// A recovery-pending op at the hard cap (8 committed signs) is NOT
+// authorizable: the store's blanket resume skips it. The banner must
+// therefore render the resume action ONLY when at least one resumable
+// op exists — and a mixed batch resumes only the eligible ones.
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { createHash: capHash } = require('crypto') as typeof import('crypto');
+
+function injectCraftedCappedIntent(
+  storage: ReturnType<typeof memoryStorage>,
+  recipeId: string,
+  photoId: string,
+  fileName: string,
+  bytes: Uint8Array,
+): void {
+  const key = `@recipe-manager/recipes/${OWNER.userId}/v1`;
+  const file = JSON.parse(storage.map.get(key)!) as {
+    pendingIntents?: Record<string, unknown>[];
+  };
+  const hash = capHash('sha256').update(Buffer.from(bytes)).digest('hex');
+  const gens = ['g1', 'g2', 'g3', 'g4', 'g5', 'g6', 'g7', 'g8'];
+  const slotSource = (i: number) =>
+    i < 2 ? 'automatic' : { extensionId: `ext-${Math.floor((i - 2) / 2) + 1}` };
+  const intent = {
+    kind: 'photo-add',
+    recipeId,
+    photoId,
+    fileName,
+    mimeType: 'image/jpeg',
+    localContentHash: hash,
+    uploadContentHash: hash,
+    stagingKey: `pa-${photoId}`,
+    baseRev: 1,
+    markedAt: Date.now() - 5000,
+    attempts: gens.map((generation, i) => ({
+      generation,
+      publicId: `pub/${generation}`,
+      signedAt: Date.now() - (gens.length - i) * 1000,
+      outcome: 'uncertain',
+    })),
+    state: 'active',
+    revision: 3,
+    budget: {
+      budgetVersion: 1,
+      automaticGranted: 2,
+      extensions: [
+        { extensionId: 'ext-1', boundRevision: 0, mintedAt: Date.now() - 4000 },
+        { extensionId: 'ext-2', boundRevision: 1, mintedAt: Date.now() - 3000 },
+        { extensionId: 'ext-3', boundRevision: 2, mintedAt: Date.now() - 2000 },
+      ],
+      slots: gens.map((generation, i) => ({
+        seq: i + 1,
+        reservedAt: Date.now() - 4500 + i,
+        source: slotSource(i),
+        outcome: 'bound',
+        generation,
+      })),
+    },
+  };
+  file.pendingIntents = [...(file.pendingIntents ?? []), intent];
+  storage.map.set(key, JSON.stringify(file));
+}
+
+/** Drive a real add op into recovery-pending: sign held mid-flight at
+ *  process death. Returns the respawned harness with the op parked. */
+async function seedFreshRecoveryOp(h: Harness, photoId: string, fileName: string) {
+  await act(async () => {
+    await (h.store as never as { hydrate(): Promise<unknown> }).hydrate();
+  });
+  mockCopiedFiles.set(fileName, new Uint8Array(Buffer.from(`bytes-${photoId}`, 'utf8')));
+  h.harness.gates.holdSign = true;
+  const p = h.store.addSyncedPhoto({ recipeId: h.recipeId, photoId, fileName });
+  p.catch(() => undefined);
+  await waitFor(() => expect(h.harness.calls.sign.length).toBe(1), { timeout: 3000 });
+  const reborn = respawnStore(h);
+  await act(async () => {
+    await (reborn.store as never as { hydrate(): Promise<unknown> }).hydrate();
+  });
+  await waitFor(
+    () =>
+      expect(reborn.store.pendingPhotoOps().find((x) => x.photoId === photoId)?.state).toBe(
+        'recovery-pending',
+      ),
+    { timeout: 3000 },
+  );
+  return reborn;
+}
+
+describe('Audit — resume banner visibility at the sign cap', () => {
+  it('capped-only recovery-pending: banner copy honest, NO inert resume action', async () => {
+    const h = await setupHarness({ photos: 1 });
+    // Park one fresh op first so the durable file exists, then replace
+    // the batch with the crafted capped intent only.
+    const reborn = await seedFreshRecoveryOp(h, 'photo-temp', 'temp.jpg');
+    const key = `@recipe-manager/recipes/${OWNER.userId}/v1`;
+    const file = JSON.parse(h.storage.map.get(key)!) as {
+      pendingIntents: Record<string, unknown>[];
+    };
+    file.pendingIntents = file.pendingIntents.filter((x) => x.photoId !== 'photo-temp');
+    h.storage.map.set(key, JSON.stringify(file));
+    const cappedBytes = new Uint8Array(Buffer.from('bytes-capped', 'utf8'));
+    mockCopiedFiles.set('capped.jpg', cappedBytes);
+    injectCraftedCappedIntent(h.storage, h.recipeId, 'photo-capped', 'capped.jpg', cappedBytes);
+
+    // Respawn over the crafted batch: the capped op parks at cap.
+    const reborn2 = respawnStore(h);
+    mockRouteParams = { id: h.recipeId };
+    const r = await render(
+      <Tree store={reborn2.store} backend={h.backend} storage={h.storage}>
+        <RecipeFormScreen />
+      </Tree>,
+    );
+    await waitFor(() => screen.getByTestId('synced-photo-strip'), { timeout: 9000 });
+    await waitFor(
+      () =>
+        expect(
+          reborn2.store.pendingPhotoOps().find((x) => x.photoId === 'photo-capped')?.state,
+        ).toBe('recovery-pending'),
+      { timeout: 4000 },
+    );
+    expect(
+      reborn2.store.pendingPhotoOps().find((x) => x.photoId === 'photo-capped')?.retryOfferable,
+    ).toBe(false);
+
+    // The banner surfaces (the op IS recovery-pending) — but the resume
+    // action must NOT render: every op in the batch is capped, so the
+    // button would be inert.
+    await waitFor(() => screen.getByTestId('photo-recovery-banner'), { timeout: 4000 });
+    expect(screen.queryByTestId('photo-recovery-resume')).toBeNull();
+    r.unmount();
+    void reborn;
+  });
+
+  it('mixed capped + eligible: resume renders and re-arms ONLY the eligible op', async () => {
+    const h = await setupHarness({ photos: 1 });
+    const reborn = await seedFreshRecoveryOp(h, 'photo-fresh', 'fresh.jpg');
+    const cappedBytes = new Uint8Array(Buffer.from('bytes-capped', 'utf8'));
+    mockCopiedFiles.set('capped.jpg', cappedBytes);
+    injectCraftedCappedIntent(h.storage, h.recipeId, 'photo-capped', 'capped.jpg', cappedBytes);
+
+    // Respawn over BOTH ops: fresh (eligible) + capped (at cap).
+    const reborn2 = respawnStore(h);
+    mockRouteParams = { id: h.recipeId };
+    const r = await render(
+      <Tree store={reborn2.store} backend={h.backend} storage={h.storage}>
+        <RecipeFormScreen />
+      </Tree>,
+    );
+    await waitFor(() => screen.getByTestId('synced-photo-strip'), { timeout: 9000 });
+    await waitFor(
+      () =>
+        expect(
+          reborn2.store.pendingPhotoOps().filter((x) => x.state === 'recovery-pending').length,
+        ).toBe(2),
+      { timeout: 4000 },
+    );
+
+    // The resume action DOES render (the fresh op is eligible).
+    await waitFor(() => screen.getByTestId('photo-recovery-resume'), { timeout: 4000 });
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('photo-recovery-resume'));
+    });
+
+    // ONLY the eligible op re-arms: sign traffic targets photo-fresh.
+    await waitFor(
+      () => expect(reborn2.harness.calls.sign.some((c) => c.photoId === 'photo-fresh')).toBe(true),
+      { timeout: 4000 },
+    );
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 200));
+    });
+    // The capped op NEVER re-arms: zero sign traffic for it, still parked.
+    expect(reborn2.harness.calls.sign.some((c) => c.photoId === 'photo-capped')).toBe(false);
+    expect(reborn2.store.pendingPhotoOps().find((x) => x.photoId === 'photo-capped')?.state).toBe(
+      'recovery-pending',
+    );
+    r.unmount();
+    void reborn;
+  });
+});

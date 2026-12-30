@@ -248,6 +248,8 @@ export const en = {
   'recipeEditor.photoRecovery': 'These photos were left pending when the app closed.',
   'recipeEditor.photoRecoveryResume': 'Resume',
   'recipeEditor.photoRecoveryHint': 'Resuming continues all pending photo uploads.',
+  'recipeEditor.photoRecoveryCappedHint':
+    'These uploads already used all available attempts. Discard them to keep editing; the original files stay on this device.',
   // D3 — remote deletion never touches the device copy.
   'recipeEditor.photoRemoveConfirmTitle': 'Remove photo?',
   'recipeEditor.photoRemoveConfirmBody':

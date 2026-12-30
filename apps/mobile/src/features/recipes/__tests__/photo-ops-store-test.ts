@@ -2162,3 +2162,299 @@ describe('T-migration small-H — automatic remainder survives migration', () =>
     void harness2;
   });
 });
+
+// ── Audit P2 — fail-closed budget accounting coherence ─────────────
+// A crafted intent whose budget SHAPE is valid but whose accounting is
+// incoherent (e.g. 8 attempts with empty slots) must corrupt the file:
+// traffic blocked, history and files conserved. Legitimate sign-lost
+// slots must NEVER be invalidated by these rules.
+
+interface CraftedSlot {
+  seq: number;
+  source: 'automatic' | 'migrated-excess' | { extensionId: string };
+  outcome: 'reserved' | 'released' | 'sign-lost' | 'bound';
+  generation?: string;
+}
+
+function seedCraftedIntent(
+  storage: ReturnType<typeof memoryStorage>,
+  input: {
+    recipeId: string;
+    photoId: string;
+    fileName: string;
+    bytes: Uint8Array;
+    baseRev: number;
+    generations: string[];
+    slots: CraftedSlot[];
+    extensions: { extensionId: string; boundRevision: number }[];
+    revision: number | null;
+    automaticGranted?: number;
+  },
+): void {
+  const key = `@recipe-manager/recipes/${OWNER.userId}/v1`;
+  const file = JSON.parse(storage.map.get(key)!) as {
+    pendingIntents?: Record<string, unknown>[];
+  };
+  const hash = sha256Hex(input.bytes);
+  const intent: Record<string, unknown> = {
+    kind: 'photo-add',
+    recipeId: input.recipeId,
+    photoId: input.photoId,
+    fileName: input.fileName,
+    mimeType: 'image/jpeg',
+    localContentHash: hash,
+    uploadContentHash: hash,
+    stagingKey: `pa-${input.photoId}`,
+    baseRev: input.baseRev,
+    markedAt: Date.now(),
+    attempts: input.generations.map((generation, i) => ({
+      generation,
+      publicId: `pub/${generation}`,
+      signedAt: Date.now() - (input.generations.length - i) * 1000,
+      outcome: 'uncertain',
+    })),
+    state: 'active',
+    budget: {
+      budgetVersion: 1,
+      automaticGranted: input.automaticGranted ?? 2,
+      extensions: input.extensions.map((e) => ({
+        extensionId: e.extensionId,
+        boundRevision: e.boundRevision,
+        mintedAt: Date.now() - 500,
+      })),
+      slots: input.slots.map((s) => ({
+        seq: s.seq,
+        reservedAt: Date.now() - 400,
+        source: s.source,
+        outcome: s.outcome,
+        ...(s.generation != null ? { generation: s.generation } : {}),
+      })),
+    },
+  };
+  if (input.revision != null) intent.revision = input.revision;
+  file.pendingIntents = [...(file.pendingIntents ?? []), intent];
+  storage.map.set(key, JSON.stringify(file));
+}
+
+const boundSlot = (
+  seq: number,
+  generation: string,
+  source: CraftedSlot['source'] = 'automatic',
+): CraftedSlot => ({
+  seq,
+  source,
+  outcome: 'bound',
+  generation,
+});
+
+describe('Audit — budget accounting coherence fails closed', () => {
+  const baseInput = (recipeId: string) => ({
+    recipeId,
+    photoId: 'photo-crafted',
+    fileName: 'crafted.jpg',
+    bytes: bytesOf('crafted-bytes'),
+    baseRev: 1,
+  });
+
+  async function hydrateFresh(
+    storage: ReturnType<typeof memoryStorage>,
+    backend: FakeRecipesBackend,
+    ms: MemoryStaging,
+    seam: ReturnType<typeof ownerSeam>,
+  ) {
+    const harness = makeLegs(backend, ms);
+    const store = createRemoteRecipeStore({
+      api: backend.asApi(),
+      authedRequest: seam.authedRequest,
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+      client: {} as never,
+      photoLegs: harness.legs,
+      photoStaging: ms.staging,
+      uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
+    });
+    const result = await store.hydrate();
+    return { store, harness, result };
+  }
+
+  it('VALID CONTROL — coherent sign-lost slots hydrate normally', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    // 1 attempt bound + 1 legitimate sign-lost slot (no generation —
+    // the response was lost before the generation was ever known).
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['gen-a'],
+      slots: [boundSlot(1, 'gen-a'), { seq: 2, source: 'automatic', outcome: 'sign-lost' }],
+      extensions: [],
+      revision: 0,
+    });
+    const { result, store } = await hydrateFresh(storage, backend, ms, seam);
+    expect(result.status).not.toBe('corrupt');
+    expect(store.pendingPhotoOps().some((x) => x.photoId === 'photo-crafted')).toBe(true);
+  });
+
+  it('VALID CONTROL — coherent capped intent (8/8) hydrates and stays parked', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['g1', 'g2', 'g3', 'g4', 'g5', 'g6', 'g7', 'g8'],
+      slots: [
+        boundSlot(1, 'g1'),
+        boundSlot(2, 'g2'),
+        boundSlot(3, 'g3', { extensionId: 'e1' }),
+        boundSlot(4, 'g4', { extensionId: 'e1' }),
+        boundSlot(5, 'g5', { extensionId: 'e2' }),
+        boundSlot(6, 'g6', { extensionId: 'e2' }),
+        boundSlot(7, 'g7', { extensionId: 'e3' }),
+        boundSlot(8, 'g8', { extensionId: 'e3' }),
+      ],
+      extensions: [
+        { extensionId: 'e1', boundRevision: 0 },
+        { extensionId: 'e2', boundRevision: 1 },
+        { extensionId: 'e3', boundRevision: 2 },
+      ],
+      revision: 3,
+    });
+    const { result, store, harness } = await hydrateFresh(storage, backend, ms, seam);
+    expect(result.status).not.toBe('corrupt');
+    const op = store.pendingPhotoOps().find((x) => x.photoId === 'photo-crafted');
+    expect(op?.state).toBe('recovery-pending');
+    expect(op?.retryOfferable).toBe(false);
+    expect(op?.signsCommitted).toBe(8);
+    expect(harness.calls.sign).toHaveLength(0);
+  });
+
+  it('CORRUPT — the audit case: 8 attempts with EMPTY slots launders fresh budget', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['g1', 'g2', 'g3', 'g4', 'g5', 'g6', 'g7', 'g8'],
+      slots: [], // ← shape-valid, accounting-incoherent
+      extensions: [],
+      revision: 0,
+    });
+    const rawBefore = storage.map.get(`@recipe-manager/recipes/${OWNER.userId}/v1`)!;
+    const { result, store, harness } = await hydrateFresh(storage, backend, ms, seam);
+    expect(result.status).toBe('corrupt');
+    // Traffic blocked: no ops surfaced, zero sign traffic.
+    expect(store.pendingPhotoOps().some((x) => x.photoId === 'photo-crafted')).toBe(false);
+    expect(harness.calls.sign).toHaveLength(0);
+    // History and files conserved: the durable file is byte-identical.
+    expect(storage.map.get(`@recipe-manager/recipes/${OWNER.userId}/v1`)).toBe(rawBefore);
+    expect(ms.originals.has('crafted.jpg')).toBe(true);
+  });
+
+  it('CORRUPT — attempt/slot generation mismatch', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['gen-a'],
+      slots: [boundSlot(1, 'gen-DIFFERENT')],
+      extensions: [],
+      revision: 0,
+    });
+    expect((await hydrateFresh(storage, backend, ms, seam)).result.status).toBe('corrupt');
+  });
+
+  it('CORRUPT — duplicate boundRevision across extensions (double-grant laundering)', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['g1', 'g2', 'g3', 'g4'],
+      slots: [
+        boundSlot(1, 'g1'),
+        boundSlot(2, 'g2'),
+        boundSlot(3, 'g3', { extensionId: 'e1' }),
+        boundSlot(4, 'g4', { extensionId: 'e2' }),
+      ],
+      extensions: [
+        { extensionId: 'e1', boundRevision: 0 },
+        { extensionId: 'e2', boundRevision: 0 }, // ← same revision twice
+      ],
+      revision: 1,
+    });
+    expect((await hydrateFresh(storage, backend, ms, seam)).result.status).toBe('corrupt');
+  });
+
+  it('CORRUPT — three slots consume a single two-unit extension', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['g1', 'g2', 'g3', 'g4', 'g5'],
+      slots: [
+        boundSlot(1, 'g1'),
+        boundSlot(2, 'g2'),
+        boundSlot(3, 'g3', { extensionId: 'e1' }),
+        boundSlot(4, 'g4', { extensionId: 'e1' }),
+        boundSlot(5, 'g5', { extensionId: 'e1' }), // ← third unit
+      ],
+      extensions: [{ extensionId: 'e1', boundRevision: 0 }],
+      revision: 1,
+    });
+    expect((await hydrateFresh(storage, backend, ms, seam)).result.status).toBe('corrupt');
+  });
+
+  it('CORRUPT — automatic slots beyond automaticGranted', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['g1', 'g2', 'g3'],
+      slots: [boundSlot(1, 'g1'), boundSlot(2, 'g2'), boundSlot(3, 'g3')],
+      extensions: [],
+      revision: 0,
+    });
+    expect((await hydrateFresh(storage, backend, ms, seam)).result.status).toBe('corrupt');
+  });
+
+  it('CORRUPT — sign-lost slot carrying a generation', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: [],
+      slots: [{ seq: 1, source: 'automatic', outcome: 'sign-lost', generation: 'ghost' }],
+      extensions: [],
+      revision: 0,
+    });
+    expect((await hydrateFresh(storage, backend, ms, seam)).result.status).toBe('corrupt');
+  });
+
+  it('CORRUPT — budget present but revision absent', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['g1'],
+      slots: [boundSlot(1, 'g1')],
+      extensions: [],
+      revision: null, // ← budget without revision
+    });
+    expect((await hydrateFresh(storage, backend, ms, seam)).result.status).toBe('corrupt');
+  });
+
+  it('CORRUPT — slot referencing a non-minted extension', async () => {
+    const { storage, backend, ms, seam, recipeId } = await setupStore();
+    seedOriginal(ms, 'crafted.jpg', bytesOf('crafted-bytes'));
+    seedCraftedIntent(storage, {
+      ...baseInput(recipeId),
+      generations: ['g1', 'g2', 'g3'],
+      slots: [
+        boundSlot(1, 'g1'),
+        boundSlot(2, 'g2'),
+        boundSlot(3, 'g3', { extensionId: 'never-minted' }),
+      ],
+      extensions: [],
+      revision: 0,
+    });
+    expect((await hydrateFresh(storage, backend, ms, seam)).result.status).toBe('corrupt');
+  });
+});
