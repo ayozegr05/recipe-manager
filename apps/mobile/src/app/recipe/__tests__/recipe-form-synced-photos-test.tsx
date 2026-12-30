@@ -652,7 +652,11 @@ describe('E4F.32 — photo limit counts in-flight ops', () => {
     // The op is in flight (upload held) — it still occupies a slot.
     await waitFor(() => screen.getByTestId(/synced-photo-strip-op-/), { timeout: 3000 });
     await waitFor(() => screen.getByTestId('synced-photo-strip-slot-disabled'), { timeout: 3000 });
-    screen.getByTestId('synced-photo-strip-limit-hint');
+    // The copy states the limit fact only — correct with ops in flight.
+    const inflightCopy = screen.getByTestId('synced-photo-strip-limit-hint').props.children;
+    expect([en['recipeEditor.photoLimitHint'], es['recipeEditor.photoLimitHint']]).toContain(
+      inflightCopy,
+    );
     expect(screen.getByTestId('synced-photo-strip-count')).toHaveTextContent('3/3');
 
     // Zero empty add slots remain — the affordance is disabled only.
@@ -664,6 +668,24 @@ describe('E4F.32 — photo limit counts in-flight ops', () => {
     h.harness.heldUploadReleasers.forEach((fn) => fn());
     await waitFor(() => screen.getByTestId('synced-photo-strip-item-2'), { timeout: 3000 });
     expect(screen.getByTestId('synced-photo-strip-count')).toHaveTextContent('3/3');
+  });
+});
+
+// ── E4F.32b — capacity copy correct with confirmed-only photos ──
+describe('E4F.32b — limit copy at 3 confirmed photos', () => {
+  it('shows the exact limit copy and disables adding when capacity is reached by confirmed photos alone', async () => {
+    const h = await setupHarness({ photos: 3 });
+    await renderEditor(h);
+
+    // Capacity reached with zero operations pending — the copy must
+    // still be correct (it states the limit fact, nothing about
+    // photos being processed).
+    await waitFor(() => screen.getByTestId('synced-photo-strip-limit-hint'), { timeout: 3000 });
+    const copy = screen.getByTestId('synced-photo-strip-limit-hint').props.children;
+    expect([en['recipeEditor.photoLimitHint'], es['recipeEditor.photoLimitHint']]).toContain(copy);
+    expect(screen.getByTestId('synced-photo-strip-count')).toHaveTextContent('3/3');
+    // Zero empty add slots remain at capacity.
+    expect(screen.queryByTestId('synced-photo-strip-slot-3')).toBeNull();
   });
 });
 

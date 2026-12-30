@@ -248,8 +248,7 @@ export const es: Messages = {
   'recipeEditor.photoRemoveConfirmBody':
     'La foto se elimina de la receta sincronizada en el servidor. La copia guardada en este dispositivo se conserva.',
   'recipeEditor.photoRemoveConfirmAction': 'Eliminar',
-  'recipeEditor.photoLimitHint':
-    'Límite de fotos alcanzado — algunas fotos aún se están procesando.',
+  'recipeEditor.photoLimitHint': 'Has alcanzado el límite de 3 fotos.',
   'recipeEditor.echoConflict':
     'Esta receta se editó en otro lugar mientras la editabas. Tu texto se conserva — al guardar podrás conservarlo como copia.',
   'recipeEditor.photoLandedRemote':
