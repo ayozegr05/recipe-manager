@@ -229,6 +229,25 @@ async function readOwnerPhotoIntentFileNames(storage: {
         // persisted — only terminal removal from the file releases.
         fileNames.add(rec.fileName);
       }
+      if (rec.kind === 'create') {
+        // 4F.3 (E4F.50): frozen photo references of a live create intent
+        // bind their local files exactly like a photo-add does — reaper
+        // and deletion stay vetoed while the create survives, and the
+        // release happens only when the intent leaves the file (consumed
+        // by the transaction — which re-binds the same files under the
+        // minted photo-adds — or discarded explicitly).
+        if (rec.photoRefs != null) {
+          if (!Array.isArray(rec.photoRefs)) return { status: 'unresolvable' };
+          for (const ref of rec.photoRefs) {
+            if (typeof ref !== 'object' || ref === null) return { status: 'unresolvable' };
+            const fileName = (ref as Record<string, unknown>).fileName;
+            if (typeof fileName !== 'string' || fileName.length === 0) {
+              return { status: 'unresolvable' };
+            }
+            fileNames.add(fileName);
+          }
+        }
+      }
     }
   }
   return { status: 'ready', fileNames };

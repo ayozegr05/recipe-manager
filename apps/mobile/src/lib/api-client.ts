@@ -150,102 +150,114 @@ export interface ApiClientConfig {
 
 export interface ApiClient {
   send<T = unknown>(req: SendRequest<T>): Promise<T>;
+  /**
+   * Same exchange with the HTTP status exposed. Evidence-grade callers
+   * (the CREATE direct-evidence gate) must distinguish a fresh execution
+   * (201) from a dedup replay (200 + meta.replayed) — a bare 2xx body
+   * cannot tell them apart. Optional so structural test doubles keep
+   * compiling; its absence means the status is UNKNOWN, which evidence
+   * gates treat as no evidence (fail-closed).
+   */
+  sendWithStatus?<T = unknown>(req: SendRequest<T>): Promise<{ status: number; data: T }>;
 }
 
 export function createApiClient(config: ApiClientConfig): ApiClient {
   const transport = config.transport ?? expoTransport;
 
-  return {
-    async send<T>(req: SendRequest<T>): Promise<T> {
-      const gate = assertCredentialBase(config.baseUrl, { dev: config.dev });
-      if (!gate.ok) throw new ApiConfigError(gate.reason);
-      if (!req.path.startsWith('/') || req.path.startsWith('//'))
-        throw new ApiConfigError('Invalid API path');
-      const url = `${gate.base}${req.path}`;
-      // exact-origin confinement: the final URL may never leave the configured origin
-      if (new URL(url).origin !== gate.origin) throw new ApiConfigError('Request origin mismatch');
+  const sendWithStatus = async <T>(req: SendRequest<T>): Promise<{ status: number; data: T }> => {
+    const gate = assertCredentialBase(config.baseUrl, { dev: config.dev });
+    if (!gate.ok) throw new ApiConfigError(gate.reason);
+    if (!req.path.startsWith('/') || req.path.startsWith('//'))
+      throw new ApiConfigError('Invalid API path');
+    const url = `${gate.base}${req.path}`;
+    // exact-origin confinement: the final URL may never leave the configured origin
+    if (new URL(url).origin !== gate.origin) throw new ApiConfigError('Request origin mismatch');
 
-      if (req.signal?.aborted) throw abortError();
-      const deadlineMs = req.deadlineMs ?? DEFAULT_DEADLINE_MS;
-      const controller = new AbortController();
-      const onExternalAbort = () => controller.abort();
-      req.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (req.signal?.aborted) throw abortError();
+    const deadlineMs = req.deadlineMs ?? DEFAULT_DEADLINE_MS;
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    req.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timedOut = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          controller.abort();
-          reject(new ApiTimeoutError(deadlineMs));
-        }, deadlineMs);
-      });
-      timedOut.catch(() => {}); // never an unhandled rejection when the request settles first
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new ApiTimeoutError(deadlineMs));
+      }, deadlineMs);
+    });
+    timedOut.catch(() => {}); // never an unhandled rejection when the request settles first
 
-      const headers: Record<string, string> = { Accept: 'application/json' };
-      if (req.body !== undefined) headers['Content-Type'] = 'application/json';
-      if (req.bearer) headers.Authorization = `Bearer ${req.bearer}`;
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (req.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (req.bearer) headers.Authorization = `Bearer ${req.bearer}`;
 
-      try {
-        const exchange = async () => {
-          let res: TransportResponse;
-          try {
-            res = await transport(url, {
-              method: req.method,
-              headers,
-              body: req.body === undefined ? undefined : JSON.stringify(req.body),
-              redirect: 'error',
-              signal: controller.signal,
-            });
-          } catch (err) {
-            if (req.signal?.aborted) throw abortError();
-            throw err instanceof ApiTimeoutError ? err : new ApiNetworkError();
-          }
-          let text: string;
-          try {
-            text = await res.text();
-          } catch {
-            if (req.signal?.aborted) throw abortError();
-            throw new ApiNetworkError();
-          }
-          return { res, text };
-        };
-        const { res, text } = await Promise.race([exchange(), timedOut]);
-
-        if (res.status >= 200 && res.status < 300) {
-          if (!req.schema) return undefined as T;
-          let json: unknown;
-          try {
-            json = JSON.parse(text);
-          } catch {
-            throw new ApiError(res.status, 'INVALID_RESPONSE');
-          }
-          const parsed = req.schema.safeParse(json);
-          if (!parsed.success) throw new ApiError(res.status, 'INVALID_RESPONSE');
-          return parsed.data;
-        }
-
-        let code = 'UNPARSEABLE_ERROR';
-        let details: Record<string, unknown> | undefined;
+    try {
+      const exchange = async () => {
+        let res: TransportResponse;
         try {
-          const env = strictEnvelope(JSON.parse(text));
-          if (env) {
-            code = env.code;
-            details = env.details;
-          }
-        } catch {
-          /* keep UNPARSEABLE_ERROR */
+          res = await transport(url, {
+            method: req.method,
+            headers,
+            body: req.body === undefined ? undefined : JSON.stringify(req.body),
+            redirect: 'error',
+            signal: controller.signal,
+          });
+        } catch (err) {
+          if (req.signal?.aborted) throw abortError();
+          throw err instanceof ApiTimeoutError ? err : new ApiNetworkError();
         }
-        const retryAfter = Number(res.headers.get('retry-after'));
-        throw new ApiError(
-          res.status,
-          code,
-          Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined,
-          details,
-        );
-      } finally {
-        clearTimeout(timer);
-        req.signal?.removeEventListener('abort', onExternalAbort);
+        let text: string;
+        try {
+          text = await res.text();
+        } catch {
+          if (req.signal?.aborted) throw abortError();
+          throw new ApiNetworkError();
+        }
+        return { res, text };
+      };
+      const { res, text } = await Promise.race([exchange(), timedOut]);
+
+      if (res.status >= 200 && res.status < 300) {
+        if (!req.schema) return { status: res.status, data: undefined as T };
+        let json: unknown;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          throw new ApiError(res.status, 'INVALID_RESPONSE');
+        }
+        const parsed = req.schema.safeParse(json);
+        if (!parsed.success) throw new ApiError(res.status, 'INVALID_RESPONSE');
+        return { status: res.status, data: parsed.data };
       }
-    },
+
+      let code = 'UNPARSEABLE_ERROR';
+      let details: Record<string, unknown> | undefined;
+      try {
+        const env = strictEnvelope(JSON.parse(text));
+        if (env) {
+          code = env.code;
+          details = env.details;
+        }
+      } catch {
+        /* keep UNPARSEABLE_ERROR */
+      }
+      const retryAfter = Number(res.headers.get('retry-after'));
+      throw new ApiError(
+        res.status,
+        code,
+        Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined,
+        details,
+      );
+    } finally {
+      clearTimeout(timer);
+      req.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  return {
+    send: async <T>(req: SendRequest<T>): Promise<T> => (await sendWithStatus<T>(req)).data,
+    sendWithStatus,
   };
 }
 

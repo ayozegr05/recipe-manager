@@ -61,12 +61,19 @@ export interface RecipesApi {
     since: number,
     o?: { limit?: number } & CallOptions,
   ): Promise<RecipeChangesResponse>;
-  /** clientId-idempotent create — `{replayed:true}` on same-intent replay. */
+  /**
+   * clientId-idempotent create — `{replayed:true}` on same-intent replay.
+   * `status` is the HTTP status of the exchange when the underlying
+   * client exposes it (production always does): the direct-evidence
+   * contract is exactly `201` (fresh execution) or `200` +
+   * `meta.replayed:true` (dedup replay). Absent in structural test
+   * doubles that predate it — evidence gates treat absence as unknown.
+   */
   create(
     bearer: string,
     body: CreateRecipeRequest,
     o?: CallOptions,
-  ): Promise<{ recipe: Recipe; replayed: boolean }>;
+  ): Promise<{ recipe: Recipe; replayed: boolean; status?: number }>;
   /** Single-record probe — the bounded reconcile read for uncertain writes. */
   get(bearer: string, id: string, o?: CallOptions): Promise<{ recipe: Recipe }>;
   /** Fenced update — `baseRev` required; 409 carries the current record in error.details. */
@@ -112,16 +119,22 @@ export function createRecipesApi(client: ApiClient = getDefaultApiClient()): Rec
         signal: o?.signal,
         deadlineMs: o?.deadlineMs,
       }),
-    create: (bearer, body, o) =>
-      send({
-        method: 'POST',
+    create: async (bearer, body, o) => {
+      const req = {
+        method: 'POST' as const,
         path: '/recipes',
         bearer,
         body,
         schema: recipeEnvelopeSchema,
         signal: o?.signal,
         deadlineMs: o?.deadlineMs,
-      }),
+      };
+      if (client.sendWithStatus) {
+        const { status, data } = await client.sendWithStatus(req);
+        return { ...data, status };
+      }
+      return send(req);
+    },
     get: (bearer, id, o) =>
       send({
         method: 'GET',

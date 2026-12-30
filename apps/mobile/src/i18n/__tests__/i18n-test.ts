@@ -218,6 +218,24 @@ describe('migration abort copy truthfulness (4D.7 fix 3-C)', () => {
     }
   });
 
+  it('recipeEditor.photoLimitHint states exactly the limit of 3 — never claims photos are processing', () => {
+    // P3 final-copy correction: the previous copy asserted that photos
+    // were still being processed even when all three were confirmed.
+    expect(en['recipeEditor.photoLimitHint' as keyof typeof en]).toBe(
+      'You have reached the limit of 3 photos.',
+    );
+    expect(es['recipeEditor.photoLimitHint' as keyof typeof es]).toBe(
+      'Has alcanzado el límite de 3 fotos.',
+    );
+    for (const catalog of [en, es]) {
+      const text = String(
+        (catalog as unknown as Record<string, string>)['recipeEditor.photoLimitHint'] ?? '',
+      ).toLowerCase();
+      expect(text).not.toMatch(/process|procesando|being uploaded|subiendo/);
+      expect(text).toContain('3');
+    }
+  });
+
   it('abortedBody does not promise that a new run is always available', () => {
     for (const catalog of [en, es]) {
       const body = String(

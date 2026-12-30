@@ -256,7 +256,7 @@ export const en = {
     'The photo is removed from the synced recipe on the server. Any copy stored on this device is kept.',
   'recipeEditor.photoRemoveConfirmAction': 'Remove',
   // D5 — capacity counts confirmed + in-flight + uncertain.
-  'recipeEditor.photoLimitHint': 'Photo limit reached — some photos are still being processed.',
+  'recipeEditor.photoLimitHint': 'You have reached the limit of 3 photos.',
   // P1.3 — external text edit detected in an echo: rebase vetoed.
   'recipeEditor.echoConflict':
     'This recipe was edited elsewhere while you were editing. Your text is preserved — saving now will offer to keep it as a copy.',
@@ -567,6 +567,9 @@ export const en = {
   'migration.pendingCreates.conflicted':
     'A recipe with this content already exists in your account.',
   'migration.pendingCreates.corrupt': 'The saved data could not be verified — it will not be sent.',
+  'migration.pendingCreates.unresolvedAttribution':
+    'A recipe with this identity exists on the server, but it cannot be confirmed as yours — its photos will not upload until confirmation resolves. Retry the confirmation or discard the local copy.',
+  'migration.pendingCreates.retryConfirm': 'Retry confirmation',
   'migration.pendingCreates.discard': 'Discard',
   'migration.pendingCreates.discardConfirm.title': 'Discard this pending recipe?',
   'migration.pendingCreates.discardConfirm.body':

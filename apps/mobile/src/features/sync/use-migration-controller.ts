@@ -95,6 +95,12 @@ export interface MigrationSurface {
   finishWithoutPhotos(entrySeq: number): Promise<void>;
   reEnablePrompt(): Promise<void>;
   discardPendingCreate(clientId: string): Promise<void>;
+  /**
+   * 4F.3 — explicit attribution retry of a frozen create (§3.3.2): the
+   * ONLY resolution path for `unresolved-attribution`; re-dispatches the
+   * frozen create verbatim. Never a manual association.
+   */
+  retryPendingCreate(clientId: string): Promise<void>;
   /** Test/refresh seam — re-reads the in-memory surfaces now. */
   refresh(): void;
 }
@@ -120,6 +126,7 @@ const IDLE_SURFACE: MigrationSurface = {
   finishWithoutPhotos: async () => {},
   reEnablePrompt: async () => {},
   discardPendingCreate: async () => {},
+  retryPendingCreate: async () => {},
   refresh: () => {},
 };
 
@@ -464,6 +471,11 @@ export function useMigrationController(deps: MigrationControllerDeps): Migration
         runAct(async () => {
           if (!hasRemoteSurface(store)) throw new Error('remote store unavailable');
           await store.discardPendingCreate(clientId);
+        }),
+      retryPendingCreate: (clientId: string) =>
+        runAct(async () => {
+          if (!hasRemoteSurface(store)) throw new Error('remote store unavailable');
+          await store.retryPendingCreate(clientId);
         }),
       refresh,
     };

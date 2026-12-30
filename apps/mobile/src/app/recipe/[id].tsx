@@ -1,6 +1,6 @@
 import { useLocalSearchParams, Stack, router } from 'expo-router';
 import { StyleSheet, View, type HostInstance } from 'react-native';
-import { useRef, useState, type ComponentType } from 'react';
+import { useMemo, useRef, useState, type ComponentType } from 'react';
 import type { SvgProps } from 'react-native-svg';
 import { EllipsisVertical, Heart } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
@@ -17,6 +17,7 @@ import { radii, spacing } from '@/design-system/tokens';
 import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { isOwnedRecipe, isSyncedRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
+import { detailPhotoSources } from '@/features/recipes/lib/detail-photo-sources';
 import { RecipeDetailView } from '@/features/recipes/components/RecipeDetailView';
 import {
   ConfirmDeleteRecipeDialog,
@@ -53,8 +54,16 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
   const { t } = useI18n();
   const { colors } = useTheme();
   const { isFavorite, toggleFavorite } = useFavorites();
-  const { removeLocalRecipe, hasPendingWrite, retryPendingWrite, discardPendingWrite } =
+  const { removeLocalRecipe, hasPendingWrite, retryPendingWrite, discardPendingWrite, photoOps } =
     useRecipes();
+  // 4F.3 (E4F.46): the create echo applies with zero remote photos while
+  // the derived photo-adds are still in flight — local copies render as
+  // thumbs in their final positions until registration (see the pure
+  // merge helper for the exact rules).
+  const mergedPhotoSources = useMemo(
+    () => detailPhotoSources(recipe, photoOps),
+    [recipe, photoOps],
+  );
   const favorite = isFavorite(recipe.id);
   const editable = isOwnedRecipe(recipe);
   // A record flagged pendingSync is write-blocked until the unconfirmed
@@ -252,7 +261,7 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
           )}
         </View>
       ) : null}
-      <RecipeDetailView recipe={recipe} locale={locale} />
+      <RecipeDetailView recipe={recipe} locale={locale} photoSources={mergedPhotoSources} />
       {editable ? (
         <>
           <RecipeDetailMenu
