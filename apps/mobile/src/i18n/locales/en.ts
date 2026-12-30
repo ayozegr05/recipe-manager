@@ -567,6 +567,9 @@ export const en = {
   'migration.pendingCreates.conflicted':
     'A recipe with this content already exists in your account.',
   'migration.pendingCreates.corrupt': 'The saved data could not be verified — it will not be sent.',
+  'migration.pendingCreates.unresolvedAttribution':
+    'A recipe with this identity exists on the server, but it cannot be confirmed as yours — its photos will not upload until confirmation resolves. Retry the confirmation or discard the local copy.',
+  'migration.pendingCreates.retryConfirm': 'Retry confirmation',
   'migration.pendingCreates.discard': 'Discard',
   'migration.pendingCreates.discardConfirm.title': 'Discard this pending recipe?',
   'migration.pendingCreates.discardConfirm.body':

@@ -566,6 +566,9 @@ export const es: Messages = {
   'migration.pendingCreates.conflicted': 'Ya existe una receta con este contenido en tu cuenta.',
   'migration.pendingCreates.corrupt':
     'Los datos guardados no pudieron verificarse — no se enviarán.',
+  'migration.pendingCreates.unresolvedAttribution':
+    'Existe una receta con esta identidad en el servidor, pero no puede confirmarse como tuya — sus fotos no se subirán hasta que la confirmación se resuelva. Reintenta la confirmación o descarta la copia local.',
+  'migration.pendingCreates.retryConfirm': 'Reintentar confirmación',
   'migration.pendingCreates.discard': 'Descartar',
   'migration.pendingCreates.discardConfirm.title': '¿Descartar esta receta pendiente?',
   'migration.pendingCreates.discardConfirm.body':

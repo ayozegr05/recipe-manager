@@ -43,6 +43,16 @@ function stateOf(create: PendingCreate): {
       label: 'migration.entry.held',
     };
   }
+  if (create.unresolvedAttribution) {
+    // 4F.3 (§3.3.2): existence observed, authorship unproven — the ONLY
+    // paths are explicit replay (retry confirmation) or local discard.
+    // Nothing here ever associates photos without direct evidence.
+    return {
+      key: 'migration.pendingCreates.unresolvedAttribution',
+      badgeVariant: 'neutral',
+      label: 'migration.entry.uncertain',
+    };
+  }
   return {
     key: 'migration.pendingCreates.uncertain',
     badgeVariant: 'neutral',
@@ -91,6 +101,24 @@ export function PendingCreatesBanner({ migration }: { migration: MigrationSurfac
                     </AppText>
                     <Badge label={t(state.label)} variant={state.badgeVariant} />
                   </View>
+                  {create.unresolvedAttribution ? (
+                    <View style={styles.rowAction}>
+                      <Button
+                        title={t('migration.pendingCreates.retryConfirm')}
+                        variant="secondary"
+                        disabled={migration.working}
+                        onPress={() => void migration.retryPendingCreate(create.clientId)}
+                        testID={`pending-create-retry-${create.clientId}`}
+                      />
+                      <Button
+                        title={t('migration.pendingCreates.discard')}
+                        variant="ghost"
+                        disabled={migration.working}
+                        onPress={() => confirmDiscard(create.clientId)}
+                        testID={`pending-create-discard-${create.clientId}`}
+                      />
+                    </View>
+                  ) : null}
                   {(create.conflicted || create.corrupt || create.held) && (
                     <View style={styles.rowAction}>
                       <Button
@@ -119,5 +147,5 @@ const styles = StyleSheet.create({
   rowText: { flex: 1, gap: spacing.xxs },
   rowHeader: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   rowTitle: { flex: 1 },
-  rowAction: { alignSelf: 'flex-start' },
+  rowAction: { alignSelf: 'flex-start', flexDirection: 'row', gap: spacing.sm },
 });

@@ -154,7 +154,14 @@ export type Settlement =
   | 'desired-state-satisfied'
   | 'not-landed-observed'
   | 'operation-unresolved'
-  | 'conflicted';
+  | 'conflicted'
+  /**
+   * 4F.3 (§3.3.2): a probe-hit observed a record under this clientId,
+   * but existence is never authorship — the create stays frozen until a
+   * verbatim replay returns direct execution evidence. No manual path
+   * exists. Only meaningful for creates carrying photoRefs.
+   */
+  | 'unresolved-attribution';
 
 const SETTLEMENTS = new Set<string>([
   'operation-confirmed',
@@ -162,6 +169,7 @@ const SETTLEMENTS = new Set<string>([
   'not-landed-observed',
   'operation-unresolved',
   'conflicted',
+  'unresolved-attribution',
 ]);
 const CLIENT_ID = /^(local|mr)-[A-Za-z0-9_-]{1,64}$/;
 const RUN_ID = /^mr-run-[A-Za-z0-9_-]{1,64}$/;
@@ -178,6 +186,20 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
  * NEVER auto-replayed by hydrate — only the engine may replay it, through
  * the dispatch-position `authorize` gate (§10 P1-03).
  */
+/**
+ * Frozen photo reference carried INSIDE a create intent (4F.3, design
+ * §3.3.1): travels only in the durable journal — NEVER in the wire
+ * body. The bytes are frozen in staging at `pa-<photoId>` before the
+ * intent is persisted, so the later photo-add intents born by the
+ * transaction have byte provenance from the moment of the create.
+ */
+interface CreatePhotoRef {
+  photoId: string;
+  fileName: string;
+  localContentHash: string;
+  uploadContentHash: string;
+}
+
 interface PendingCreateIntent {
   kind: 'create';
   clientId: string;
@@ -187,6 +209,8 @@ interface PendingCreateIntent {
   migration?: { runId: string; entrySeq: number };
   /** `conflicted` → consumed: surfaced via `pendingCreates`, never replayed. */
   settlement?: Settlement;
+  /** 4F.3 — frozen photos of the creation draft; absent for photoless creates. */
+  photoRefs?: CreatePhotoRef[];
 }
 
 /** A surfaced photo intent — what `pendingPhotoOps()` exposes (4F.2). */
@@ -224,6 +248,15 @@ export interface PendingCreate {
   conflicted: boolean;
   /** Frozen bytes fail their content hash — held for review, never dispatched. */
   corrupt: boolean;
+  /** 4F.3 — frozen photos carried by this create (0 for photoless creates). */
+  photoCount: number;
+  /**
+   * 4F.3 (§3.3.2): a probe-hit observed a record under this clientId but
+   * authorship is unproven — ONLY an explicit replay of the frozen create
+   * resolves attribution (retry) or the user discards locally. No manual
+   * association path exists.
+   */
+  unresolvedAttribution: boolean;
 }
 
 // ── Phase 4F.1 — durable photo intents (design 4F v4) ───────────────
@@ -367,6 +400,13 @@ export interface RemoteRecipeStore extends RecipeStore {
   replayMigrationCreate(clientId: string, binding: MigrationDispatchBinding): Promise<SyncedRecipe>;
   /** LOCAL drop of a create intent — cancels nothing server-side. */
   discardPendingCreate(clientId: string): Promise<void>;
+  /**
+   * 4F.3 — explicit attribution retry of a frozen create (§3.3.2): the
+   * ONLY resolution path for `unresolved-attribution`. Re-dispatches the
+   * frozen intent verbatim; recovery provenance (derived photo-adds born
+   * recovery-pending). Idempotent by server dedup.
+   */
+  retryPendingCreate(clientId: string): Promise<SyncedRecipe>;
   /** Last observed settlement for a server id (update/delete) or clientId (create). */
   settlementOf(key: string): Settlement | undefined;
 
@@ -484,8 +524,23 @@ function isValidBindingShape(m: unknown): m is { runId: string; entrySeq: number
   );
 }
 
-function isValidCreateIntent(p: Record<string, unknown>): boolean {
+function isValidCreatePhotoRef(r: unknown): boolean {
+  if (!isPlainObject(r)) return false;
+  const rec = r as Record<string, unknown>;
   return (
+    typeof rec.photoId === 'string' &&
+    SAFE_ID.test(rec.photoId) &&
+    typeof rec.fileName === 'string' &&
+    rec.fileName.length > 0 &&
+    typeof rec.localContentHash === 'string' &&
+    SHA256_HEX.test(rec.localContentHash) &&
+    typeof rec.uploadContentHash === 'string' &&
+    SHA256_HEX.test(rec.uploadContentHash)
+  );
+}
+
+function isValidCreateIntent(p: Record<string, unknown>): boolean {
+  if (!(
     p.kind === 'create' &&
     p.serverId == null &&
     typeof p.clientId === 'string' &&
@@ -497,7 +552,17 @@ function isValidCreateIntent(p: Record<string, unknown>): boolean {
     Number.isFinite(p.markedAt) &&
     (p.migration == null || isValidBindingShape(p.migration)) &&
     (p.settlement == null || SETTLEMENTS.has(p.settlement as string))
-  );
+  )) {
+    return false;
+  }
+  // 4F.3 — photoRefs coherence (fail-closed): when present they must be
+  // a bounded list of well-formed frozen references with unique
+  // photoIds — a crafted or torn journal can never launder traffic.
+  if (p.photoRefs == null) return true;
+  if (!Array.isArray(p.photoRefs) || p.photoRefs.length > MAX_RECIPE_PHOTOS) return false;
+  if (!p.photoRefs.every(isValidCreatePhotoRef)) return false;
+  const ids = p.photoRefs.map((r) => (r as { photoId: string }).photoId);
+  return new Set(ids).size === ids.length;
 }
 
 const PHOTO_OP_STATES = new Set<string>(['active', 'recovery-pending', 'held']);
@@ -1134,6 +1199,44 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
   };
 
   /**
+   * Local-file photos of a creation draft record (4F.3): `{photoId,
+   * fileName}` pairs with draft-stable identities (D2). Anything
+   * malformed fails the whole create closed — a partial photo set is
+   * never silently truncated.
+   */
+  const creationPhotoInputs = (
+    recipe: OwnedRecipe,
+  ): readonly { photoId: string; fileName: string }[] => {
+    const photos = (recipe as { photos?: unknown }).photos;
+    if (!Array.isArray(photos) || photos.length === 0) return [];
+    const out: { photoId: string; fileName: string }[] = [];
+    for (const p of photos) {
+      const rec = p as Record<string, unknown>;
+      if (
+        typeof rec !== 'object' ||
+        rec === null ||
+        typeof rec.id !== 'string' ||
+        !SAFE_ID.test(rec.id) ||
+        typeof rec.fileName !== 'string' ||
+        rec.fileName.length === 0
+      ) {
+        throw new RemoteRecipeStoreError(
+          'invalid',
+          'creation photos fail validation — stable id and fileName are required',
+        );
+      }
+      if (out.some((x) => x.photoId === rec.id)) {
+        throw new RemoteRecipeStoreError(
+          'invalid',
+          'duplicate photo identity in the creation draft',
+        );
+      }
+      out.push({ photoId: rec.id as string, fileName: rec.fileName as string });
+    }
+    return out;
+  };
+
+  /**
    * Settlement of pending update/delete intents resolved by PULLED state
    * (E4D.36/37): the pulled doc IS the fetched record — content is
    * compared against the intent before `desired-state-satisfied`; a feed
@@ -1532,6 +1635,15 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
   const dispatchCreate = async (
     entry: PendingCreateIntent,
     authorize?: (op: 'create') => boolean,
+    /**
+     * 4F.3 (§3.3.1, P2.3-v4): the durable context this dispatch belongs
+     * to — `'live'` only for the original creation flow's first send;
+     * every replay of the frozen create (hydrate, engine, explicit
+     * retry) is `'recovery'`. Recorded in the SAME atomic write as the
+     * transaction: it decides the birth state of the derived photo-add
+     * intents (active vs recovery-pending). Structural, never heuristic.
+     */
+    provenance: 'live' | 'recovery' = 'recovery',
   ): Promise<SyncedRecipe> => {
     // Integrity BEFORE any transport — this is the single dispatch path
     // (first send, 401-refresh retry, hydrate replay, engine replay), so
@@ -1572,14 +1684,103 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       assertOwner();
       // Echo `201` or `replayed` — direct execution evidence: the ONLY
       // `operation-confirmed` (server dedups on the ORIGINAL create hash).
-      await settleCache(() => {
-        removeCreateIntent(entry);
-        applyItem(doc);
+      // 4F.3 (§3.3.1): for a create carrying photoRefs this echo is the
+      // exclusive authorization for the CREATE → photo-adds transition —
+      // a SINGLE atomic durable write: consume the create, persist N
+      // photo-add intents (byte provenance frozen since the draft),
+      // apply the echo. The three mutations commit together or not at all.
+      const refs = entry.photoRefs ?? [];
+      // Pre-mint and validate BEFORE the commit: the mutation callback
+      // must be infallible — a throw mid-mutation would leave partial
+      // in-memory state, breaking the atomicity the transaction exists
+      // to guarantee. A crafted or torn ref set fails the WHOLE dispatch
+      // closed BEFORE anything mutates: the create intent survives
+      // durable and untouched, recovery replays it verbatim.
+      const minted: PendingPhotoAddIntent[] = refs.map((ref) => {
+        const photoIntent: PendingPhotoAddIntent = {
+          kind: 'photo-add',
+          recipeId: doc.id,
+          photoId: ref.photoId,
+          fileName: ref.fileName,
+          mimeType: mimeOf(ref.fileName),
+          localContentHash: ref.localContentHash,
+          uploadContentHash: ref.uploadContentHash,
+          stagingKey: `pa-${ref.photoId}`,
+          baseRev: doc.rev,
+          markedAt: Date.now(),
+          attempts: [],
+          revision: 0,
+          budget: {
+            budgetVersion: 1,
+            automaticGranted: AUTOMATIC_SIGN_BUDGET,
+            extensions: [],
+            slots: [],
+          },
+          state: provenance === 'live' ? 'active' : 'recovery-pending',
+        };
+        if (!isValidPhotoIntent(photoIntent as unknown as Record<string, unknown>)) {
+          throw new RemoteRecipeStoreError(
+            'invalid',
+            'derived photo-add intent fails validation — transaction refused before any mutation',
+          );
+        }
+        return photoIntent;
       });
+      // THE TRANSACTION (§3.3.1) — one atomic durable write under the
+      // partition lock: consume the create, persist N photo-adds, apply
+      // the echo. Commit-all-or-nothing. The reference revalidation
+      // inside persist (P1-#49) may refuse the write — a photo original
+      // deleted externally mid-flight can never be committed as a
+      // dangling reference. In-memory mutations are rolled back exactly,
+      // so memory and disk never diverge: the create intent survives
+      // durable, and the verbatim replay (stable photoIds, server dedup)
+      // re-attempts the transaction — exactly-once by construction.
+      if (minted.length > 0) {
+        try {
+          await settleCache(() => {
+            removeCreateIntent(entry);
+            applyItem(doc);
+            for (const photoIntent of minted) {
+              pendingNewPhotoRefs.add(photoIntent.fileName);
+              photoIntents = [...photoIntents, photoIntent];
+            }
+          });
+        } catch (e) {
+          // Rollback ONLY the uncommitted mutations — never anything else.
+          if (!createIntents.includes(entry)) createIntents = [...createIntents, entry];
+          cache = cache.filter((r) => r.id !== doc.id);
+          photoIntents = photoIntents.filter((x) => !minted.includes(x as PendingPhotoAddIntent));
+          for (const photoIntent of minted) pendingNewPhotoRefs.delete(photoIntent.fileName);
+          throw e;
+        }
+      } else {
+        // Photoless create — exactly the pre-4F.3 commit path.
+        await settleCache(() => {
+          removeCreateIntent(entry);
+          applyItem(doc);
+        });
+      }
       // Keyed by clientId AND by the now-proven server id — the echo
       // or `replayed` answer attests the identity, so both lookups work.
       settlements.set(entry.clientId, 'operation-confirmed');
       settlements.set(doc.id, 'operation-confirmed');
+      // Chain dispatch (§3.3.1): only live-born intents dispatch — the
+      // recovery-born wait for explicit authorization with zero traffic.
+      // The continuation rides the serialized queue AFTER this slot, so
+      // the create resolves with the echo immediately while the chain
+      // keeps total order. Per-op failures settle honestly inside the
+      // photo doctrine — they never reject the already-committed create.
+      const live = minted.filter((x) => x.state === 'active');
+      if (live.length > 0) {
+        const chain = async (): Promise<void> => {
+          for (const x of live) {
+            if (!isOwner()) return;
+            if (!photoIntents.includes(x)) continue; // discarded/cancelled meanwhile
+            await dispatchPhotoAdd(x).catch(() => undefined);
+          }
+        };
+        queue = queue.then(chain, chain);
+      }
       return toSyncedRecipe(doc);
     } catch (e) {
       return settleCreateError(e, entry);
@@ -1647,6 +1848,30 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     }
     if (!isOwner()) throw staleOwnerError();
     if (hit && !entry.migration) {
+      if (entry.photoRefs != null && entry.photoRefs.length > 0) {
+        // 4F.3 (§3.3.2 — hardened v3): a probe-hit proves EXISTENCE,
+        // never AUTHORSHIP of the original intent. For a photo-carrying
+        // create the hit is purely informational: the intent stays
+        // frozen as `unresolved-attribution` until a verbatim replay of
+        // the SAME frozen create returns direct execution evidence
+        // (201 or 200 replayed:true). NO manual confirmation path exists
+        // — no user interaction can convert state evidence into
+        // execution evidence. The hit does NOT block writes: existence
+        // is proven and dedup guarantees exactly-once, so no late
+        // landing can surprise any later write.
+        if (createIntents.includes(entry)) {
+          await settleCache(() =>
+            replaceCreateIntent(entry, { ...entry, settlement: 'unresolved-attribution' }),
+          );
+        }
+        settlements.set(entry.clientId, 'unresolved-attribution');
+        throw new RemoteRecipeStoreError(
+          'write-uncertain',
+          'a record exists under this clientId but authorship is unproven — only a replay of the frozen create can resolve attribution',
+          [...cache],
+          { ...hit },
+        );
+      }
       // Ordinary create (4C parity): the clientId doc is observed state —
       // `desired-state-satisfied`, never `operation-confirmed`.
       await settleCache(() => removeCreateIntent(entry));
@@ -1689,7 +1914,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
           if (queueGuard) throw queueGuard;
           if (!createIntents.includes(entry)) return; // resolved meanwhile
-          await dispatchCreate(entry);
+          // Recovery replay of the frozen create — even a 201/200-replayed
+          // echo here births the derived photo-adds recovery-pending (§3.3.1).
+          await dispatchCreate(entry, undefined, 'recovery');
         });
       } catch {
         // Surfaced via pendingCreates / writesBlocked — hydrate itself
@@ -2751,6 +2978,54 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
               'a create for this clientId is already pending — resolve it first',
             );
           }
+          // ── 4F.3 (§3.3.1): freeze the creation draft's photos INTO the
+          // intent BEFORE it persists — bytes staged write-once, hashes
+          // bound, identities stable from the draft (D2). Migration-bound
+          // creates never carry refs: migration photos transfer through
+          // their own engine. The refs never ride the wire body. ──
+          let photoRefs: CreatePhotoRef[] | undefined;
+          const draftPhotos = binding == null ? creationPhotoInputs(recipe) : [];
+          if (draftPhotos.length > 0) {
+            if (draftPhotos.length > MAX_RECIPE_PHOTOS) {
+              // Fail-closed at the store even if the editor regressed (E4F.52).
+              throw new RemoteRecipeStoreError(
+                'invalid',
+                'photo capacity exceeded — a create carries at most three photos',
+              );
+            }
+            photoRefs = [];
+            for (const p of draftPhotos) {
+              const originalBytes = await photoStaging.readOriginalBytes(p.fileName);
+              const localContentHash = await sha256Hex(originalBytes);
+              const stagingKey = `pa-${p.photoId}`;
+              const existingStage = await photoStaging.readStaged(stagingKey);
+              let uploadContentHash: string;
+              if (existingStage != null) {
+                // Write-once reuse — only when byte-identical (same photoId
+                // reattached after a discard, same doctrine as addSyncedPhoto).
+                uploadContentHash = await sha256Hex(existingStage);
+                if (uploadContentHash !== localContentHash) {
+                  throw new RemoteRecipeStoreError(
+                    'invalid',
+                    'the frozen payload for this photoId does not match the local copy — held',
+                  );
+                }
+              } else {
+                await photoStaging.stage(stagingKey, originalBytes);
+                uploadContentHash = localContentHash;
+              }
+              photoRefs.push({
+                photoId: p.photoId,
+                fileName: p.fileName,
+                localContentHash,
+                uploadContentHash,
+              });
+            }
+            // Owner/partition re-check after the freeze awaits — the refs
+            // freeze before the intent persists, never the reverse.
+            const freezeRecheck = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
+            if (freezeRecheck) throw freezeRecheck;
+          }
           const entry: PendingCreateIntent = {
             kind: 'create',
             clientId: intent.clientId!,
@@ -2758,6 +3033,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
             contentHash: intent.contentHash,
             markedAt: Date.now(),
             ...(binding ? { migration: binding } : {}),
+            ...(photoRefs ? { photoRefs } : {}),
           };
           // Never persist an intent that fails its own validator — it
           // would corrupt the whole partition on the next hydrate.
@@ -2765,7 +3041,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
             throw new RemoteRecipeStoreError('invalid', 'create intent fails validation');
           }
           await persistCreateIntent(entry);
-          return dispatchCreate(entry, authorize);
+          return dispatchCreate(entry, authorize, 'live');
         }
         intent.fields = fields as Record<string, unknown>;
         // Durable intent BEFORE dispatch — a crash mid-flight leaves it
@@ -3405,6 +3681,8 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         held: c.migration != null,
         conflicted: c.settlement === 'conflicted',
         corrupt: corruptCreateIds.has(c.clientId),
+        photoCount: c.photoRefs?.length ?? 0,
+        unresolvedAttribution: c.settlement === 'unresolved-attribution',
       }));
     },
 
@@ -3465,6 +3743,66 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       });
     },
 
+    /**
+     * 4F.3 (§3.3.2): explicit attribution retry — re-dispatches the SAME
+     * frozen create verbatim. This is the ONLY resolution path for an
+     * `unresolved-attribution` create and it deliberately bypasses the
+     * writes gate when it is the very intent blocking them: the replay
+     * is idempotent by server dedup, rebases nothing, and IS the unblock
+     * path. Recovery provenance — derived photo-adds born recovery-pending.
+     */
+    retryPendingCreate(clientId: string) {
+      // Deliberately NOT guardWrites(): a writes-blocked store must still
+      // resolve the blocking intent — the replay can never rebase or
+      // duplicate (server dedups on the frozen clientId+hash). Owner and
+      // partition guards still apply at the handoff inside dispatchCreate.
+      if (!isOwner()) return Promise.reject(staleOwnerError());
+      if (!hydrated) {
+        return Promise.reject(
+          new RemoteRecipeStoreError('not-hydrated', 'store used before hydrate()'),
+        );
+      }
+      if (!writeAllowed) {
+        return Promise.reject(
+          new RemoteRecipeStoreError('write-failed', 'hydration failed — refusing to write'),
+        );
+      }
+      const run = queue.then(async (): Promise<SyncedRecipe> => {
+        if (!isOwner()) throw staleOwnerError();
+        const entry = createIntents.find((c) => c.clientId === clientId);
+        if (!entry) {
+          throw new RemoteRecipeStoreError(
+            'no-pending',
+            'no persisted create intent for this clientId',
+          );
+        }
+        if (corruptCreateIds.has(clientId)) {
+          throw new RemoteRecipeStoreError(
+            'invalid',
+            'create intent bytes do not match their content hash — held, never replayed',
+          );
+        }
+        if (entry.migration) {
+          throw new RemoteRecipeStoreError(
+            'invalid',
+            'migration creates recover through the engine, never this path',
+          );
+        }
+        if (entry.settlement === 'conflicted') {
+          throw new RemoteRecipeStoreError(
+            'conflict',
+            'the create intent is conflicted — resolve it explicitly, never replay',
+          );
+        }
+        return dispatchCreate(entry, undefined, 'recovery');
+      });
+      queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
     discardPendingCreate(clientId: string) {
       return enqueue(async () => {
         const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
@@ -3472,6 +3810,11 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         const entry = createIntents.find((c) => c.clientId === clientId);
         if (!entry) return;
         // LOCAL drop only — a request already in flight may still land.
+        // 4F.3: discarding releases the frozen photo references — the
+        // protection scan no longer binds the files, which become ordinary
+        // orphans eligible for explicit user cleanup. NOTHING is deleted
+        // here (D3 / retention-first): neither the originals nor the
+        // staged payloads — same doctrine as every photo path.
         await settleCache(() => removeCreateIntent(entry));
       });
     },
