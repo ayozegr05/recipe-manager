@@ -161,7 +161,7 @@ interface RecipesContextValue {
   /** P2.4 — synchronous in-memory veto + durable cancellation. */
   cancelPhotoOp(recipeId: string, photoId: string): Promise<{ durable: boolean }>;
   /** Explicit re-drive of an uncertain/cancelled op — stable photoId. */
-  retryPhotoOp(recipeId: string, photoId: string): Promise<void>;
+  retryPhotoOp(recipeId: string, photoId: string, expectedRevision?: number): Promise<void>;
   /** LOCAL consume — probes once so a late landing surfaces honestly. */
   discardPhotoOp(recipeId: string, photoId: string): Promise<{ remotePhotoPresent: boolean }>;
   /** P2.1 — user-authorized re-fence of every held op of the recipe. */
@@ -610,8 +610,8 @@ export function RecipesProvider({
     [runPhotoOp],
   );
   const retryPhotoOp = useCallback(
-    (recipeId: string, photoId: string) =>
-      runPhotoOp((remote) => remote.retryPhotoOp(recipeId, photoId)),
+    (recipeId: string, photoId: string, expectedRevision?: number) =>
+      runPhotoOp((remote) => remote.retryPhotoOp(recipeId, photoId, expectedRevision)),
     [runPhotoOp],
   );
   const discardPhotoOp = useCallback(

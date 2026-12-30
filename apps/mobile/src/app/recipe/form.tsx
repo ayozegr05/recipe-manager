@@ -751,7 +751,17 @@ export default function RecipeFormScreen() {
                           opAct(() => cancelPhotoOp(syncedEditing.id, photoId))
                         }
                         onRetryOp={(photoId) =>
-                          opAct(() => retryPhotoOp(syncedEditing.id, photoId))
+                          // §4 — capture the revision the user was
+                          // seeing AT THE GESTURE: the store validates
+                          // it inside the queue, so a stale/replayed
+                          // gesture can never mint a second extension.
+                          opAct(() =>
+                            retryPhotoOp(
+                              syncedEditing.id,
+                              photoId,
+                              recipeOps.find((op) => op.photoId === photoId)?.revision,
+                            ),
+                          )
                         }
                         onDiscardOp={(photoId) => discardOpHonest(syncedEditing.id, photoId)}
                         limitHint={t('recipeEditor.photoLimitHint')}

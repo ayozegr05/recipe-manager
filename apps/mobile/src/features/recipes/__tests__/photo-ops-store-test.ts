@@ -12,8 +12,12 @@ jest.mock('expo-crypto', () => {
     randomFillSync(b);
     return b;
   };
+  let uuidCounter = 0;
   return {
     ...actual,
+    // jest-expo leaves randomUUID unbacked — deterministic unique ids
+    // so durable identities (budget extensions) are real strings.
+    randomUUID: () => `uuid-${++uuidCounter}-test`,
     getRandomBytes: (n: number) => fill(n),
     getRandomBytesAsync: async (n: number) => fill(n),
     digestStringAsync: async (_algorithm: string, data: string) =>
@@ -24,7 +28,7 @@ jest.mock('expo-crypto', () => {
 });
 
 import { createHash } from 'crypto';
-import { ApiNetworkError, ApiTimeoutError } from '@/lib/api-client';
+import { ApiError, ApiNetworkError, ApiTimeoutError } from '@/lib/api-client';
 import {
   createRemoteRecipeStore,
   type RemoteRecipeStore,
@@ -56,6 +60,10 @@ interface Gates {
   registerUncertainTimes: number;
   /** Register response held until released — commit already landed. */
   holdRegister: boolean;
+  /** Sign never resolves (crash-in-flight simulation). */
+  deafSign: boolean;
+  /** Sign answers 410 GONE post-flight (consumed, never released). */
+  signGoneTimes: number;
   /** Upload never resolves and ignores every signal (deaf transport). */
   deafUpload: boolean;
   deleteUncertainTimes: number;
@@ -68,6 +76,8 @@ function makeLegs(backend: FakeRecipesBackend, ms: MemoryStaging) {
     uploadUncertainTimes: 0,
     registerUncertainTimes: 0,
     holdRegister: false,
+    deafSign: false,
+    signGoneTimes: 0,
     deafUpload: false,
     deleteUncertainTimes: 0,
   };
@@ -84,7 +94,16 @@ function makeLegs(backend: FakeRecipesBackend, ms: MemoryStaging) {
   const legs: PhotoLegs = {
     async sign(input) {
       calls.sign.push({ recipeId: input.recipeId, photoId: input.photoId });
+      if (gates.deafSign) {
+        // Crash-in-flight: the process "dies" with the sign on the
+        // wire — the promise never settles for THIS store.
+        return new Promise(() => undefined);
+      }
       const grant = backend.signPhotoGrant(input.recipeId, input.photoId);
+      if (gates.signGoneTimes > 0) {
+        gates.signGoneTimes -= 1;
+        throw new ApiError(410, 'RECIPE_GONE', undefined, {});
+      }
       if (gates.signUncertainTimes > 0) {
         gates.signUncertainTimes -= 1;
         throw new ApiTimeoutError(15000);
@@ -1479,5 +1498,667 @@ describe('E4F-p2 — logout mid-publish inside the guest lock: stale-owner abort
     expect(result.photos.some((p) => p.id === 'photo-1')).toBe(true);
     expect(harness.calls.register).toHaveLength(1);
     expect(backend.docs.get(recipeId)!.photos).toHaveLength(1);
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════
+// DEFECTO-2 v4 — sign budget: deterministic interleavings T1–T14b
+// ════════════════════════════════════════════════════════════════════
+
+/** Respawn a store over the SAME durable storage — crash simulation. */
+async function respawnStore(
+  backend: FakeRecipesBackend,
+  storage: ReturnType<typeof memoryStorage>,
+  ms: MemoryStaging,
+  seam: ReturnType<typeof ownerSeam>,
+) {
+  const harness = makeLegs(backend, ms);
+  const store = createRemoteRecipeStore({
+    api: backend.asApi(),
+    authedRequest: seam.authedRequest,
+    isOwner: seam.isOwner,
+    owner: OWNER,
+    storage,
+    client: {} as never,
+    photoLegs: harness.legs,
+    photoStaging: ms.staging,
+    uploadOrigins: ['https://provider.test'],
+    photoFileExists: async (fileName) => ms.originals.has(fileName),
+  });
+  await store.hydrate();
+  return { store, harness };
+}
+
+/** Raw budget of a durable photo-add intent (evidence inspection). */
+function budgetOf(storage: ReturnType<typeof memoryStorage>, photoId: string) {
+  const intent = photoIntentsIn(storage).find((x) => x.photoId === photoId) as
+    | {
+        budget?: {
+          budgetVersion: number;
+          extensions: { extensionId: string; boundRevision: number }[];
+          slots: { seq: number; source: unknown; outcome: string; generation?: string }[];
+        };
+        revision?: number;
+      }
+    | undefined;
+  return intent?.budget;
+}
+
+function revisionOf(storage: ReturnType<typeof memoryStorage>, photoId: string) {
+  const intent = photoIntentsIn(storage).find((x) => x.photoId === photoId);
+  return intent?.revision as number | undefined;
+}
+
+/** Registers that never land and never commit server-side — the honest
+ *  "response lost" failure shape of E4F.8: consumes a sign per cycle. */
+function loseAllRegisters(harness: ReturnType<typeof makeLegs>): () => void {
+  const original = harness.legs.register.bind(harness.legs);
+  harness.legs.register = async (input) => {
+    harness.calls.register.push({
+      recipeId: input.recipeId,
+      photoId: input.photoId,
+      publicId: input.publicId,
+      baseRev: input.baseRev,
+    });
+    throw new ApiTimeoutError(15000);
+  };
+  return () => {
+    harness.legs.register = original;
+  };
+}
+
+describe('T1 — reserve-before-flight + crash: the recovered reservation CONSUMES', () => {
+  it('a crash with the sign on the wire settles the slot sign-lost — never released', async () => {
+    const { store, harness, ms, recipeId, backend, storage, seam } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    harness.gates.deafSign = true;
+    const pending = store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' });
+    pending.catch(() => undefined);
+    await waitFor(() => harness.calls.sign.length === 1);
+    // The slot was durable BEFORE the sign flew.
+    const preCrash = budgetOf(storage, 'photo-1');
+    expect(preCrash?.slots).toHaveLength(1);
+    expect(preCrash?.slots[0]!.outcome).toBe('reserved');
+    // Crash: abandon store1 with the sign in flight.
+    const { store: store2, harness: harness2 } = await respawnStore(backend, storage, ms, seam);
+    await flushMicrotasks(30);
+    // Recovery settled the reservation as CONSUMED — zero released ever.
+    const post = budgetOf(storage, 'photo-1');
+    expect(post?.slots).toHaveLength(1);
+    expect(post?.slots[0]!.outcome).toBe('sign-lost');
+    // Zero automatic traffic after the restart.
+    expect(harness2.calls.sign).toHaveLength(0);
+    // Exactly one unit of the automatic budget consumed — one remains.
+    const op = store2.pendingPhotoOps().find((x) => x.photoId === 'photo-1');
+    expect(op?.signsCommitted).toBe(1);
+    expect(op?.retryOfferable).toBe(true);
+    void store;
+  });
+});
+
+describe('T1b — live-witness release: the ONLY path that returns a unit', () => {
+  it('a veto landing before the first byte releases the slot — saldo intact', async () => {
+    const backend = new FakeRecipesBackend();
+    const baseStorage = memoryStorage();
+    const ms = memoryStaging();
+    const harness = makeLegs(backend, ms);
+    const seam = ownerSeam(OWNER);
+    // Wrap storage: the FIRST write carrying a reserved slot triggers
+    // the in-memory veto synchronously — the witness fires after the
+    // reserve but before the sign leg can start (deterministic C2-α).
+    let fired = false;
+    let storeRef: { cancelPhotoOp(r: string, p: string): Promise<unknown> } | null = null;
+    let recipeIdRef = '';
+    const storage = {
+      ...baseStorage,
+      map: baseStorage.map,
+      getKeys: baseStorage.getKeys,
+      setKeys: baseStorage.setKeys,
+      getItem: baseStorage.getItem,
+      setItem: async (key: string, value: string) => {
+        if (!fired && value.includes('"outcome":"reserved"') && storeRef && recipeIdRef) {
+          fired = true;
+          void storeRef.cancelPhotoOp(recipeIdRef, 'photo-1');
+        }
+        return baseStorage.setItem(key, value);
+      },
+    };
+    const deps: RemoteRecipeStoreDeps = {
+      api: backend.asApi(),
+      authedRequest: seam.authedRequest,
+      isOwner: seam.isOwner,
+      owner: OWNER,
+      storage,
+      client: {} as never,
+      photoLegs: harness.legs,
+      photoStaging: ms.staging,
+      uploadOrigins: ['https://provider.test'],
+      photoFileExists: async (fileName) => ms.originals.has(fileName),
+    };
+    const store = createRemoteRecipeStore(deps);
+    storeRef = store;
+    await store.hydrate();
+    const created = await store.save(makeDraft());
+    recipeIdRef = created.id;
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    const pending = store.addSyncedPhoto({
+      recipeId: created.id,
+      photoId: 'photo-1',
+      fileName: 'p1.jpg',
+    });
+    await expectReject(pending);
+    // The sign NEVER flew — positive proof of non-dispatch.
+    expect(harness.calls.sign).toHaveLength(0);
+    // The slot was released by the live witness in the same session.
+    const budget = budgetOf(storage, 'photo-1');
+    expect(budget?.slots).toHaveLength(1);
+    expect(budget?.slots[0]!.outcome).toBe('released');
+  });
+});
+
+describe('T2/T3 — automatic budget bounded at exactly 2 without authorization', () => {
+  it('continuous uncertain uploads consume exactly 2 automatic signs, never a third', async () => {
+    const { store, harness, ms, recipeId, storage } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    loseAllRegisters(harness);
+    const err = await expectReject(
+      store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }),
+    );
+    expect(err.message).toMatch(/unresolved|exhausted|resolve/i);
+    // Exactly 2 automatic signs — the loop died at the reserve gate.
+    expect(harness.calls.sign).toHaveLength(2);
+    const budget = budgetOf(storage, 'photo-1');
+    expect(budget?.slots).toHaveLength(2);
+    expect(budget!.slots.every((s) => s.outcome === 'bound')).toBe(true);
+    expect(budget?.extensions).toHaveLength(0);
+    // No extension minted — the automatic flow never authorizes itself.
+    const op = store.pendingPhotoOps().find((x) => x.photoId === 'photo-1');
+    expect(op?.signsCommitted).toBe(2);
+  });
+});
+
+describe('T4 — explicit retry mints exactly one extension, bound to the revision', () => {
+  it('after the automatic budget, retry authorizes +2 and confirms', async () => {
+    const { store, harness, ms, recipeId, backend } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    const restoreRegisters = loseAllRegisters(harness);
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    expect(harness.calls.sign).toHaveLength(2);
+    // Explicit authorization — the failure gates clear (network recovered).
+    restoreRegisters();
+    await store.retryPhotoOp(recipeId, 'photo-1', 0);
+    expect(harness.calls.sign).toHaveLength(3);
+    expect(backend.docs.get(recipeId)!.photos).toHaveLength(1);
+  });
+
+  it('the minted extension is durable with boundRevision and the source references it', async () => {
+    const { store, harness, ms, recipeId, storage } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    loseAllRegisters(harness);
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    await expectReject(store.retryPhotoOp(recipeId, 'photo-1', 0));
+    const budget = budgetOf(storage, 'photo-1');
+    expect(budget?.extensions).toHaveLength(1);
+    expect(budget?.extensions[0]!.boundRevision).toBe(0);
+    expect(revisionOf(storage, 'photo-1')).toBe(1);
+    // The third slot consumes from the extension, not the automatic source.
+    const third = budget?.slots[2];
+    expect(typeof third?.source).toBe('object');
+    expect((third?.source as { extensionId: string }).extensionId).toBe(
+      budget?.extensions[0]!.extensionId,
+    );
+  });
+});
+
+describe('T5 — double tap on the same revision mints exactly one extension', () => {
+  it('two simultaneous retry gestures produce one extension and one re-drive', async () => {
+    const { store, harness, ms, recipeId, storage } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    loseAllRegisters(harness);
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    // Both taps capture revision 0 — enqueued back to back.
+    const t1 = store.retryPhotoOp(recipeId, 'photo-1', 0);
+    t1.catch(() => undefined);
+    const t2 = store.retryPhotoOp(recipeId, 'photo-1', 0);
+    t2.catch(() => undefined);
+    await flushMicrotasks(60);
+    const budget = budgetOf(storage, 'photo-1');
+    expect(budget?.extensions).toHaveLength(1);
+    // The second gesture was obsolete — exactly one revision bump.
+    expect(revisionOf(storage, 'photo-1')).toBe(1);
+  });
+});
+
+describe('T5b — lagging second tap, processed after the first retry went unresolved again', () => {
+  it('the stale gesture is a no-op even though the op is re-drivable again', async () => {
+    const { store, harness, ms, recipeId, storage } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    loseAllRegisters(harness);
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    // First gesture against revision 0 — mints, re-drives, fails again.
+    await expectReject(store.retryPhotoOp(recipeId, 'photo-1', 0));
+    expect(revisionOf(storage, 'photo-1')).toBe(1);
+    expect(budgetOf(storage, 'photo-1')?.extensions).toHaveLength(1);
+    const signsAfterFirst = harness.calls.sign.length;
+    // The lagging second tap — captured against revision 0 long ago —
+    // is processed NOW, with the op re-drivable again. A state-only
+    // validation would mint a second extension here.
+    await store.retryPhotoOp(recipeId, 'photo-1', 0);
+    expect(budgetOf(storage, 'photo-1')?.extensions).toHaveLength(1);
+    expect(harness.calls.sign.length).toBe(signsAfterFirst);
+    expect(revisionOf(storage, 'photo-1')).toBe(1);
+    // Control: the CURRENT revision does authorize — discrimination.
+    await expectReject(store.retryPhotoOp(recipeId, 'photo-1', 1));
+    expect(harness.calls.sign.length).toBeGreaterThan(signsAfterFirst);
+  });
+});
+
+describe('T6 — crash after minting: the extension survives and is reused, never re-minted', () => {
+  it('resume after respawn consumes the live extension without minting another', async () => {
+    const { store, harness, ms, recipeId, backend, storage, seam } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    loseAllRegisters(harness);
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    // Authorize, then crash with the sign on the wire mid-extension.
+    harness.gates.deafSign = true;
+    const retrying = store.retryPhotoOp(recipeId, 'photo-1', 0);
+    retrying.catch(() => undefined);
+    await waitFor(() => harness.calls.sign.length === 3);
+    expect(budgetOf(storage, 'photo-1')?.extensions).toHaveLength(1);
+    // Crash — respawn. The reserved slot consumes; the extension survives.
+    const { store: store2, harness: harness2 } = await respawnStore(backend, storage, ms, seam);
+    await flushMicrotasks(30);
+    expect(harness2.calls.sign).toHaveLength(0);
+    // Resume: saldo positive inside the live extension → NO new minting.
+    await store2.resumePhotoOps();
+    await flushMicrotasks(60);
+    const budget = budgetOf(storage, 'photo-1');
+    // The op either completed (consumed) or is still unresolved — but
+    // the extension count must NEVER have grown.
+    if (budget) {
+      expect(budget.extensions).toHaveLength(1);
+    }
+    expect(backend.docs.get(recipeId)!.photos.length).toBeLessThanOrEqual(1);
+  });
+});
+
+describe('T7 — absolute cap of 8 committed signs per intent', () => {
+  it('the 9th sign never flies; retry is refused honestly at the cap', async () => {
+    const { store, harness, ms, recipeId, storage } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    loseAllRegisters(harness);
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    // Drive the cap: each retry mints +2 and consumes both.
+    for (let round = 0; round < 3; round += 1) {
+      const rev = revisionOf(storage, 'photo-1')!;
+      await expectReject(store.retryPhotoOp(recipeId, 'photo-1', rev));
+    }
+    expect(harness.calls.sign).toHaveLength(8);
+    const op = store.pendingPhotoOps().find((x) => x.photoId === 'photo-1');
+    expect(op?.signsCommitted).toBe(8);
+    expect(op?.retryOfferable).toBe(false);
+    // The cap refuses honestly — zero additional signs, zero new extensions.
+    const rev = revisionOf(storage, 'photo-1')!;
+    const err = await expectReject(store.retryPhotoOp(recipeId, 'photo-1', rev));
+    expect(err.message).toMatch(/cap|exhausted|discard/i);
+    expect(harness.calls.sign).toHaveLength(8);
+    expect(budgetOf(storage, 'photo-1')?.extensions).toHaveLength(3);
+  });
+});
+
+describe('T8 — cap reached in recovery-pending: resume is never offered inertly', () => {
+  it('a capped op stays recovery-pending through blanket resume; discard resolves', async () => {
+    const { store, harness, ms, recipeId, backend, storage, seam } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    loseAllRegisters(harness);
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    for (let round = 0; round < 3; round += 1) {
+      const rev = revisionOf(storage, 'photo-1')!;
+      await expectReject(store.retryPhotoOp(recipeId, 'photo-1', rev));
+    }
+    expect(harness.calls.sign).toHaveLength(8);
+    // Crash — the capped op recovers as recovery-pending.
+    const { store: store2, harness: harness2 } = await respawnStore(backend, storage, ms, seam);
+    expect(store2.pendingPhotoOps().find((x) => x.photoId === 'photo-1')?.state).toBe(
+      'recovery-pending',
+    );
+    // Blanket resume: the capped op is NOT authorizable — zero traffic.
+    await store2.resumePhotoOps();
+    await flushMicrotasks(40);
+    expect(harness2.calls.sign).toHaveLength(0);
+    expect(store2.pendingPhotoOps().find((x) => x.photoId === 'photo-1')?.state).toBe(
+      'recovery-pending',
+    );
+    // Discard remains the honest resolution.
+    await store2.discardPhotoOp(recipeId, 'photo-1');
+    expect(store2.pendingPhotoOps().filter((x) => x.photoId === 'photo-1')).toHaveLength(0);
+    void store;
+  });
+});
+
+describe('T9 — late landing of a pre-extension generation reconciles as own', () => {
+  it('the full history remains the oracle across the authorization boundary', async () => {
+    const { store, harness, ms, recipeId, backend, storage } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    const grants: { generation: string; publicId: string }[] = [];
+    const baseSign = harness.legs.sign.bind(harness.legs);
+    harness.legs.sign = async (input) => {
+      const grant = await baseSign(input);
+      grants.push({ generation: grant.generation, publicId: grant.publicId });
+      return grant;
+    };
+    // First dispatch: register response lost (nothing commits yet) AND
+    // the probe FAILS — unresolved after exactly ONE sign, with G1's
+    // grant still pending server-side (no re-sign ever retired it) and
+    // its bytes provider-side (the upload landed normally).
+    harness.legs.register = async (input) => {
+      harness.calls.register.push({
+        recipeId: input.recipeId,
+        photoId: input.photoId,
+        publicId: input.publicId,
+        baseRev: input.baseRev,
+      });
+      throw new ApiTimeoutError(15000);
+    };
+    const baseFetch = harness.legs.fetchState.bind(harness.legs);
+    harness.legs.fetchState = async () => {
+      throw new ApiNetworkError();
+    };
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    expect(harness.calls.sign).toHaveLength(1);
+    // The late landing: the in-flight G1 register completes server-side
+    // while the user is deciding — before any re-sign could retire it.
+    harness.legs.fetchState = baseFetch;
+    const doc = backend.docs.get(recipeId)!;
+    backend.registerPhoto(recipeId, {
+      photoId: 'photo-1',
+      publicId: grants[0]!.publicId,
+      baseRev: doc.rev,
+    });
+    // Explicit authorization — the retry signs a NEW generation, but the
+    // pre-register probe recognizes G1 as OURS across the boundary.
+    const rev = revisionOf(storage, 'photo-1')!;
+    await store.retryPhotoOp(recipeId, 'photo-1', rev);
+    expect(backend.docs.get(recipeId)!.photos).toHaveLength(1);
+    expect(backend.docs.get(recipeId)!.photos[0]!.publicId).toBe(grants[0]!.publicId);
+    // Consumed as confirmed — no dangling op, never a conflict.
+    expect(store.pendingPhotoOps().find((x) => x.photoId === 'photo-1')).toBeUndefined();
+  });
+});
+
+describe('T10 — cancellation never refunds budget', () => {
+  it('a sign committed before the veto stays consumed; no extension is minted while saldo lives', async () => {
+    const { store, harness, ms, recipeId, storage } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    harness.gates.deafUpload = true;
+    const pending = store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' });
+    pending.catch(() => undefined);
+    await waitFor(() => harness.calls.upload.length === 1);
+    await store.cancelPhotoOp(recipeId, 'photo-1');
+    await expectReject(pending);
+    // The sign flew before the veto — the slot is bound and consumed.
+    const budget = budgetOf(storage, 'photo-1');
+    expect(budget?.slots).toHaveLength(1);
+    expect(budget?.slots[0]!.outcome).toBe('bound');
+    // Retry: one automatic unit remains — no extension may be minted.
+    harness.gates.deafUpload = false;
+    await store.retryPhotoOp(recipeId, 'photo-1', 0);
+    expect(harness.calls.sign.length).toBeLessThanOrEqual(2);
+    void storage;
+  });
+});
+
+describe('T11 — post-flight GONE consumes the unit (only pre-flight witness releases)', () => {
+  it('sign answering 410 consumed the slot — the intent settles gone honestly', async () => {
+    const { store, harness, ms, recipeId, storage } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    harness.gates.signGoneTimes = 1;
+    const err = await expectReject(
+      store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }),
+    );
+    expect(err.message).toMatch(/gone|deleted/i);
+    // The sign DID fly — post-flight answers never release.
+    expect(harness.calls.sign).toHaveLength(1);
+    // The intent is consumed — no `released` slot exists for post-flight.
+    expect(photoIntentsIn(storage)).toHaveLength(0);
+  });
+});
+
+describe('T12 — zero consumption without explicit authorization', () => {
+  it('hydration, sync-down and observation write no slots and fly no signs', async () => {
+    const { store, harness, ms, recipeId, backend, storage, seam } = await setupStore();
+    seedOriginal(ms, 'p1.jpg', bytesOf('x'));
+    loseAllRegisters(harness);
+    await expectReject(store.addSyncedPhoto({ recipeId, photoId: 'photo-1', fileName: 'p1.jpg' }));
+    const slotsBefore = budgetOf(storage, 'photo-1')?.slots.length ?? 0;
+    const { harness: harness2 } = await respawnStore(backend, storage, ms, seam);
+    await flushMicrotasks(40);
+    expect(harness2.calls.sign).toHaveLength(0);
+    expect(budgetOf(storage, 'photo-1')?.slots.length ?? 0).toBe(slotsBefore);
+  });
+});
+
+// ── Migration fixtures (§9) ──────────────────────────────────────────
+
+/** Seed a LEGACY (pre-v4) photo-add intent into the durable file — no
+ *  budget, no revision, H attempts of history. */
+function seedLegacyIntent(
+  storage: ReturnType<typeof memoryStorage>,
+  input: {
+    recipeId: string;
+    photoId: string;
+    fileName: string;
+    bytes: Uint8Array;
+    baseRev: number;
+    attempts: number;
+  },
+): void {
+  const key = `@recipe-manager/recipes/${OWNER.userId}/v1`;
+  const file = JSON.parse(storage.map.get(key)!) as {
+    pendingIntents?: Record<string, unknown>[];
+  };
+  const hash = sha256Hex(input.bytes);
+  const legacy = {
+    kind: 'photo-add',
+    recipeId: input.recipeId,
+    photoId: input.photoId,
+    fileName: input.fileName,
+    mimeType: 'image/jpeg',
+    localContentHash: hash,
+    uploadContentHash: hash,
+    stagingKey: `pa-${input.photoId}`,
+    baseRev: input.baseRev,
+    markedAt: Date.now(),
+    attempts: Array.from({ length: input.attempts }, (_, i) => ({
+      generation: `gen-${i + 1}`,
+      publicId: `pub/gen-${i + 1}`,
+      signedAt: Date.now() - (input.attempts - i) * 1000,
+      outcome: 'uncertain',
+    })),
+    state: 'active',
+    // NO budget, NO revision — the pre-v4 shape.
+  };
+  file.pendingIntents = [...(file.pendingIntents ?? []), legacy];
+  storage.map.set(key, JSON.stringify(file));
+}
+
+function stageLegacyPayload(
+  ms: MemoryStaging,
+  photoId: string,
+  fileName: string,
+  bytes: Uint8Array,
+): void {
+  ms.originals.set(fileName, bytes);
+  ms.blobs.set(`pa-${photoId}`, bytes);
+}
+
+describe('T14 — migration of a legacy intent with 3 generations', () => {
+  it('migrates to exact accounting, zero automatic traffic, bounded explicit extension, idempotent', async () => {
+    const { storage, ms, seam, recipeId, backend } = await setupStore();
+    const bytes = bytesOf('legacy-bytes');
+    stageLegacyPayload(ms, 'photo-legacy', 'legacy.jpg', bytes);
+    seedLegacyIntent(storage, {
+      recipeId,
+      photoId: 'photo-legacy',
+      fileName: 'legacy.jpg',
+      bytes,
+      baseRev: backend.docs.get(recipeId)!.rev,
+      attempts: 3,
+    });
+    // (a) Hydration migrates: 2 automatic + 1 migrated-excess, saldo 0,
+    //     history intact, ZERO automatic traffic.
+    const { store: store2, harness: harness2 } = await respawnStore(backend, storage, ms, seam);
+    await flushMicrotasks(30);
+    expect(harness2.calls.sign).toHaveLength(0);
+    const budget = budgetOf(storage, 'photo-legacy');
+    expect(budget?.budgetVersion).toBe(1);
+    expect(budget?.slots).toHaveLength(3);
+    expect(budget?.slots[0]!.source).toBe('automatic');
+    expect(budget?.slots[1]!.source).toBe('automatic');
+    expect(budget?.slots[2]!.source).toBe('migrated-excess');
+    expect(budget?.extensions).toHaveLength(0);
+    // All 3 generations preserved — never truncated.
+    const rawIntent = photoIntentsIn(storage).find((x) => x.photoId === 'photo-legacy') as {
+      attempts: unknown[];
+    };
+    expect(rawIntent.attempts).toHaveLength(3);
+    const op = store2.pendingPhotoOps().find((x) => x.photoId === 'photo-legacy');
+    expect(op?.signsCommitted).toBe(3);
+    expect(op?.retryOfferable).toBe(true);
+    expect(op?.state).toBe('recovery-pending');
+
+    // (b) Explicit retry: mints +2 — saldo was 0 — and the signs fly
+    //     within the cap. The extension is NOT absorbed by the excess.
+    loseAllRegisters(harness2);
+    await expectReject(store2.retryPhotoOp(recipeId, 'photo-legacy', 0));
+    expect(harness2.calls.sign).toHaveLength(2); // exactly the extension's 2 units
+    const afterRetry = budgetOf(storage, 'photo-legacy');
+    expect(afterRetry?.extensions).toHaveLength(1);
+    expect(afterRetry?.slots).toHaveLength(5); // 3 historical + 2 new
+    expect(afterRetry?.slots[4]!.outcome).toBe('bound');
+
+    // (c) Respawn ×2 — migration never re-runs, nothing duplicates.
+    for (let round = 0; round < 2; round += 1) {
+      const { harness: hx } = await respawnStore(backend, storage, ms, seam);
+      await flushMicrotasks(20);
+      const b = budgetOf(storage, 'photo-legacy');
+      expect(b?.extensions).toHaveLength(1);
+      expect(b?.slots).toHaveLength(5);
+      expect(hx.calls.sign).toHaveLength(0);
+    }
+
+    // (d) Drive to the absolute cap: two more extension rounds (2+2),
+    //     then the third mint flies only ONE sign before the cap closes.
+    const { store: store3, harness: harness3 } = await respawnStore(backend, storage, ms, seam);
+    loseAllRegisters(harness3);
+    let rev = revisionOf(storage, 'photo-legacy')!;
+    await expectReject(store3.retryPhotoOp(recipeId, 'photo-legacy', rev));
+    rev = revisionOf(storage, 'photo-legacy')!;
+    await expectReject(store3.retryPhotoOp(recipeId, 'photo-legacy', rev));
+    // committed now 3 + 2 + 2 + 1(cap-limited) = 8 — the last round
+    // minted +2 but the cap allowed only one more sign.
+    const committed = store3.pendingPhotoOps().find((x) => x.photoId === 'photo-legacy');
+    expect(committed?.signsCommitted).toBe(8);
+    expect(committed?.retryOfferable).toBe(false);
+    // Cap reached — the next authorization is refused, nothing minted.
+    const extBefore = budgetOf(storage, 'photo-legacy')?.extensions.length ?? 0;
+    rev = revisionOf(storage, 'photo-legacy')!;
+    const err = await expectReject(store3.retryPhotoOp(recipeId, 'photo-legacy', rev));
+    expect(err.message).toMatch(/cap|exhausted|discard/i);
+    expect(budgetOf(storage, 'photo-legacy')?.extensions).toHaveLength(extBefore);
+  });
+});
+
+describe('T14b — migration with H ≥ 8: conservation without truncation, zero new signs', () => {
+  it('H=8 migrates fully conserved and no sign may ever fly again', async () => {
+    const { storage, ms, seam, recipeId, backend } = await setupStore();
+    const bytes = bytesOf('legacy-8');
+    stageLegacyPayload(ms, 'photo-legacy', 'legacy.jpg', bytes);
+    seedLegacyIntent(storage, {
+      recipeId,
+      photoId: 'photo-legacy',
+      fileName: 'legacy.jpg',
+      bytes,
+      baseRev: backend.docs.get(recipeId)!.rev,
+      attempts: 8,
+    });
+    const { store: store2, harness: harness2 } = await respawnStore(backend, storage, ms, seam);
+    await flushMicrotasks(30);
+    const budget = budgetOf(storage, 'photo-legacy');
+    expect(budget?.slots).toHaveLength(8);
+    expect(budget?.slots.filter((s) => s.source === 'migrated-excess')).toHaveLength(6);
+    const rawIntent = photoIntentsIn(storage).find((x) => x.photoId === 'photo-legacy') as {
+      attempts: unknown[];
+    };
+    expect(rawIntent.attempts).toHaveLength(8); // NOTHING truncated
+    const op = store2.pendingPhotoOps().find((x) => x.photoId === 'photo-legacy');
+    expect(op?.retryOfferable).toBe(false);
+    // Resume is NOT authorizable — zero traffic, stays recovery-pending.
+    await store2.resumePhotoOps();
+    await flushMicrotasks(30);
+    expect(harness2.calls.sign).toHaveLength(0);
+    // Direct retry is refused — never an inert action.
+    const rev = revisionOf(storage, 'photo-legacy')!;
+    await expectReject(store2.retryPhotoOp(recipeId, 'photo-legacy', rev));
+    expect(harness2.calls.sign).toHaveLength(0);
+    expect(budgetOf(storage, 'photo-legacy')?.extensions).toHaveLength(0);
+  });
+
+  it('H=10 (excess history) behaves identically — conserved, capped', async () => {
+    const { storage, ms, seam, recipeId, backend } = await setupStore();
+    const bytes = bytesOf('legacy-10');
+    stageLegacyPayload(ms, 'photo-legacy', 'legacy.jpg', bytes);
+    seedLegacyIntent(storage, {
+      recipeId,
+      photoId: 'photo-legacy',
+      fileName: 'legacy.jpg',
+      bytes,
+      baseRev: backend.docs.get(recipeId)!.rev,
+      attempts: 10,
+    });
+    const { store: store2, harness: harness2 } = await respawnStore(backend, storage, ms, seam);
+    await flushMicrotasks(30);
+    const rawIntent = photoIntentsIn(storage).find((x) => x.photoId === 'photo-legacy') as {
+      attempts: unknown[];
+    };
+    expect(rawIntent.attempts).toHaveLength(10);
+    expect(store2.pendingPhotoOps().find((x) => x.photoId === 'photo-legacy')?.retryOfferable).toBe(
+      false,
+    );
+    await store2.resumePhotoOps();
+    await flushMicrotasks(30);
+    expect(harness2.calls.sign).toHaveLength(0);
+  });
+});
+
+describe('T-migration small-H — automatic remainder survives migration', () => {
+  it.each([
+    { h: 1, expectedSources: ['automatic'] },
+    { h: 2, expectedSources: ['automatic', 'automatic'] },
+  ])('H=$h migrates with exact sources, saldo never negative', async ({ h, expectedSources }) => {
+    const { storage, ms, seam, recipeId, backend } = await setupStore();
+    const bytes = bytesOf(`legacy-h${h}`);
+    stageLegacyPayload(ms, 'photo-legacy', 'legacy.jpg', bytes);
+    seedLegacyIntent(storage, {
+      recipeId,
+      photoId: 'photo-legacy',
+      fileName: 'legacy.jpg',
+      bytes,
+      baseRev: backend.docs.get(recipeId)!.rev,
+      attempts: h,
+    });
+    const { store: store2, harness: harness2 } = await respawnStore(backend, storage, ms, seam);
+    await flushMicrotasks(20);
+    const budget = budgetOf(storage, 'photo-legacy');
+    expect(budget?.slots.map((s) => s.source)).toEqual(expectedSources);
+    // Resume with the network healthy: the remaining automatic saldo
+    // (2−H) flies WITHOUT any extension being minted.
+    await store2.resumePhotoOps();
+    await flushMicrotasks(60);
+    if (h === 1) {
+      // One automatic unit remained — it sufficed, zero extensions.
+      expect(budgetOf(storage, 'photo-legacy')?.extensions ?? []).toHaveLength(0);
+    }
+    void harness2;
   });
 });

@@ -237,15 +237,20 @@ export function SyncedPhotoStrip({
           ) : null}
           {failed || op.cancelled ? (
             <View style={styles.overlayActionsRow}>
-              <Pressable
-                onPress={() => onRetryOp(op.photoId)}
-                accessibilityRole="button"
-                accessibilityLabel={t('recipeEditor.photoOp.retry')}
-                style={styles.overlayAction}
-                testID={`${testID}-retry-${op.photoId}`}
-              >
-                <RotateCcw size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={onOverlay} />
-              </Pressable>
+              {/* §6 — never an inert visible action: with the absolute
+                  sign cap reached the retry control is NOT offered;
+                  discard remains the only honest resolution. */}
+              {op.retryOfferable !== false ? (
+                <Pressable
+                  onPress={() => onRetryOp(op.photoId)}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('recipeEditor.photoOp.retry')}
+                  style={styles.overlayAction}
+                  testID={`${testID}-retry-${op.photoId}`}
+                >
+                  <RotateCcw size={iconSizes.sm} strokeWidth={iconStrokeWidth} color={onOverlay} />
+                </Pressable>
+              ) : null}
               <Pressable
                 onPress={() => onDiscardOp(op.photoId)}
                 accessibilityRole="button"
