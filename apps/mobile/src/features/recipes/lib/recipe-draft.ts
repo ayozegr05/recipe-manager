@@ -13,6 +13,7 @@ import {
   type SyncedRecipe,
 } from '../data/local-recipe';
 import { MIN_SERVINGS, MAX_SERVINGS } from './quantity';
+import { mutableWireFields } from './sync-client';
 
 /**
  * Recipe draft — the in-memory, editable shape of the three-step form.
@@ -85,6 +86,19 @@ export function emptyDraft(): RecipeDraft {
     ingredients: [],
     steps: [],
   };
+}
+
+/**
+ * Canonical mutable-content comparison (Phase 4F.2, P1.3): two records
+ * carry the same user-facing text exactly when their canonical wire
+ * fields match — the SAME set `mutableWireFields` PATCHes. Photos and
+ * rev are deliberately excluded: an echo of our own photo op differs
+ * only in those, and must rebase silently; any difference here means
+ * an EXTERNAL edit happened and the rebase is vetoed (never a silent
+ * overwrite of someone else's changes).
+ */
+export function sameMutableContent(a: OwnedRecipe, b: OwnedRecipe): boolean {
+  return JSON.stringify(mutableWireFields(a)) === JSON.stringify(mutableWireFields(b));
 }
 
 /** Deep-enough copy: editing must never mutate the stored recipe. */

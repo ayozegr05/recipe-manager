@@ -220,6 +220,41 @@ export const es: Messages = {
   'recipeEditor.pickCategory': 'Elige una categoría',
   'recipeEditor.pickUnit': 'Selecciona una unidad',
 
+  // ── Phase 4F.2 — operaciones de fotos en recetas sincronizadas ──
+  'recipeEditor.photosImmediateHint':
+    'Las fotos se suben o eliminan al instante — descartar el texto no revierte los cambios de fotos ya aplicados.',
+  'recipeEditor.photoState.queued': 'Foto en cola para subir',
+  'recipeEditor.photoState.uploading': 'Subiendo foto',
+  'recipeEditor.photoState.confirming': 'Confirmando foto',
+  'recipeEditor.photoState.error': 'No se pudo completar la operación de la foto',
+  'recipeEditor.photoState.held': 'Foto en pausa',
+  'recipeEditor.photoState.cancelled': 'Subida cancelada',
+  'recipeEditor.photoState.recovery': 'Foto pendiente de revisión',
+  'recipeEditor.photoState.deleting': 'Eliminando foto',
+  'recipeEditor.photoOp.retry': 'Reintentar',
+  'recipeEditor.photoOp.discard': 'Descartar',
+  'recipeEditor.photoOp.cancel': 'Cancelar subida',
+  'recipeEditor.photoOp.resume': 'Reanudar',
+  'recipeEditor.photoChainHeld': 'Estas fotos están pausadas porque la receta cambió.',
+  'recipeEditor.photoChainHeldRetry': 'Reintentar',
+  'recipeEditor.photoChainHeldDiscard': 'Descartar',
+  'recipeEditor.photoCancelled': 'Subida cancelada — no se reanudará sola.',
+  'recipeEditor.photoRecovery': 'Estas fotos quedaron pendientes al cerrarse la app.',
+  'recipeEditor.photoRecoveryResume': 'Reanudar',
+  'recipeEditor.photoRecoveryHint': 'Reanudar continúa todas las subidas de fotos pendientes.',
+  'recipeEditor.photoRecoveryCappedHint':
+    'Estas subidas ya agotaron todos los intentos disponibles. Descártalas para seguir editando; los archivos originales permanecen en este dispositivo.',
+  'recipeEditor.photoRemoveConfirmTitle': '¿Eliminar foto?',
+  'recipeEditor.photoRemoveConfirmBody':
+    'La foto se elimina de la receta sincronizada en el servidor. La copia guardada en este dispositivo se conserva.',
+  'recipeEditor.photoRemoveConfirmAction': 'Eliminar',
+  'recipeEditor.photoLimitHint':
+    'Límite de fotos alcanzado — algunas fotos aún se están procesando.',
+  'recipeEditor.echoConflict':
+    'Esta receta se editó en otro lugar mientras la editabas. Tu texto se conserva — al guardar podrás conservarlo como copia.',
+  'recipeEditor.photoLandedRemote':
+    'La foto llegó al servidor después de todo. Puedes eliminarla de la receta.',
+
   'units.g': 'g',
   'units.kg': 'kg',
   'units.ml': 'ml',

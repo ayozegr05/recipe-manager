@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
 import {
   Stack,
@@ -25,6 +25,7 @@ import {
   isOwnedRecipe,
   isSyncedRecipe,
   type OwnedRecipe,
+  type SyncedRecipe,
 } from '@/features/recipes/data/local-recipe';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
@@ -33,6 +34,7 @@ import {
   draftToSyncedRecipe,
   isDraftDirty,
   isDraftValid,
+  sameMutableContent,
   validateDraft,
   type DraftErrors,
   type RecipeDraft,
@@ -48,6 +50,7 @@ import {
   releaseDraftPhoto,
 } from '@/features/recipes/lib/recipe-photos';
 import { StepIndicator } from '@/features/recipes/components/editor/StepIndicator';
+import { SyncedPhotoStrip } from '@/features/recipes/components/editor/SyncedPhotoStrip';
 import { GeneralInfoStep } from '@/features/recipes/components/editor/GeneralInfoStep';
 import { IngredientsEditor } from '@/features/recipes/components/editor/IngredientsEditor';
 import { StepsEditor } from '@/features/recipes/components/editor/StepsEditor';
@@ -76,7 +79,22 @@ const STEP_ERROR_KEYS: (keyof DraftErrors)[][] = [
 export default function RecipeFormScreen() {
   const { t, locale } = useI18n();
   const { id } = useLocalSearchParams<{ id?: string }>();
-  const { getRecipe, saveLocalRecipe, status } = useRecipes();
+  const {
+    getRecipe,
+    saveLocalRecipe,
+    status,
+    photoOps,
+    addSyncedPhoto,
+    removeSyncedPhoto,
+    cancelPhotoOp,
+    retryPhotoOp,
+    discardPhotoOp,
+    resumeHeldPhotoOps,
+    discardHeldPhotoOps,
+    resumePhotoOps,
+    ownerKey,
+    isOwnerSessionLive,
+  } = useRecipes();
   const {
     draft,
     sourceRecipe,
@@ -85,6 +103,7 @@ export default function RecipeFormScreen() {
     updateDraft,
     clearDraft,
     getDraftSession,
+    rebaseSourceForEcho,
   } = useRecipeDraft();
 
   const [step, setStep] = useState(0);
@@ -134,9 +153,64 @@ export default function RecipeFormScreen() {
   const pendingIdRef = useRef<string | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
-  // Synced records keep server-managed photos (4B lifecycle) — the
-  // editor shows them read-only; the upload pipeline is not wired in 4C.
+  // Synced records manage photos through immediate store ops (Phase
+  // 4F.2, D1) — the strip below renders confirmed remote photos plus
+  // live op overlays. The local-draft pipeline stays for guest/local
+  // editing only; reorder/replace/cover remain out of scope on wire
+  // (design §7), so the legacy readOnly guards are kept verbatim.
   const photosReadOnly = sourceRecipe != null && isSyncedRecipe(sourceRecipe);
+  const syncedEditing = photosReadOnly && isSyncedRecipe(sourceRecipe) ? sourceRecipe : null;
+
+  // The freshest confirmed record — advanced by the provider's photo-op
+  // observer as echoes land. Falls back to the edit base so the strip
+  // never blanks while the collection is mid-refresh.
+  const liveCandidate = syncedEditing != null ? getRecipe(syncedEditing.id) : undefined;
+  const liveSynced: SyncedRecipe | null =
+    liveCandidate != null && isSyncedRecipe(liveCandidate) ? liveCandidate : syncedEditing;
+  const recipeOps = useMemo(
+    () => photoOps.filter((op) => op.recipeId === syncedEditing?.id),
+    [photoOps, syncedEditing?.id],
+  );
+
+  // P1.3 — editor-base fusion when an echo moves the record's rev:
+  //   echo text == base text → only our photos/rev moved → SILENT rebase
+  //   (the user's typed text is never touched);
+  //   echo text != base text → an EXTERNAL edit happened → conflict
+  //   surface, rebase vetoed — never a silent overwrite of foreign work.
+  const [echoConflict, setEchoConflict] = useState(false);
+  const vetoedEchoRevRef = useRef<number | null>(null);
+  // Session binding of the async picker round-trip: the gesture spans
+  // several awaits (the picker itself, then one persistence per asset).
+  // A logout/re-login in between must NEVER let the OLD session's
+  // selection dispatch against the NEW owner's store — the capture is
+  // re-validated after every await and before every dispatch.
+  useEffect(() => {
+    // `syncedEditing` IS the edit base — rebase replaces it wholesale,
+    // so every comparison runs against the freshest confirmed base.
+    if (syncedEditing == null || liveSynced == null) return;
+    if (liveSynced.id !== syncedEditing.id) return;
+    if (liveSynced.rev === syncedEditing.rev) return;
+    if (vetoedEchoRevRef.current === liveSynced.rev) return;
+    if (sameMutableContent(liveSynced, syncedEditing)) {
+      rebaseSourceForEcho(liveSynced);
+    } else {
+      vetoedEchoRevRef.current = liveSynced.rev;
+      setEchoConflict(true);
+    }
+  }, [syncedEditing, liveSynced, rebaseSourceForEcho]);
+
+  // Hooks must ALL live before the `!draft` early return — the strip's
+  // state is unconditional even though it only renders in synced mode.
+  const syncedCapacityReached = useMemo(() => {
+    if (syncedEditing == null || liveSynced == null) return false;
+    const liveAdds = recipeOps.filter((op) => op.kind === 'photo-add').length;
+    return liveSynced.photos.length + liveAdds >= MAX_RECIPE_PHOTOS;
+  }, [syncedEditing, liveSynced, recipeOps]);
+  const [syncedPhotoError, setSyncedPhotoError] = useState(false);
+  // P2.4 — a discarded op whose bytes still landed server-side must
+  // surface honestly (never hidden): the photo reappears in the record
+  // and the user can remove it through the normal flow.
+  const [landedRemoteNotice, setLandedRemoteNotice] = useState(false);
 
   useFocusEffect(
     useCallback(() => {
@@ -423,6 +497,102 @@ export default function RecipeFormScreen() {
     updateDraft({ photos, coverPhotoId });
   };
 
+  // ── Synced photo ops (Phase 4F.2, D1) — immediate, never tied to
+  // Save. The draft is untouched: ops go straight to the store, their
+  // overlays come from `photoOps`, and confirmed results arrive as
+  // echoes through the provider observer (P1.3 fusion above). ──
+
+  const ingestSynced = async (
+    outcome: Awaited<ReturnType<typeof pickPhotosFromGallery>>,
+    recipeId: string,
+    sessionAtPick: string,
+  ) => {
+    const sessionLive = () => isOwnerSessionLive(sessionAtPick);
+    if (outcome.kind === 'denied') {
+      if (sessionLive()) setPhotoNotice('recipeEditor.photoDenied');
+      return;
+    }
+    if (outcome.kind === 'error') {
+      if (sessionLive()) setPhotoNotice('recipeEditor.photoError');
+      return;
+    }
+    if (outcome.kind !== 'assets') return;
+    // Re-validate right after the picker's await resolved — a session
+    // change during picking voids the whole selection before any copy.
+    if (!sessionLive()) return;
+    // One op per asset — the store enforces capacity fail-closed in
+    // dispatch position (D5), so a copy whose op is rejected stays on
+    // disk as a retained orphan (NEVER auto-deleted, D3): the
+    // user-initiated cleanup flow owns physical deletion.
+    for (const asset of outcome.assets) {
+      let fileName: string;
+      try {
+        fileName = await persistPickedPhoto(asset);
+      } catch {
+        if (sessionLive()) setPhotoNotice('recipeEditor.photoError');
+        continue;
+      }
+      // Re-validate after the persistence await, immediately BEFORE the
+      // dispatch — the copied bytes stay retained on disk either way.
+      if (!sessionLive()) continue;
+      addSyncedPhoto({ recipeId, photoId: createId(), fileName }).catch(() => {
+        if (sessionLive()) setSyncedPhotoError(true);
+      });
+    }
+  };
+
+  const runSyncedPhotoPick = (op: () => ReturnType<typeof pickPhotosFromGallery>) => {
+    if (syncedEditing == null || photoBusyRef.current) return;
+    photoBusyRef.current = true;
+    setPhotosBusy(true);
+    setPhotoNotice(null);
+    setSyncedPhotoError(false);
+    const recipeId = syncedEditing.id;
+    const sessionAtPick = ownerKey;
+    op()
+      .then((outcome) => ingestSynced(outcome, recipeId, sessionAtPick))
+      .catch(() => {
+        if (isOwnerSessionLive(sessionAtPick)) setPhotoNotice('recipeEditor.photoError');
+      })
+      .finally(() => {
+        photoBusyRef.current = false;
+        setPhotosBusy(false);
+      });
+  };
+
+  // D3 — remote deletion NEVER touches the device copy; the dialog
+  // copy says exactly that, in both locales.
+  const confirmRemoveSyncedPhoto = (photoId: string) => {
+    if (syncedEditing == null) return;
+    const recipeId = syncedEditing.id;
+    Alert.alert(
+      t('recipeEditor.photoRemoveConfirmTitle'),
+      t('recipeEditor.photoRemoveConfirmBody'),
+      [
+        { text: t('common.cancel'), style: 'cancel' },
+        {
+          text: t('recipeEditor.photoRemoveConfirmAction'),
+          style: 'destructive',
+          onPress: () => {
+            removeSyncedPhoto({ recipeId, photoId }).catch(() => setSyncedPhotoError(true));
+          },
+        },
+      ],
+    );
+  };
+
+  const opAct = (fn: () => Promise<unknown>) => {
+    fn().catch(() => setSyncedPhotoError(true));
+  };
+
+  const discardOpHonest = (recipeId: string, photoId: string) => {
+    discardPhotoOp(recipeId, photoId)
+      .then((result) => {
+        if (result.remotePhotoPresent) setLandedRemoteNotice(true);
+      })
+      .catch(() => setSyncedPhotoError(true));
+  };
+
   const onSave = async (copyAsNew = false) => {
     // Synchronous guards — a pending photo pipeline or an in-flight
     // write owns the draft; no second save may start.
@@ -551,6 +721,97 @@ export default function RecipeFormScreen() {
                 draft={draft}
                 errors={errors}
                 onPatch={patchDraft}
+                syncedStrip={
+                  syncedEditing != null && liveSynced != null ? (
+                    <View>
+                      <SyncedPhotoStrip
+                        photos={liveSynced.photos}
+                        coverPhotoId={liveSynced.coverPhotoId ?? null}
+                        ops={recipeOps}
+                        capacityReached={syncedCapacityReached}
+                        busy={photosBusy}
+                        onPickGallery={() =>
+                          runSyncedPhotoPick(() =>
+                            // D5 — the picker limit counts in-flight adds
+                            // too; the store re-validates fail-closed in
+                            // dispatch position regardless.
+                            pickPhotosFromGallery(
+                              Math.max(
+                                1,
+                                MAX_RECIPE_PHOTOS -
+                                  liveSynced.photos.length -
+                                  recipeOps.filter((op) => op.kind === 'photo-add').length,
+                              ),
+                            ),
+                          )
+                        }
+                        onCaptureCamera={() => runSyncedPhotoPick(capturePhotoFromCamera)}
+                        onRemove={confirmRemoveSyncedPhoto}
+                        onCancelOp={(photoId) =>
+                          opAct(() => cancelPhotoOp(syncedEditing.id, photoId))
+                        }
+                        onRetryOp={(photoId) =>
+                          // §4 — capture the revision the user was
+                          // seeing AT THE GESTURE: the store validates
+                          // it inside the queue, so a stale/replayed
+                          // gesture can never mint a second extension.
+                          opAct(() =>
+                            retryPhotoOp(
+                              syncedEditing.id,
+                              photoId,
+                              recipeOps.find((op) => op.photoId === photoId)?.revision,
+                            ),
+                          )
+                        }
+                        onDiscardOp={(photoId) => discardOpHonest(syncedEditing.id, photoId)}
+                        limitHint={t('recipeEditor.photoLimitHint')}
+                      />
+                      {/* D1 — permanent non-undoability copy, synced editors
+                          only: discarding TEXT never reverts photo ops. */}
+                      <AppText
+                        variant="caption"
+                        color="textSecondary"
+                        testID="synced-photos-immediate-hint"
+                        style={styles.immediateHint}
+                      >
+                        {t('recipeEditor.photosImmediateHint')}
+                      </AppText>
+                      {photoNotice ? (
+                        <AppText variant="caption" color="error" testID="synced-photos-notice">
+                          {t(photoNotice)}
+                        </AppText>
+                      ) : null}
+                      {syncedPhotoError ? (
+                        <AppText variant="caption" color="error" testID="synced-photos-error">
+                          {t('recipeEditor.photoError')}
+                        </AppText>
+                      ) : null}
+                      {/* P2.4 — cancelled ops never auto-resume; the copy
+                          says so explicitly (E4F.35), the tile actions
+                          offer the explicit re-drive or discard. */}
+                      {recipeOps.some((op) => op.cancelled) ? (
+                        <AppText
+                          variant="caption"
+                          color="textSecondary"
+                          accessibilityLiveRegion="polite"
+                          testID="synced-photos-cancelled-note"
+                        >
+                          {t('recipeEditor.photoCancelled')}
+                        </AppText>
+                      ) : null}
+                      {landedRemoteNotice ? (
+                        <AppText
+                          variant="caption"
+                          color="textSecondary"
+                          accessibilityLiveRegion="polite"
+                          testID="synced-photos-landed-note"
+                        >
+                          {t('recipeEditor.photoLandedRemote')}
+                        </AppText>
+                      ) : null}
+                    </View>
+                  ) : undefined
+                }
                 photoHandlers={{
                   onPickGallery: () =>
                     runPhotoOp(() =>
@@ -594,6 +855,70 @@ export default function RecipeFormScreen() {
         {/* Footer stays pinned above the system nav bar and the keyboard
             — navigation actions are never scrolled out of reach. */}
         <View style={styles.footer}>
+          {syncedEditing != null &&
+          recipeOps.some((op) => op.state === 'held' || op.state === 'recovery-pending') ? (
+            <View style={styles.bannerRow}>
+              {recipeOps.some((op) => op.state === 'held') ? (
+                <View accessibilityLiveRegion="polite" testID="photo-chain-held-banner">
+                  <AppText variant="caption" color="error">
+                    {t('recipeEditor.photoChainHeld')}
+                  </AppText>
+                  <View style={styles.bannerActions}>
+                    <Button
+                      title={t('recipeEditor.photoChainHeldRetry')}
+                      variant="secondary"
+                      onPress={() => opAct(() => resumeHeldPhotoOps(syncedEditing.id))}
+                      testID="photo-chain-held-retry"
+                    />
+                    <Button
+                      title={t('recipeEditor.photoChainHeldDiscard')}
+                      variant="ghost"
+                      onPress={() => opAct(() => discardHeldPhotoOps(syncedEditing.id))}
+                      testID="photo-chain-held-discard"
+                    />
+                  </View>
+                </View>
+              ) : null}
+              {recipeOps.some((op) => op.state === 'recovery-pending') ? (
+                <View accessibilityLiveRegion="polite" testID="photo-recovery-banner">
+                  <AppText variant="caption" color="error">
+                    {t('recipeEditor.photoRecovery')}
+                  </AppText>
+                  <AppText variant="caption" color="textSecondary">
+                    {recipeOps.some(
+                      (op) => op.state === 'recovery-pending' && op.retryOfferable !== false,
+                    )
+                      ? t('recipeEditor.photoRecoveryHint')
+                      : t('recipeEditor.photoRecoveryCappedHint')}
+                  </AppText>
+                  {/* DEFECTO-2 audit: the resume action renders ONLY when at
+                      least one recovery-pending op is actually resumable —
+                      capped ops (8 committed signs) are skipped by the store,
+                      so a blanket button would be an inert action. Mixed
+                      batches still resume only the eligible ones. */}
+                  {recipeOps.some(
+                    (op) => op.state === 'recovery-pending' && op.retryOfferable !== false,
+                  ) ? (
+                    <View style={styles.bannerActions}>
+                      <Button
+                        title={t('recipeEditor.photoRecoveryResume')}
+                        variant="secondary"
+                        onPress={() => opAct(() => resumePhotoOps(syncedEditing.id))}
+                        testID="photo-recovery-resume"
+                      />
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+          {echoConflict ? (
+            <View accessibilityLiveRegion="polite" testID="echo-conflict-banner">
+              <AppText variant="caption" color="error">
+                {t('recipeEditor.echoConflict')}
+              </AppText>
+            </View>
+          ) : null}
           {saveBlocked ? (
             <AppText variant="caption" color="error" testID="form-save-blocked">
               {t('recipeEditor.saveBlocked')}
@@ -670,4 +995,7 @@ const styles = StyleSheet.create({
   copyRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' },
   navRow: { flexDirection: 'row', gap: spacing.sm, alignItems: 'center', flexWrap: 'wrap' },
   navSpacer: { flex: 1 },
+  immediateHint: { marginTop: spacing.xs },
+  bannerRow: { gap: spacing.xs, paddingBottom: spacing.xs },
+  bannerActions: { flexDirection: 'row', gap: spacing.sm, alignItems: 'center' },
 });

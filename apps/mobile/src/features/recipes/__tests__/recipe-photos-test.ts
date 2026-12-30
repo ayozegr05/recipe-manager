@@ -30,6 +30,18 @@ jest.mock('expo-image-manipulator', () => ({
 }));
 
 const mockFiles = new Map<string, string>();
+// PR51 DEFECT-1 regression controls — emulate the physical device's
+// deferred write visibility: `copy()` lands the bytes but a fresh stat
+// stays false for the next `deferVisibilityStats` reads (or forever
+// when `copyLandsBytes` is false — a write that never materializes).
+const fsControl = {
+  deferVisibilityStats: 0,
+  copyLandsBytes: true,
+  statsSinceCopy: -1,
+  existsReads: 0,
+  existsThrows: false,
+  copyThrows: false,
+};
 jest.mock('expo-file-system', () => {
   class MockFile {
     uri: string;
@@ -41,10 +53,20 @@ jest.mock('expo-file-system', () => {
       this.name = this.uri.split('/').pop() ?? '';
     }
     get exists() {
+      fsControl.existsReads += 1;
+      if (fsControl.existsThrows) throw new Error('stat failure');
+      if (fsControl.statsSinceCopy >= 0) {
+        fsControl.statsSinceCopy += 1;
+        if (fsControl.statsSinceCopy <= fsControl.deferVisibilityStats) return false;
+      }
       return mockFiles.has(this.uri);
     }
     copy(target: MockFile) {
-      mockFiles.set(target.uri, mockFiles.get(this.uri) ?? 'copied');
+      if (fsControl.copyThrows) throw new Error('copy failure');
+      if (fsControl.copyLandsBytes) {
+        mockFiles.set(target.uri, mockFiles.get(this.uri) ?? 'copied');
+      }
+      fsControl.statsSinceCopy = 0;
     }
     delete() {
       mockFiles.delete(this.uri);
@@ -79,7 +101,12 @@ const asset = (w = 4000, h = 3000) => ({
 beforeEach(() => {
   jest.clearAllMocks();
   mockFiles.clear();
-  mockUuidCounter = 0;
+  fsControl.deferVisibilityStats = 0;
+  fsControl.copyLandsBytes = true;
+  fsControl.statsSinceCopy = -1;
+  fsControl.existsReads = 0;
+  fsControl.existsThrows = false;
+  fsControl.copyThrows = false;
 });
 
 describe('pickPhotosFromGallery', () => {
@@ -331,5 +358,93 @@ describe('computePhotoKeepSet — references ∪ protected ∪ registries (E4D.9
     const clean = computePhotoKeepSet({ references: [], protectedNames: new Set() });
     if (clean.status !== 'ok') throw new Error('unreachable');
     expect(clean.keep.has('never-protected.jpg')).toBe(false);
+  });
+});
+describe('persistPickedPhoto — verify-after-write (PR51 DEFECT-1, audit round 2)', () => {
+  // Physical-device provenance: `File.copy()` completes on the JS thread
+  // before the bytes are observable to a fresh stat. Three outcomes must
+  // stay separate: copy() FAILURE (partial artifact — existing cleanup),
+  // copy COMPLETED with visibility still uncertain (bytes potentially
+  // valid — NEVER deleted, protected as uncertain), and stat errors
+  // during the wait (unknown, not absent).
+  it('resolves only once the copied bytes are observable to a fresh stat', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    fsControl.deferVisibilityStats = 3; // first three stats after copy lie
+    const readsBefore = fsControl.existsReads;
+    const name = await persistPickedPhoto(asset(800, 600));
+    expect(mockFiles.has(`doc/recipe-photos/${name}`)).toBe(true);
+    expect(fsControl.existsReads - readsBefore).toBeGreaterThanOrEqual(4);
+    expect(photoProtectionRegistries().uncertain.has(name)).toBe(false);
+  });
+
+  it('positive control — visible-at-once write succeeds with no uncertain marking', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    const started = Date.now();
+    const name = await persistPickedPhoto(asset(800, 600));
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(mockFiles.has(`doc/recipe-photos/${name}`)).toBe(true);
+    expect(photoProtectionRegistries().uncertain.has(name)).toBe(false);
+  });
+
+  it('copy completed but invisible until timeout: file retained intact + uncertain, never deleted', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    // exists=false for the whole wait — visibility flips true only
+    // AFTER the rejection (the device-proven late-landing pattern).
+    fsControl.deferVisibilityStats = 100000;
+    await expect(persistPickedPhoto(asset(800, 600))).rejects.toThrow(
+      'photo write visibility uncertain',
+    );
+    // The bytes are intact — the rejection path never touched them.
+    expect([...mockFiles.keys()].some((k) => k.startsWith('doc/recipe-photos/uuid-'))).toBe(true);
+    const name = [...mockFiles.keys()]
+      .map((k) => k.split('/').pop()!)
+      .find((k) => k.startsWith('uuid-'))!;
+    expect(photoProtectionRegistries().uncertain.has(name)).toBe(true);
+    // Visibility flips true right after the timeout — the stat now
+    // confirms what the bytes already proved: a VALID copy survived.
+    fsControl.deferVisibilityStats = 0;
+    fsControl.statsSinceCopy = -1;
+    expect(mockFiles.has(`doc/recipe-photos/${name}`)).toBe(true);
+  }, 10000);
+
+  it('throwing stats during the wait are unknown-not-absent: copy retained + uncertain', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    fsControl.existsThrows = true;
+    await expect(persistPickedPhoto(asset(800, 600))).rejects.toThrow(
+      'photo write visibility uncertain',
+    );
+    fsControl.existsThrows = false;
+    const name = [...mockFiles.keys()]
+      .map((k) => k.split('/').pop()!)
+      .find((k) => k.startsWith('uuid-'))!;
+    expect(mockFiles.has(`doc/recipe-photos/${name}`)).toBe(true);
+    expect(photoProtectionRegistries().uncertain.has(name)).toBe(true);
+  }, 10000);
+
+  it('visibility resolving AT the error boundary is a success, never uncertain', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    // Stats lie until exactly the boundary region — the definitive
+    // boundary stat must still be able to confirm the write.
+    fsControl.deferVisibilityStats = 1;
+    const name = await persistPickedPhoto(asset(800, 600));
+    expect(mockFiles.has(`doc/recipe-photos/${name}`)).toBe(true);
+    expect(photoProtectionRegistries().uncertain.has(name)).toBe(false);
+  });
+
+  it('copy() failure is NOT the visibility path: original error, no uncertain protection of nothing', async () => {
+    mockManipulate.mockResolvedValue({ uri: 'tmp://normalized' });
+    mockFiles.set('tmp://normalized', 'pixels');
+    fsControl.copyThrows = true;
+    const uncertainBefore = photoProtectionRegistries().uncertain.size;
+    await expect(persistPickedPhoto(asset(800, 600))).rejects.toThrow('copy failure');
+    // No bytes ever landed — nothing valid to protect: the registry
+    // must not grow for this file (other tests legitimately populate it).
+    expect(photoProtectionRegistries().uncertain.size).toBe(uncertainBefore);
+    expect([...mockFiles.keys()].some((k) => k.startsWith('doc/recipe-photos/'))).toBe(false);
   });
 });

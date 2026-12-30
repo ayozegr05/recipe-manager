@@ -26,7 +26,9 @@ import {
 import {
   createRemoteRecipeStore,
   RemoteRecipeStoreError,
+  type PendingPhotoOp,
   type RemoteOwner,
+  type RemoteRecipeStore,
   type RemoteRecipeStoreDeps,
 } from './remote-recipe-store';
 import type { RecipesApi } from './sync-client';
@@ -76,6 +78,27 @@ export interface RecipesAuthSeam {
 }
 
 interface RecipesContextValue {
+  /**
+   * Session binding token (`gen|sid|userId`, 'guest' for the local
+   * store). Async user gestures (the photo picker round-trip spans
+   * several awaits) capture it at start and re-validate before every
+   * dispatch: a selection minted under a previous session must never
+   * dispatch against a NEW owner's store after logout/re-login.
+   */
+  ownerKey: string;
+  /**
+   * Live oracle for async gesture continuations: true iff the session
+   * key captured when the gesture started still matches the CURRENT
+   * owner binding. Reads the provider-level binding at call time —
+   * independent of the calling component's lifecycle: a continuation
+   * whose editor unmounted mid-gesture (the photo picker round-trip
+   * spans several awaits) still revalidates against the live session
+   * here, and dies after a logout/re-login instead of dispatching
+   * against the NEW owner's store. Live as long as this provider is
+   * mounted — it outlives every editor; on full app teardown the
+   * process itself is going away.
+   */
+  isOwnerSessionLive(sessionKey: string): boolean;
   status: RecipesStatus;
   /** Demo first, then owned — stable merge order. */
   recipes: Recipe[];
@@ -119,6 +142,34 @@ interface RecipesContextValue {
    * `status:'unavailable'` for guests and non-remote stores.
    */
   migration: MigrationSurface;
+  /**
+   * Surfaced durable state of every photo intent (Phase 4F.2) — polled
+   * from the bound remote store; empty for guests. Ops settle inside
+   * the store's serialized queue with no user interaction, so this
+   * state is the ONLY way the UI observes them (design §3.5/D4).
+   */
+  photoOps: PendingPhotoOp[];
+  /**
+   * Immediate photo ops on synced records (Phase 4F.2, D1) — never
+   * tied to the editor's Save. Same binding discipline as writes: the
+   * originating store is captured before the await and re-validated
+   * before ANY state mutation; a dead owner commits nothing local.
+   * Guests reject `'invalid'` — synced records never exist there.
+   */
+  addSyncedPhoto(input: { recipeId: string; photoId: string; fileName: string }): Promise<void>;
+  removeSyncedPhoto(input: { recipeId: string; photoId: string }): Promise<void>;
+  /** P2.4 — synchronous in-memory veto + durable cancellation. */
+  cancelPhotoOp(recipeId: string, photoId: string): Promise<{ durable: boolean }>;
+  /** Explicit re-drive of an uncertain/cancelled op — stable photoId. */
+  retryPhotoOp(recipeId: string, photoId: string, expectedRevision?: number): Promise<void>;
+  /** LOCAL consume — probes once so a late landing surfaces honestly. */
+  discardPhotoOp(recipeId: string, photoId: string): Promise<{ remotePhotoPresent: boolean }>;
+  /** P2.1 — user-authorized re-fence of every held op of the recipe. */
+  resumeHeldPhotoOps(recipeId: string): Promise<void>;
+  /** LOCAL consume of every held op of the recipe — zero traffic. */
+  discardHeldPhotoOps(recipeId: string): Promise<void>;
+  /** P2.4 — explicit authorization of recovery-pending ops (global). */
+  resumePhotoOps(recipeId?: string): Promise<void>;
 }
 
 const RecipesContext = createContext<RecipesContextValue | null>(null);
@@ -145,6 +196,8 @@ export interface RecipesProviderProps extends PropsWithChildren {
   migrationEngineFactory?: Parameters<typeof useMigrationController>[0]['engineFactory'];
   /** Test seam — migration poll interval override (ms). */
   migrationPollIntervalMs?: number;
+  /** Test seam — photo-ops observer poll interval override (ms, 4F.2). */
+  photoOpsPollIntervalMs?: number;
 }
 
 export function RecipesProvider({
@@ -157,6 +210,7 @@ export function RecipesProvider({
   migrationPhotoDeps,
   migrationEngineFactory,
   migrationPollIntervalMs,
+  photoOpsPollIntervalMs,
 }: RecipesProviderProps) {
   const contextAuth = useAuthOptional();
   const auth = injectedAuth !== undefined ? injectedAuth : contextAuth;
@@ -213,6 +267,12 @@ export function RecipesProvider({
   storeRef.current = store;
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
+  // Stable identity + call-time read: closures captured by async
+  // gestures outlive their component and must consult the LIVE binding.
+  const isOwnerSessionLive = useCallback(
+    (sessionKey: string) => ownerKeyRef.current === sessionKey,
+    [],
+  );
   // The confirmed collection — tagged with the ownerKey it belongs to.
   // State is mutated ONLY at points where the store confirmed a write
   // (hydration, save, remove, store-applied error state), never during
@@ -282,6 +342,83 @@ export function RecipesProvider({
     },
     [commitBound],
   );
+
+  /**
+   * Narrow a store to the remote implementation — photo ops exist only
+   * there. Structural check: the local guest store simply lacks them.
+   */
+  const asRemote = useCallback(
+    (store: RecipeStore): RemoteRecipeStore | null =>
+      typeof (store as RemoteRecipeStore).addSyncedPhoto === 'function'
+        ? (store as RemoteRecipeStore)
+        : null,
+    [],
+  );
+
+  /**
+   * Fold the store's confirmed cache + photo intents into provider
+   * state (Phase 4F.2). Photo ops settle inside the store's serialized
+   * queue — possibly long after the initiating screen unmounted (D4)
+   * or after a restart-recovered authorization — so observation cannot
+   * rely on the op's own promise. Both the poll and the post-op
+   * commits funnel through here: commits happen only while the
+   * originating store still owns the binding, and only when the
+   * content actually changed (cheap serialized keys — collections are
+   * small), so idle polling costs no renders.
+   */
+  const [photoOps, setPhotoOps] = useState<PendingPhotoOp[]>([]);
+  const photoOpsKeyRef = useRef('');
+  const refreshFromStore = useCallback(
+    (store: RecipeStore) => {
+      const remote = asRemote(store);
+      if (remote == null) return;
+      if (storeRef.current !== store) return;
+      const ops = remote.pendingPhotoOps();
+      const opsKey = JSON.stringify(ops);
+      if (opsKey !== photoOpsKeyRef.current) {
+        photoOpsKeyRef.current = opsKey;
+        setPhotoOps(ops);
+      }
+      if (boundRef.current.key !== ownerKeyRef.current) return;
+      const snap = remote.snapshotRecipes();
+      const current = boundRef.current.recipes;
+      const changed =
+        snap.length !== current.length ||
+        snap.some((r, i) => {
+          const b = current[i];
+          return (
+            b == null ||
+            b.id !== r.id ||
+            (b as { rev?: number }).rev !== r.rev ||
+            b.updatedAt !== r.updatedAt ||
+            JSON.stringify(b.photos) !== JSON.stringify(r.photos) ||
+            (b as { pendingSync?: boolean }).pendingSync !== r.pendingSync ||
+            (b as { conflicted?: boolean }).conflicted !== r.conflicted
+          );
+        });
+      if (changed) {
+        commitBound(ownerKeyRef.current, snap.length > 0 ? 'ready' : 'empty', snap);
+      }
+    },
+    [asRemote, commitBound],
+  );
+
+  // Polling observer — same cadence discipline as the migration
+  // controller. Only remote stores produce anything; guests skip.
+  useEffect(() => {
+    const store = storeRef.current;
+    if (asRemote(store) == null) {
+      if (photoOpsKeyRef.current !== '') {
+        photoOpsKeyRef.current = '';
+        setPhotoOps([]);
+      }
+      return;
+    }
+    const tick = () => refreshFromStore(store);
+    tick();
+    const id = setInterval(tick, photoOpsPollIntervalMs ?? 750);
+    return () => clearInterval(id);
+  }, [store, asRemote, refreshFromStore, photoOpsPollIntervalMs]);
 
   const saveLocalRecipe = useCallback(
     async (recipe: OwnedRecipe) => {
@@ -423,6 +560,78 @@ export function RecipesProvider({
     [commitBound, settleRejection],
   );
 
+  /**
+   * Shared binding discipline for the photo-op surface (Phase 4F.2):
+   * capture the originating store BEFORE the await; re-validate it
+   * still owns the binding before committing anything local; on
+   * rejection, still fold store-applied state (a 409 may carry the
+   * server record). `run` receives the narrowed remote store.
+   */
+  const runPhotoOp = useCallback(
+    async <T,>(run: (remote: RemoteRecipeStore) => Promise<T>): Promise<T> => {
+      const store = storeRef.current;
+      const remote = asRemote(store);
+      if (remote == null) {
+        throw new RemoteRecipeStoreError('invalid', 'photo ops require a synced store');
+      }
+      let result: T;
+      try {
+        result = await run(remote);
+      } catch (e) {
+        settleRejection(store, e);
+        refreshFromStore(store);
+        throw e;
+      }
+      if (storeRef.current !== store) {
+        throw new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
+      }
+      // The settlement (echo-applied cache, consumed intents) is
+      // folded eagerly — the poll would catch it within one tick, but
+      // the initiating screen should reflect it in the same frame chain.
+      refreshFromStore(store);
+      return result;
+    },
+    [asRemote, settleRejection, refreshFromStore],
+  );
+
+  const addSyncedPhoto = useCallback(
+    (input: { recipeId: string; photoId: string; fileName: string }) =>
+      runPhotoOp((remote) => remote.addSyncedPhoto(input)).then(() => undefined),
+    [runPhotoOp],
+  );
+  const removeSyncedPhoto = useCallback(
+    (input: { recipeId: string; photoId: string }) =>
+      runPhotoOp((remote) => remote.removeSyncedPhoto(input)),
+    [runPhotoOp],
+  );
+  const cancelPhotoOp = useCallback(
+    (recipeId: string, photoId: string) =>
+      runPhotoOp((remote) => remote.cancelPhotoOp(recipeId, photoId)),
+    [runPhotoOp],
+  );
+  const retryPhotoOp = useCallback(
+    (recipeId: string, photoId: string, expectedRevision?: number) =>
+      runPhotoOp((remote) => remote.retryPhotoOp(recipeId, photoId, expectedRevision)),
+    [runPhotoOp],
+  );
+  const discardPhotoOp = useCallback(
+    (recipeId: string, photoId: string) =>
+      runPhotoOp((remote) => remote.discardPhotoOp(recipeId, photoId)),
+    [runPhotoOp],
+  );
+  const resumeHeldPhotoOps = useCallback(
+    (recipeId: string) => runPhotoOp((remote) => remote.resumeHeldPhotoOps(recipeId)),
+    [runPhotoOp],
+  );
+  const discardHeldPhotoOps = useCallback(
+    (recipeId: string) => runPhotoOp((remote) => remote.discardHeldPhotoOps(recipeId)),
+    [runPhotoOp],
+  );
+  const resumePhotoOps = useCallback(
+    (recipeId?: string) => runPhotoOp((remote) => remote.resumePhotoOps(recipeId)),
+    [runPhotoOp],
+  );
+
   const getRecipe = useCallback(
     (id: string | undefined): Recipe | undefined => {
       if (id == null) return undefined;
@@ -433,6 +642,8 @@ export function RecipesProvider({
 
   const value = useMemo<RecipesContextValue>(
     () => ({
+      ownerKey,
+      isOwnerSessionLive,
       status,
       recipes: [...DEMO_RECIPES, ...localRecipes],
       localRecipes,
@@ -445,8 +656,19 @@ export function RecipesProvider({
       retryPendingWrite,
       discardPendingWrite,
       migration,
+      photoOps,
+      addSyncedPhoto,
+      removeSyncedPhoto,
+      cancelPhotoOp,
+      retryPhotoOp,
+      discardPhotoOp,
+      resumeHeldPhotoOps,
+      discardHeldPhotoOps,
+      resumePhotoOps,
     }),
     [
+      ownerKey,
+      isOwnerSessionLive,
       status,
       localRecipes,
       syncState,
@@ -458,6 +680,15 @@ export function RecipesProvider({
       retryPendingWrite,
       discardPendingWrite,
       migration,
+      photoOps,
+      addSyncedPhoto,
+      removeSyncedPhoto,
+      cancelPhotoOp,
+      retryPhotoOp,
+      discardPhotoOp,
+      resumeHeldPhotoOps,
+      discardHeldPhotoOps,
+      resumePhotoOps,
     ],
   );
   return <RecipesContext.Provider value={value}>{children}</RecipesContext.Provider>;

@@ -202,6 +202,14 @@ export interface PendingPhotoOp {
   attempts: number;
   markedAt: number;
   fileName?: string;
+  /** Durable revision of the intent — the UI captures it at gesture
+   *  time and passes it back to retryPhotoOp (anti double-tap, §4). */
+  revision?: number;
+  /** Consumed sign slots (any source, excluding released) — evidence. */
+  signsCommitted?: number;
+  /** False when the absolute sign cap is reached: retry would be inert,
+   *  so no honest surface may offer it (DEFECTO-2 §6). */
+  retryOfferable?: boolean;
 }
 
 /** A surfaced create intent — what `pendingCreates()` exposes. */
@@ -245,6 +253,38 @@ export type PhotoOpState = 'active' | 'recovery-pending' | 'held';
  * traffic until explicit user authorization, P2.4/P2.3-v4), `held`
  * (chain halted by a foreign-write conflict, P2.1).
  */
+/**
+ * DEFECTO-2 v4 — durable sign-budget accounting. Every unit of budget
+ * is a permission to dispatch ONE sign; every unit is RESERVED durably
+ * BEFORE the sign flies. `slots` is append-only evidence: a recovered
+ * `reserved` slot always consumes (no durable proof of non-dispatch
+ * can exist post-crash); `released` may only be written by the live
+ * process that witnessed the pre-flight failure in its own session.
+ */
+export interface BudgetSlot {
+  seq: number;
+  reservedAt: number;
+  source: 'automatic' | 'migrated-excess' | { extensionId: string };
+  outcome: 'reserved' | 'released' | 'sign-lost' | 'bound';
+  generation?: string;
+}
+
+/** Explicit user authorization — durable unique identity, bound to the
+ *  revision the gesture was captured against (double-tap/replay safe). */
+export interface BudgetExtension {
+  extensionId: string;
+  mintedAt: number;
+  boundRevision: number;
+}
+
+export interface PhotoSignBudget {
+  /** Single-application guard of the §9 migration. */
+  budgetVersion: number;
+  automaticGranted: number;
+  extensions: BudgetExtension[];
+  slots: BudgetSlot[];
+}
+
 export interface PendingPhotoAddIntent {
   kind: 'photo-add';
   recipeId: string;
@@ -259,6 +299,12 @@ export interface PendingPhotoAddIntent {
   markedAt: number;
   attempts: PhotoAttempt[];
   state: PhotoOpState;
+  /** Monotonic durable revision — bumped in the same commit as every
+   *  reactivation; explicit authorizations are validated against it. */
+  revision?: number;
+  /** Sign budget accounting — absent ONLY in pre-v4 legacy files, which
+   *  are migrated at hydrate (§9); always present on live intents. */
+  budget?: PhotoSignBudget;
   /** Durable explicit cancellation — a permanent traffic veto (P2.4). */
   cancelledAt?: number;
   settlement?: Settlement;
@@ -362,15 +408,18 @@ export interface RemoteRecipeStore extends RecipeStore {
    * ONLY way a photo op dispatches after a restart. Requires owner
    * binding + writes allowed + staging present per op; ops failing a
    * requirement stay recovery-pending (or settle unresolved honestly).
+   * When `recipeId` is given the authorization is scoped to that
+   * recipe's ops ONLY — an editor consenting to what it sees must
+   * never silently re-arm another recipe's pending deletions.
    */
-  resumePhotoOps(): Promise<void>;
+  resumePhotoOps(recipeId?: string): Promise<void>;
   /**
    * Explicit retry of an uncertain/failed/cancelled op: same stable
    * photoId, attempts history PRESERVED (late landings of pre-cancel
    * generations are still reconciled as our own). Clears the durable
    * cancellation for a photo-add the user deliberately re-drives.
    */
-  retryPhotoOp(recipeId: string, photoId: string): Promise<void>;
+  retryPhotoOp(recipeId: string, photoId: string, expectedRevision?: number): Promise<void>;
   /**
    * LOCAL consume of an op — cancels nothing server-side; a late
    * landing is probed once so the honest remote state surfaces in the
@@ -387,6 +436,13 @@ export interface RemoteRecipeStore extends RecipeStore {
   discardHeldPhotoOps(recipeId: string): Promise<void>;
   /** Surfaced durable state of every photo intent (4F.2 consumes this). */
   pendingPhotoOps(): PendingPhotoOp[];
+  /**
+   * Read-only snapshot of the confirmed cache (4F.2 observation) — a
+   * shallow array copy; records themselves are never mutated in place
+   * by the echo-applier, so reference identity already detects change.
+   * Purely additive read: no write path, no lock, no traffic.
+   */
+  snapshotRecipes(): SyncedRecipe[];
 }
 
 /**
@@ -481,6 +537,136 @@ function isValidPhotoIntentCommon(p: Record<string, unknown>): boolean {
 }
 
 /** Full validation — a malformed photo intent corrupts the whole file (fail closed). */
+function isValidBudgetSlot(s: unknown): boolean {
+  if (!isPlainObject(s)) return false;
+  const src = s.source;
+  const srcOk =
+    src === 'automatic' ||
+    src === 'migrated-excess' ||
+    (isPlainObject(src) &&
+      typeof (src as Record<string, unknown>).extensionId === 'string' &&
+      ((src as Record<string, unknown>).extensionId as string).length > 0);
+  return (
+    Number.isInteger(s.seq) &&
+    (s.seq as number) >= 1 &&
+    typeof s.reservedAt === 'number' &&
+    Number.isFinite(s.reservedAt) &&
+    srcOk &&
+    typeof s.outcome === 'string' &&
+    ['reserved', 'released', 'sign-lost', 'bound'].includes(s.outcome) &&
+    (s.generation == null || typeof s.generation === 'string')
+  );
+}
+
+function isValidBudget(b: unknown): boolean {
+  return (
+    isPlainObject(b) &&
+    b.budgetVersion === 1 &&
+    typeof b.automaticGranted === 'number' &&
+    Array.isArray(b.extensions) &&
+    (b.extensions as unknown[]).every(
+      (e) =>
+        isPlainObject(e) &&
+        typeof e.extensionId === 'string' &&
+        e.extensionId.length > 0 &&
+        typeof e.mintedAt === 'number' &&
+        Number.isFinite(e.mintedAt) &&
+        Number.isInteger(e.boundRevision) &&
+        (e.boundRevision as number) >= 0,
+    ) &&
+    Array.isArray(b.slots) &&
+    (b.slots as unknown[]).every(isValidBudgetSlot)
+  );
+}
+
+/**
+ * Accounting coherence invariants of the v4 design (audit hardening) —
+ * shape alone is not enough: a crafted intent with 8 attempts but empty
+ * slots would otherwise launder fresh budget. Fail-closed rules:
+ *
+ *  1. `seq` is exactly 1..N in order.
+ *  2. A slot carries a generation IFF it is `bound` — legitimate
+ *     `sign-lost`/`reserved`/`released` slots never have one.
+ *  3. attempts ↔ bound slots are in 1:1 correspondence by generation
+ *     (the binding is written in the same atomic commit as the attempt,
+ *     so no coherent durable state can violate this).
+ *  4. automatic-source slots never exceed automaticGranted; slots
+ *     referencing an extension never exceed the extension's units and
+ *     must reference a minted extension.
+ *  5. extensionIds are unique; boundRevisions are unique and strictly
+ *     below the current revision (minting is transactional with the
+ *     reactivation bump).
+ *  6. a present budget REQUIRES a present valid revision — post-v4
+ *     intents always carry both in the same commit.
+ *
+ * Any inconsistency corrupts the file (fail closed): traffic blocked,
+ * history and files fully conserved — nothing is ever dropped or
+ * "repaired" by rewriting evidence.
+ */
+function isValidBudgetCoherent(
+  b: Record<string, unknown>,
+  attempts: unknown[],
+  revision: unknown,
+): boolean {
+  if (!Number.isInteger(revision) || (revision as number) < 0) return false;
+  const rev = revision as number;
+  const slots = b.slots as Record<string, unknown>[];
+  const extensions = b.extensions as Record<string, unknown>[];
+  // 1 — seq 1..N in order
+  for (let i = 0; i < slots.length; i += 1) {
+    if (slots[i]!.seq !== i + 1) return false;
+  }
+  // 2 — generation ⟺ bound
+  for (const slot of slots) {
+    const hasGen = typeof slot.generation === 'string' && slot.generation.length > 0;
+    if (hasGen !== (slot.outcome === 'bound')) return false;
+  }
+  // 3 — attempts ↔ bound slots 1:1 by generation (multiset equality)
+  const attemptGens = (attempts as { generation: string }[]).map((a) => a.generation).sort();
+  const boundGens = slots
+    .filter((x) => x.outcome === 'bound')
+    .map((x) => x.generation as string)
+    .sort();
+  if (attemptGens.length !== boundGens.length) return false;
+  for (let i = 0; i < attemptGens.length; i += 1) {
+    if (attemptGens[i] !== boundGens[i]) return false;
+  }
+  // 4 — per-source ceilings. CONSUMPTION rule aligned with the runtime
+  // (slotConsumes): `released` slots stay in the append-only history as
+  // evidence but NEVER consume budget — a live witness proved no byte
+  // flew. `reserved`, `sign-lost` and `bound` do consume. References
+  // and structural rules above still apply to every slot, released or not.
+  const consumes = (x: Record<string, unknown>): boolean => x.outcome !== 'released';
+  const automaticGranted = b.automaticGranted as number;
+  if (automaticGranted !== 2) return false; // the design grants exactly 2 — anything else is crafted
+  if (slots.filter((x) => x.source === 'automatic' && consumes(x)).length > automaticGranted) {
+    return false;
+  }
+  const extIds = new Set(extensions.map((e) => e.extensionId as string));
+  for (const slot of slots) {
+    if (typeof slot.source === 'object' && slot.source != null) {
+      const id = (slot.source as { extensionId: string }).extensionId;
+      if (!extIds.has(id)) return false;
+      const used = slots.filter(
+        (x) =>
+          typeof x.source === 'object' &&
+          x.source != null &&
+          (x.source as { extensionId: string }).extensionId === id &&
+          consumes(x),
+      ).length;
+      if (used > 2) return false;
+    }
+  }
+  // 5 — unique ids and boundRevisions strictly below the current revision
+  if (extIds.size !== extensions.length) return false;
+  const boundRevs = extensions.map((e) => e.boundRevision as number);
+  if (new Set(boundRevs).size !== boundRevs.length) return false;
+  for (const br of boundRevs) {
+    if (br >= rev) return false;
+  }
+  return true;
+}
+
 function isValidPhotoIntent(p: Record<string, unknown>): boolean {
   if (!isValidPhotoIntentCommon(p)) return false;
   if (p.kind === 'photo-add') {
@@ -496,7 +682,23 @@ function isValidPhotoIntent(p: Record<string, unknown>): boolean {
       typeof p.stagingKey === 'string' &&
       SAFE_ID.test(p.stagingKey) &&
       Array.isArray(p.attempts) &&
-      (p.attempts as unknown[]).every(isValidPhotoAttempt)
+      (p.attempts as unknown[]).every(isValidPhotoAttempt) &&
+      // DEFECTO-2 v4: absent budget/revision is the legacy pre-v4 shape
+      // (migrated at hydrate, §9); when present they must be well-formed
+      // AND accounting-coherent — corruption fails closed (traffic
+      // blocked, history and files conserved).
+      (p.revision == null || (Number.isInteger(p.revision) && (p.revision as number) >= 0)) &&
+      // Budget and revision are born in the SAME atomic commit — a
+      // revision with no budget is never a genuine legacy intent and
+      // must not migrate silently into fresh accounting (fail closed).
+      (p.budget != null || p.revision == null) &&
+      (p.budget == null ||
+        (isValidBudget(p.budget) &&
+          isValidBudgetCoherent(
+            p.budget as Record<string, unknown>,
+            p.attempts as unknown[],
+            p.revision,
+          )))
     );
   }
   if (p.kind === 'photo-del') {
@@ -1512,9 +1714,145 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
    * referenced by the committed intents.
    */
   const pendingNewPhotoRefs = new Set<string>();
-  /** Initial sign + at most 2 re-signs — the third consecutive uncertain
-   *  outcome leaves the intent `operation-unresolved`, never a loop (P2.2). */
-  const MAX_SIGNS_PER_INTENT = 3;
+  /** DEFECTO-2 v4 — two-source sign budget: 2 automatic units born with
+   *  the intent, +2 per durable explicit user authorization, hard cap of
+   *  8 committed signs per intent enforced at EVERY reservation. */
+  const AUTOMATIC_SIGN_BUDGET = 2;
+  const SIGN_EXTENSION_UNITS = 2;
+  const ABSOLUTE_SIGN_CAP = 8;
+
+  /** A slot consumes budget unless a live witness released it pre-flight. */
+  const slotConsumes = (s: BudgetSlot): boolean => s.outcome !== 'released';
+
+  /** Committed signs — ANY source incl. migrated-excess: the cap input. */
+  const signsCommitted = (entry: PendingPhotoAddIntent): number =>
+    entry.budget?.slots.filter(slotConsumes).length ?? 0;
+
+  /** Per-source accounting (§2.2): automatic remainder + per-extension
+   *  remainders — never negative because migration assigns at most
+   *  min(H,2) slots to the automatic source and reserves check saldo. */
+  const signSaldo = (entry: PendingPhotoAddIntent): number => {
+    const budget = entry.budget;
+    if (!budget) return 0;
+    const consumed = budget.slots.filter(slotConsumes);
+    const autoUsed = consumed.filter((s) => s.source === 'automatic').length;
+    let saldo = Math.max(0, AUTOMATIC_SIGN_BUDGET - autoUsed);
+    for (const ext of budget.extensions) {
+      const used = consumed.filter(
+        (s) => typeof s.source === 'object' && s.source.extensionId === ext.extensionId,
+      ).length;
+      saldo += Math.max(0, SIGN_EXTENSION_UNITS - used);
+    }
+    return saldo;
+  };
+
+  /** A new reservation is allowed only with positive saldo AND cap headroom. */
+  const canReserveSign = (entry: PendingPhotoAddIntent): boolean =>
+    signSaldo(entry) > 0 && signsCommitted(entry) < ABSOLUTE_SIGN_CAP;
+
+  /** Source of the next reservation: automatic first, then the oldest
+   *  extension with live units (FIFO — evidence ordered by minting). */
+  const reserveSourceFor = (entry: PendingPhotoAddIntent): BudgetSlot['source'] => {
+    const budget = entry.budget!;
+    const consumed = budget.slots.filter(slotConsumes);
+    const autoUsed = consumed.filter((s) => s.source === 'automatic').length;
+    if (autoUsed < AUTOMATIC_SIGN_BUDGET) return 'automatic';
+    for (const ext of budget.extensions) {
+      const used = consumed.filter(
+        (s) => typeof s.source === 'object' && s.source.extensionId === ext.extensionId,
+      ).length;
+      if (used < SIGN_EXTENSION_UNITS) return { extensionId: ext.extensionId };
+    }
+    return 'automatic'; // unreachable — canReserveSign gates the caller
+  };
+
+  /** §9 migration — derives EXCLUSIVELY from the immutable append-only
+   *  attempts history, never from prior migration output: idempotent
+   *  across crashes and repeated hydrations. The first min(H,2)
+   *  attempts account against the automatic source; the excess is
+   *  `migrated-excess` — pure evidence with no allowance behind it: it
+   *  never drags the automatic saldo negative but DOES count toward the
+   *  absolute cap (the conservative half of the accounting). */
+  const migratePhotoAddBudget = (x: PendingPhotoAddIntent): boolean => {
+    let mutated = false;
+    if (x.revision == null) {
+      x.revision = 0;
+      mutated = true;
+    }
+    if (x.budget == null) {
+      x.budget = {
+        budgetVersion: 1,
+        automaticGranted: AUTOMATIC_SIGN_BUDGET,
+        extensions: [],
+        slots: x.attempts.map((a, i) => ({
+          seq: i + 1,
+          reservedAt: a.signedAt,
+          source: i < AUTOMATIC_SIGN_BUDGET ? 'automatic' : 'migrated-excess',
+          outcome: 'bound',
+          generation: a.generation,
+        })),
+      };
+      mutated = true;
+    }
+    return mutated;
+  };
+
+  /** Recovered reservations consume (§3 C2/C3 unified): no durable
+   *  proof of non-dispatch can exist post-crash — every `reserved` slot
+   *  found at hydrate settles `sign-lost`. Recovery NEVER writes
+   *  `released`. Returns true when anything was mutated. */
+  const settleRecoveredReservations = (x: PendingPhotoAddIntent): boolean => {
+    let mutated = false;
+    for (const slot of x.budget?.slots ?? []) {
+      if (slot.outcome === 'reserved') {
+        slot.outcome = 'sign-lost';
+        mutated = true;
+      }
+    }
+    return mutated;
+  };
+
+  /**
+   * Explicit-authorization gate for retry/resume (DEFECTO-2 §4) —
+   * runs INSIDE the serialized queue, BEFORE the reactivation commit:
+   *
+   * - `obsolete`: the gesture was captured against a revision the op
+   *   has since left — no-op with zero effects (anti double-tap/replay:
+   *   two gestures over the same revision can never mint two
+   *   extensions, however late the second one is processed).
+   * - `cap-blocked`: the absolute cap is reached — nothing may fly,
+   *   retry must never act (no inert visible action, §6).
+   * - `proceed`: the re-drive is authorized. When the saldo is zero
+   *   and the cap allows, exactly ONE extension is minted — bound to
+   *   the pre-bump revision — inside the same mutation that bumps the
+   *   revision, so the caller's reactivation persist is the atomic
+   *   commit (§4.2: no durable intermediate state can exist).
+   *
+   * The mutation happens in place; the caller persists transactionally
+   * with the reactivation.
+   */
+  const authorizeReDrive = (
+    entry: PendingPhotoAddIntent,
+    expectedRevision: number | undefined,
+  ): 'proceed' | 'obsolete' | 'cap-blocked' => {
+    if (!entry.budget) migratePhotoAddBudget(entry);
+    if (expectedRevision != null && expectedRevision !== entry.revision) return 'obsolete';
+    if (!canReserveSign(entry)) {
+      if (signsCommitted(entry) >= ABSOLUTE_SIGN_CAP) return 'cap-blocked';
+      // Saldo zero, cap allows — mint exactly one extension (§4.5:
+      // never mint when live units remain). The pair
+      // {photoId, boundRevision} is unique per minting because every
+      // reactivation bumps the revision — replay of the same gesture
+      // can never satisfy this validation twice.
+      entry.budget!.extensions.push({
+        extensionId: createId(),
+        mintedAt: Date.now(),
+        boundRevision: entry.revision ?? 0,
+      });
+    }
+    entry.revision = (entry.revision ?? 0) + 1;
+    return 'proceed';
+  };
 
   const photoKeyOf = (recipeId: string, photoId: string) => `${recipeId}/${photoId}`;
   const mimeOf = (fileName: string) => (/\.png$/i.test(fileName) ? 'image/png' : 'image/jpeg');
@@ -1792,12 +2130,36 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           'the recipe moved under a foreign write — photo chain halted, resolve explicitly',
         );
       }
-      if (entry.attempts.length >= MAX_SIGNS_PER_INTENT) {
+      if (!canReserveSign(entry)) {
         return settlePhotoUnresolved(
           entry,
           'operation-unresolved',
-          'sign attempts exhausted — outcome cannot be proven; resolve explicitly',
+          'sign budget exhausted — outcome cannot be proven; explicit authorization or discard',
         );
+      }
+
+      // ── reserve BEFORE the flight (DEFECTO-2 §3): the slot is durable
+      // evidence of budget consumption written before the first byte.
+      // A crash anywhere after this persist can never un-spend the unit —
+      // recovery settles every recovered `reserved` slot as sign-lost. ──
+      const slot: BudgetSlot = {
+        seq: entry.budget!.slots.length + 1,
+        reservedAt: Date.now(),
+        source: reserveSourceFor(entry),
+        outcome: 'reserved',
+      };
+      entry.budget!.slots.push(slot);
+      await persistPhotoIntents();
+
+      // Live-witness release (§3 C2-α) — the ONLY release path: this
+      // process proves synchronously that no byte can fly from here.
+      if (isVetoed(entry) || !isOwner()) {
+        slot.outcome = 'released';
+        // Best-effort: a stale owner cannot persist — the failure mode
+        // is conservative (recovery consumes), never a false release.
+        await persist().catch(() => undefined);
+        if (isVetoed(entry)) return settlePhotoCancelled(entry);
+        throw staleOwnerError();
       }
 
       // ── sign ──
@@ -1816,6 +2178,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         if (isVetoed(entry)) return settlePhotoCancelled(entry);
         if (!isOwner() || isStaleSession(e)) throw staleOwnerError();
         if (e instanceof ApiError && (e.status === 404 || e.status === 410)) {
+          // Post-flight definitive answer — the unit is CONSUMED (the
+          // sign flew and committed a generation attempt server-side
+          // or proved the recipe gone); never released (§3 C2-α note).
           await consumePhotoIntent(entry);
           throw new RemoteRecipeStoreError('gone', 'recipe was deleted on the server', [...cache]);
         }
@@ -1823,8 +2188,10 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           await consumePhotoIntent(entry);
           throw e;
         }
-        // Sign never committed bytes — but its outcome is unprovable;
-        // honest unresolved, explicit retry (never a silent loop).
+        // Lost/uncertain sign response: the unit CONSUMES and the
+        // evidence is durable — the grant may be alive (§2.2). The
+        // settle below persists the slot closure in the same commit.
+        slot.outcome = 'sign-lost';
         return settlePhotoUnresolved(
           entry,
           'operation-unresolved',
@@ -1833,6 +2200,10 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       }
       // Persist the attempt BEFORE the upload — a crash must never lose
       // the generation binding (P2.2 history is the reconcile oracle).
+      // The slot binds in the SAME commit (§3 C4): generation written
+      // exactly once, attempts and slots both reference it.
+      slot.outcome = 'bound';
+      slot.generation = grant.generation;
       entry.attempts.push({
         generation: grant.generation,
         publicId: grant.publicId,
@@ -2228,7 +2599,17 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         photoIntents = persisted.filter(
           (p): p is PendingPhotoIntent => p.kind === 'photo-add' || p.kind === 'photo-del',
         );
+        // DEFECTO-2 v4: migrate legacy budget-less intents (§9 — derives
+        // only from the immutable attempts history, idempotent) and
+        // settle recovered reservations (every `reserved` slot consumes,
+        // §3 C2/C3) BEFORE the recovery-pending persist below, so both
+        // mutations land in the same durable commit.
+        let budgetMigrated = false;
         for (const x of photoIntents) {
+          if (x.kind === 'photo-add') {
+            if (migratePhotoAddBudget(x)) budgetMigrated = true;
+            if (settleRecoveredReservations(x)) budgetMigrated = true;
+          }
           if (x.cancelledAt == null && x.state === 'active') x.state = 'recovery-pending';
         }
         // Integrity scan BEFORE any replay (E4D.40 ext): an intent whose
@@ -2242,7 +2623,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         }
         // Persist the recovery-pending flip BEFORE any traffic — the
         // durable record must never show resumable-active after a restart.
-        if (photoIntents.some((x) => x.state === 'recovery-pending')) {
+        if (budgetMigrated || photoIntents.some((x) => x.state === 'recovery-pending')) {
           await persist();
         }
         // Conservative recovery: a persisted intent means a write may
@@ -2648,6 +3029,13 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           baseRev: recipe.rev,
           markedAt: Date.now(),
           attempts: [],
+          revision: 0,
+          budget: {
+            budgetVersion: 1,
+            automaticGranted: AUTOMATIC_SIGN_BUDGET,
+            extensions: [],
+            slots: [],
+          },
           state: chainHalted ? 'held' : (input.birthState ?? 'active'),
         };
         if (!isValidPhotoIntent(entry as unknown as Record<string, unknown>)) {
@@ -2792,14 +3180,17 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       }
     },
 
-    resumePhotoOps() {
+    resumePhotoOps(recipeId?: string) {
       const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
       if (guard) return Promise.reject(guard);
       const run = queue.then(async (): Promise<void> => {
         const queueGuard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
         if (queueGuard) throw queueGuard;
         const resumable = photoIntents.filter(
-          (x) => x.state === 'recovery-pending' && x.cancelledAt == null,
+          (x) =>
+            x.state === 'recovery-pending' &&
+            x.cancelledAt == null &&
+            (recipeId == null || x.recipeId === recipeId),
         );
         for (const entry of resumable) {
           // Staging presence is part of the authorization (§3.5): a
@@ -2811,6 +3202,11 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
               await persist();
               continue;
             }
+            // Budget gate (DEFECTO-2 §6.2): a capped op is NOT
+            // authorizable — it stays recovery-pending with only
+            // discard available, never an inert resume.
+            const decision = authorizeReDrive(entry, undefined);
+            if (decision === 'cap-blocked') continue;
           }
           entry.state = 'active';
           entry.settlement = undefined;
@@ -2831,7 +3227,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       return run;
     },
 
-    retryPhotoOp(recipeId, photoId) {
+    retryPhotoOp(recipeId, photoId, expectedRevision) {
       const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
       if (guard) return Promise.reject(guard);
       const run = queue.then(async (): Promise<void> => {
@@ -2840,6 +3236,20 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         const entry = photoIntents.find((x) => x.recipeId === recipeId && x.photoId === photoId);
         if (!entry) {
           throw new RemoteRecipeStoreError('no-pending', 'no persisted photo op for this photoId');
+        }
+        if (entry.kind === 'photo-add') {
+          // Explicit-authorization gate (DEFECTO-2 §4): revision-validated
+          // inside the queue — an obsolete gesture is a no-op with zero
+          // effects however late it is processed; the cap refuses honestly.
+          const decision = authorizeReDrive(entry, expectedRevision);
+          if (decision === 'obsolete') return;
+          if (decision === 'cap-blocked') {
+            throw new RemoteRecipeStoreError(
+              'writes-blocked',
+              'sign budget cap reached — no further signs may fly for this photo; discard is the only resolution',
+              [...cache],
+            );
+          }
         }
         // Explicit user re-drive: the stable photoId and the FULL
         // attempts history are preserved — late landings of pre-cancel
@@ -2850,6 +3260,8 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         photoAbortControllers.delete(photoKeyOf(recipeId, photoId));
         entry.state = 'active';
         entry.settlement = undefined;
+        // ONE atomic commit: extension minting (when it happened),
+        // revision bump and reactivation land together (§4.2).
         await persistPhotoIntents();
         if (entry.kind === 'photo-add') await dispatchPhotoAdd(entry);
         else await dispatchPhotoDel(entry);
@@ -2964,7 +3376,20 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         attempts: x.kind === 'photo-add' ? x.attempts.length : x.attemptsReplayed === true ? 1 : 0,
         markedAt: x.markedAt,
         ...(x.kind === 'photo-add' ? { fileName: x.fileName } : {}),
+        ...(x.kind === 'photo-add'
+          ? {
+              revision: x.revision ?? 0,
+              signsCommitted: signsCommitted(x),
+              // §6: retry is offerable only while at least one more sign
+              // could ever fly — a capped op surfaces discard-only.
+              retryOfferable: signsCommitted(x) < ABSOLUTE_SIGN_CAP,
+            }
+          : {}),
       }));
+    },
+
+    snapshotRecipes(): SyncedRecipe[] {
+      return [...cache];
     },
 
     intentsState(): 'loading' | 'unknown' | 'ready' {

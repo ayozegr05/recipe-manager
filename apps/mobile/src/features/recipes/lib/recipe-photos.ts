@@ -129,6 +129,45 @@ export function releaseDraftPhoto(fileName: string): void {
  * be removed the file is `uncertain` — retained until a fresh read
  * resolves it, never assumed disposable.
  */
+/**
+ * Bounded verify-after-write (PR51 DEFECT-1): `File.copy()` completes
+ * on the JS thread before the bytes are observable to a fresh stat —
+ * on physical devices the copied file can stay invisible for tens of
+ * milliseconds (proven: staging stat false at +ms, true moments later,
+ * bytes always present afterwards). Resolving the persistence promise
+ * inside that window is a lie the synced-op freeze cannot survive, so
+ * the write is re-stated until observable. A write that NEVER becomes
+ * visible is a failed write: the artifact is removed best-effort and
+ * the error propagates — callers get an honest rejection either way.
+ */
+const VISIBILITY_TIMEOUT_MS = 2000;
+const VISIBILITY_POLL_MS = 25;
+
+/** Distinct rejection for the uncertain-visibility path — callers and
+ *  tests must never confuse it with a copy() failure. */
+export const PHOTO_VISIBILITY_UNCERTAIN = 'photo write visibility uncertain — copy retained';
+
+async function awaitVisibility(target: File): Promise<void> {
+  const deadline = Date.now() + VISIBILITY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      if (target.exists) return;
+    } catch {
+      // A throwing stat is unknown, not absent — keep polling.
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, VISIBILITY_POLL_MS));
+  }
+  // One definitive stat AT the error boundary: visibility resolving
+  // just as the wait expires is a success, never an uncertain outcome.
+  try {
+    if (target.exists) return;
+  } catch {
+    // Still unknown — fall through to the uncertain rejection.
+  }
+  throw new Error(PHOTO_VISIBILITY_UNCERTAIN);
+}
+
 export async function persistPickedPhoto(asset: ImagePicker.ImagePickerAsset): Promise<string> {
   const dir = ensurePhotoDirectory();
   const fileName = `${Crypto.randomUUID()}.jpg`;
@@ -151,17 +190,31 @@ export async function persistPickedPhoto(asset: ImagePicker.ImagePickerAsset): P
       format: SaveFormat.JPEG,
     });
     const target = new File(dir, fileName);
+    // Phase 1 — the copy operation itself. A copy() throw means the
+    // write FAILED: the artifact is partial by definition and the
+    // best-effort removal keeps it from masquerading as a photo.
     try {
       new File(rendered.uri).copy(target);
     } catch (error) {
-      // A failed copy may leave a partial file behind — remove it so the
-      // aborted write can never be mistaken for a complete photo.
       try {
         if (target.exists) target.delete();
       } catch {
         // Unremovable artifact in unknown state — uncertain, retained.
         uncertainFiles.add(fileName);
       }
+      throw error;
+    }
+    // Phase 2 — the copy COMPLETED. From here the bytes are potentially
+    // valid no matter what any stat says: a visibility timeout or a
+    // throwing stat NEVER deletes them. The file is retained and
+    // protected as uncertain (4D.4r1) — the user-initiated cleanup flow
+    // owns its fate — and the pick rejects honestly so the user can
+    // retry. A copy landing late is harmless: it becomes an ordinary
+    // retained orphan, never a dangling reference.
+    try {
+      await awaitVisibility(target);
+    } catch (error) {
+      uncertainFiles.add(fileName);
       throw error;
     }
     // Confirmed write — the draft pipeline owns the file now.
