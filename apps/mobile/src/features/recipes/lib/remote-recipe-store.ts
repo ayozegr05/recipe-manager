@@ -896,6 +896,17 @@ function isUncertain(err: unknown): boolean {
   const name = (err as Error).name;
   if (name === 'AbortError') return true;
   if (err instanceof ApiError && err.status >= 500) return true;
+  // A 2xx whose body fails validation is NEVER a rejection: the server
+  // answered success, so the write may well be committed — the outcome
+  // is unknown and only the probe/replay path may resolve it. Treating
+  // it as definitive would drop the frozen intent of a remote commit.
+  if (
+    err instanceof ApiError &&
+    err.code === 'INVALID_RESPONSE' &&
+    err.status >= 200 &&
+    err.status < 300
+  )
+    return true;
   // A transient session outcome means the request may still land.
   if (name === 'AuthSessionError') return (err as { outcome?: string }).outcome === 'transient';
   return false;
@@ -3102,7 +3113,29 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           if (!isValidCreateIntent(entry as unknown as Record<string, unknown>)) {
             throw new RemoteRecipeStoreError('invalid', 'create intent fails validation');
           }
-          await persistCreateIntent(entry);
+          if (photoRefs) {
+            // Reference coordination at INITIAL publication (§3.8.2,
+            // same doctrine as the photo-add publish): the refs point at
+            // local files — a file deleted between the byte freeze and
+            // this commit must never end up referenced by the durable
+            // intent. No separate early re-stat is needed here: the byte
+            // freeze already read every original (a pre-missing file
+            // fails there), so the ONLY open window is freeze → publish,
+            // and it is closed by the DECISIVE check inside the guest
+            // lock within persist (pendingNewPhotoRefs) — mutually
+            // exclusive with any Manage-local-photos delete hold. A
+            // refusal aborts BEFORE setItem: zero durable intent
+            // dangling, zero CREATE traffic.
+            for (const ref of photoRefs) pendingNewPhotoRefs.add(ref.fileName);
+          }
+          try {
+            await persistCreateIntent(entry);
+          } catch (e) {
+            if (photoRefs) {
+              for (const ref of photoRefs) pendingNewPhotoRefs.delete(ref.fileName);
+            }
+            throw e;
+          }
           return dispatchCreate(entry, authorize, 'live');
         }
         intent.fields = fields as Record<string, unknown>;

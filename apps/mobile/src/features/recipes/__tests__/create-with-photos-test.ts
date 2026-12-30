@@ -26,7 +26,7 @@ jest.mock('expo-crypto', () => {
 
 import { createHash } from 'crypto';
 import type { CreateRecipeRequest } from '@recipe-manager/shared';
-import { ApiNetworkError, ApiTimeoutError } from '@/lib/api-client';
+import { ApiError, ApiNetworkError, ApiTimeoutError } from '@/lib/api-client';
 import {
   createRemoteRecipeStore,
   RemoteRecipeStoreError,
@@ -165,6 +165,7 @@ interface Harness {
   createMode: { mode: 'ok' | 'timeout' | 'land-then-timeout' | 'network' };
   makeStore: () => RemoteRecipeStore;
   hooks: { onCreateDispatched?: () => void };
+  createInvalid: { times: number; status: number };
 }
 
 function makeHarness(): Harness {
@@ -176,6 +177,9 @@ function makeHarness(): Harness {
   const sent: CreateRecipeRequest[] = [];
   const createMode = { mode: 'ok' as 'ok' | 'timeout' | 'land-then-timeout' | 'network' };
   const hooks: { onCreateDispatched?: () => void } = {};
+  // Post-commit invalid-response injection: the server DID commit (the
+  // backend processes the write first), then the body fails validation.
+  const createInvalid = { times: 0, status: 201 };
   const api: RecipesApi = backend.asApi({
     create: async (b, body) => {
       sent.push(body);
@@ -184,6 +188,10 @@ function makeHarness(): Harness {
       const res = await backend.create(b, body);
       if (createMode.mode === 'land-then-timeout') throw new ApiTimeoutError(5000);
       hooks.onCreateDispatched?.();
+      if (createInvalid.times > 0) {
+        createInvalid.times -= 1;
+        throw new ApiError(createInvalid.status, 'INVALID_RESPONSE');
+      }
       return res;
     },
   });
@@ -200,7 +208,7 @@ function makeHarness(): Harness {
       uploadOrigins: ['https://provider.test'],
       photoFileExists: async (fileName) => ms.originals.has(fileName),
     } satisfies RemoteRecipeStoreDeps);
-  return { storage, backend, ms, harness, seam, sent, createMode, makeStore, hooks };
+  return { storage, backend, ms, harness, seam, sent, createMode, makeStore, hooks, createInvalid };
 }
 
 let draftSeq = 0;
@@ -1119,5 +1127,151 @@ describe('audit — direct-evidence gate: ambiguous CREATE response mints zero p
       () => photoIntentsIn(h2.storage).length === 0 && h2.harness.calls.sign.length > 0,
     );
     expect(h2.backend.docs.size).toBe(1);
+  });
+});
+
+// ══ PR #53 audit round 2 — deterministic regressions ══════════════════
+// P1. ApiError(2xx, INVALID_RESPONSE) after a remote commit is outcome-
+//     uncertain, never definitive: the frozen create is conserved and
+//     the verbatim replay resolves it with valid direct evidence.
+// P2. Initial publication of a photo-carrying create revalidates the
+//     referenced files inside the guest lock: a file gone between the
+//     byte freeze and the publish means zero CREATE traffic and zero
+//     dangling durable intent.
+
+describe('audit P1 — INVALID_RESPONSE 201 after remote commit: frozen create conserved, replay recovers exactly once', () => {
+  it('the committed recipe is never stranded: same clientId, same photoIds, zero reference loss', async () => {
+    const h = makeHarness();
+    // The server COMMITS the create, then the 201 body fails validation.
+    h.createInvalid.times = 1;
+    h.createInvalid.status = 201;
+    const store = h.makeStore();
+    await store.hydrate();
+    seedPhoto(h.ms, 'aaaaaaaa-0000-4000-8000-0000000000f1.jpg', 'f1');
+    const draft = makeDraftWithPhotos([
+      { photoId: 'photo-f1', fileName: 'aaaaaaaa-0000-4000-8000-0000000000f1.jpg' },
+    ]);
+
+    // Uncertain — never a definitive drop: the frozen create survives
+    // WITH its photoRefs, zero photo intents, zero photo traffic.
+    await expect(reasonOf(store.save(draft))).resolves.toBe('write-uncertain');
+    const creates = createIntentsIn(h.storage);
+    expect(creates).toHaveLength(1);
+    expect((creates[0]!.photoRefs as unknown[]).length).toBe(1);
+    expect(photoIntentsIn(h.storage)).toHaveLength(0);
+    expect(h.harness.calls.sign).toHaveLength(0);
+    // The probe found the committed record but authorship is unproven —
+    // the intent is frozen in unresolved-attribution, NOT consumed.
+    expect(store.pendingCreates()).toHaveLength(1);
+    expect(h.backend.docs.size).toBe(1); // the commit DID land server-side
+
+    // Explicit retry — the verbatim replay hits dedup (200+replayed,
+    // valid evidence this time) and the transition commits exactly once.
+    const clientId = h.sent[0]!.clientId;
+    await store.retryPendingCreate(clientId);
+    await waitFor(() => photoIntentsIn(h.storage).length === 1);
+    expect(h.backend.docs.size).toBe(1); // never a duplicate
+    expect(h.sent.length).toBe(2);
+    expect(h.sent[1]!.clientId).toBe(clientId); // same clientId, byte-frozen
+    expect(h.sent[1]!.contentHash).toBe(h.sent[0]!.contentHash);
+    const intent = photoIntentsIn(h.storage)[0]!;
+    expect(intent.state).toBe('recovery-pending');
+    expect(intent.photoId).toBe('photo-f1'); // same frozen photoId
+    expect(h.harness.calls.sign).toHaveLength(0);
+
+    // Authorization — exactly one cycle, the photo lands under the
+    // frozen identity. Zero reference loss end-to-end.
+    await store.resumePhotoOps(intent.recipeId as string);
+    await waitFor(() => h.backend.docs.get(intent.recipeId as string)?.photos.length === 1);
+    expect(h.harness.calls.sign).toHaveLength(1);
+    expect(h.backend.docs.get(intent.recipeId as string)!.photos[0]!.id).toBe('photo-f1');
+  });
+
+  it('INVALID_RESPONSE 200 on the replay leg: still conserved, a later valid replay completes exactly once', async () => {
+    const h = makeHarness();
+    h.createMode.mode = 'land-then-timeout';
+    const store = h.makeStore();
+    await store.hydrate();
+    seedPhoto(h.ms, 'aaaaaaaa-0000-4000-8000-0000000000f2.jpg', 'f2');
+    const draft = makeDraftWithPhotos([
+      { photoId: 'photo-f2', fileName: 'aaaaaaaa-0000-4000-8000-0000000000f2.jpg' },
+    ]);
+    await expect(reasonOf(store.save(draft))).resolves.toBe('write-uncertain');
+    expect(createIntentsIn(h.storage)).toHaveLength(1);
+
+    // First recovery replay: the dedup answer comes back 200 but its
+    // body fails validation — STILL not a definitive outcome.
+    h.createMode.mode = 'ok';
+    h.createInvalid.times = 1;
+    h.createInvalid.status = 200;
+    const clientId = h.sent[0]!.clientId;
+    await expect(reasonOf(store.retryPendingCreate(clientId))).resolves.toBe('write-uncertain');
+    // The frozen create survives — zero photos authorized by a body
+    // that never validated.
+    expect(store.pendingCreates()).toHaveLength(1);
+    expect(createIntentsIn(h.storage)).toHaveLength(1);
+    expect(photoIntentsIn(h.storage)).toHaveLength(0);
+    expect(h.harness.calls.sign).toHaveLength(0);
+
+    // Second replay — valid 200+replayed evidence: exactly once.
+    await store.retryPendingCreate(clientId);
+    await waitFor(() => photoIntentsIn(h.storage).length === 1);
+    expect(h.backend.docs.size).toBe(1);
+    const intent = photoIntentsIn(h.storage)[0]!;
+    expect(intent.photoId).toBe('photo-f2');
+    expect(intent.state).toBe('recovery-pending');
+    // Every replay carried the same frozen identity.
+    expect(new Set(h.sent.map((c) => c.clientId)).size).toBe(1);
+  });
+});
+
+describe('audit P2 — file vanishes between byte freeze and publication: zero CREATE, zero dangling intent', () => {
+  it('the in-lock revalidation refuses the publish atomically', async () => {
+    const h = makeHarness();
+    const store = h.makeStore();
+    await store.hydrate();
+    seedPhoto(h.ms, 'aaaaaaaa-0000-4000-8000-0000000000a7.jpg', 'a7');
+    const fileName = 'aaaaaaaa-0000-4000-8000-0000000000a7.jpg';
+    // The original vanishes AFTER the freeze reads/stages its bytes but
+    // BEFORE the publish commit — the exact window the guest-lock
+    // revalidation exists for.
+    const realStage = h.ms.staging.stage.bind(h.ms.staging);
+    h.ms.staging.stage = async (key: string, bytes: Uint8Array) => {
+      await realStage(key, bytes);
+      h.ms.originals.delete(fileName);
+    };
+    const draft = makeDraftWithPhotos([{ photoId: 'photo-a7', fileName }]);
+
+    await expect(reasonOf(store.save(draft))).resolves.toBe('gone');
+    // Zero CREATE traffic — the intent never became durable, so nothing
+    // was ever dispatched.
+    expect(h.sent).toHaveLength(0);
+    // Zero dangling durable intent, zero photo intents, zero traffic.
+    expect(createIntentsIn(h.storage)).toHaveLength(0);
+    expect(photoIntentsIn(h.storage)).toHaveLength(0);
+    expect(h.harness.calls.sign).toHaveLength(0);
+    // In-memory truth agrees — nothing pending, nothing published.
+    expect(store.pendingCreates()).toHaveLength(0);
+    // The reference registration was rolled back: a subsequent clean
+    // publish is NOT poisoned by the aborted attempt.
+    expect(fileOf(h.storage)?.pendingIntents ?? []).toHaveLength(0);
+  });
+
+  it('positive control: file present through publication — create publishes, dispatches and completes', async () => {
+    const h = makeHarness();
+    const store = h.makeStore();
+    await store.hydrate();
+    seedPhoto(h.ms, 'aaaaaaaa-0000-4000-8000-0000000000a8.jpg', 'a8');
+    const draft = makeDraftWithPhotos([
+      { photoId: 'photo-a8', fileName: 'aaaaaaaa-0000-4000-8000-0000000000a8.jpg' },
+    ]);
+    await store.save(draft);
+    await waitFor(() => h.harness.calls.sign.length > 0);
+    expect(h.sent).toHaveLength(1);
+    expect(h.backend.docs.size).toBe(1);
+    // Chain completes exactly once under the frozen identity.
+    const recipeId = [...h.backend.docs.keys()][0]!;
+    await waitFor(() => h.backend.docs.get(recipeId)?.photos.length === 1);
+    expect(h.backend.docs.get(recipeId)!.photos[0]!.id).toBe('photo-a8');
   });
 });
