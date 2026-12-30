@@ -1679,112 +1679,174 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         contentHash: entry.contentHash,
       } as CreateRecipeRequest);
     };
+    // ── TRANSPORT PHASE — errors of the CREATE exchange itself (and only
+    // those) enter settleCreateError: probe/drop/consume are TRANSPORT
+    // uncertainty semantics. Local transaction failures below NEVER enter
+    // that path — they are not transport errors and the frozen intent
+    // must survive them untouched.
+    let createOutcome: { recipe: Recipe; replayed: boolean; status?: number };
     try {
-      const { recipe: doc } = await call(run);
+      createOutcome = await call(run);
       assertOwner();
-      // Echo `201` or `replayed` — direct execution evidence: the ONLY
-      // `operation-confirmed` (server dedups on the ORIGINAL create hash).
-      // 4F.3 (§3.3.1): for a create carrying photoRefs this echo is the
-      // exclusive authorization for the CREATE → photo-adds transition —
-      // a SINGLE atomic durable write: consume the create, persist N
-      // photo-add intents (byte provenance frozen since the draft),
-      // apply the echo. The three mutations commit together or not at all.
-      const refs = entry.photoRefs ?? [];
-      // Pre-mint and validate BEFORE the commit: the mutation callback
-      // must be infallible — a throw mid-mutation would leave partial
-      // in-memory state, breaking the atomicity the transaction exists
-      // to guarantee. A crafted or torn ref set fails the WHOLE dispatch
-      // closed BEFORE anything mutates: the create intent survives
-      // durable and untouched, recovery replays it verbatim.
-      const minted: PendingPhotoAddIntent[] = refs.map((ref) => {
-        const photoIntent: PendingPhotoAddIntent = {
-          kind: 'photo-add',
-          recipeId: doc.id,
-          photoId: ref.photoId,
-          fileName: ref.fileName,
-          mimeType: mimeOf(ref.fileName),
-          localContentHash: ref.localContentHash,
-          uploadContentHash: ref.uploadContentHash,
-          stagingKey: `pa-${ref.photoId}`,
-          baseRev: doc.rev,
-          markedAt: Date.now(),
-          attempts: [],
-          revision: 0,
-          budget: {
-            budgetVersion: 1,
-            automaticGranted: AUTOMATIC_SIGN_BUDGET,
-            extensions: [],
-            slots: [],
-          },
-          state: provenance === 'live' ? 'active' : 'recovery-pending',
-        };
-        if (!isValidPhotoIntent(photoIntent as unknown as Record<string, unknown>)) {
-          throw new RemoteRecipeStoreError(
-            'invalid',
-            'derived photo-add intent fails validation — transaction refused before any mutation',
-          );
-        }
-        return photoIntent;
-      });
-      // THE TRANSACTION (§3.3.1) — one atomic durable write under the
-      // partition lock: consume the create, persist N photo-adds, apply
-      // the echo. Commit-all-or-nothing. The reference revalidation
-      // inside persist (P1-#49) may refuse the write — a photo original
-      // deleted externally mid-flight can never be committed as a
-      // dangling reference. In-memory mutations are rolled back exactly,
-      // so memory and disk never diverge: the create intent survives
-      // durable, and the verbatim replay (stable photoIds, server dedup)
-      // re-attempts the transaction — exactly-once by construction.
-      if (minted.length > 0) {
-        try {
-          await settleCache(() => {
-            removeCreateIntent(entry);
-            applyItem(doc);
-            for (const photoIntent of minted) {
-              pendingNewPhotoRefs.add(photoIntent.fileName);
-              photoIntents = [...photoIntents, photoIntent];
-            }
-          });
-        } catch (e) {
-          // Rollback ONLY the uncommitted mutations — never anything else.
-          if (!createIntents.includes(entry)) createIntents = [...createIntents, entry];
-          cache = cache.filter((r) => r.id !== doc.id);
-          photoIntents = photoIntents.filter((x) => !minted.includes(x as PendingPhotoAddIntent));
-          for (const photoIntent of minted) pendingNewPhotoRefs.delete(photoIntent.fileName);
-          throw e;
-        }
-      } else {
-        // Photoless create — exactly the pre-4F.3 commit path.
-        await settleCache(() => {
-          removeCreateIntent(entry);
-          applyItem(doc);
-        });
-      }
-      // Keyed by clientId AND by the now-proven server id — the echo
-      // or `replayed` answer attests the identity, so both lookups work.
-      settlements.set(entry.clientId, 'operation-confirmed');
-      settlements.set(doc.id, 'operation-confirmed');
-      // Chain dispatch (§3.3.1): only live-born intents dispatch — the
-      // recovery-born wait for explicit authorization with zero traffic.
-      // The continuation rides the serialized queue AFTER this slot, so
-      // the create resolves with the echo immediately while the chain
-      // keeps total order. Per-op failures settle honestly inside the
-      // photo doctrine — they never reject the already-committed create.
-      const live = minted.filter((x) => x.state === 'active');
-      if (live.length > 0) {
-        const chain = async (): Promise<void> => {
-          for (const x of live) {
-            if (!isOwner()) return;
-            if (!photoIntents.includes(x)) continue; // discarded/cancelled meanwhile
-            await dispatchPhotoAdd(x).catch(() => undefined);
-          }
-        };
-        queue = queue.then(chain, chain);
-      }
-      return toSyncedRecipe(doc);
     } catch (e) {
       return settleCreateError(e, entry);
     }
+    const { recipe: doc, replayed, status } = createOutcome;
+    // ── LOCAL EVIDENCE / TRANSACTION PHASE — anything thrown past this
+    // point propagates to the caller verbatim. No probe, no drop, no
+    // consume: the frozen create intent survives durable, and its
+    // verbatim replay re-attempts the transition exactly once (the
+    // server dedups the original frozen bytes).
+    //
+    // Echo `201` or `replayed` — direct execution evidence: the ONLY
+    // `operation-confirmed` (server dedups on the ORIGINAL create hash).
+    // 4F.3 (§3.3.1): for a create carrying photoRefs this echo is the
+    // exclusive authorization for the CREATE → photo-adds transition —
+    // a SINGLE atomic durable write: consume the create, persist N
+    // photo-add intents (byte provenance frozen since the draft),
+    // apply the echo. The three mutations commit together or not at all.
+    const refs = entry.photoRefs ?? [];
+    if (refs.length > 0) {
+      // Direct-evidence gate (§3.3.1 hardened): exactly `201` (fresh
+      // execution) or `200` + meta.replayed:true (dedup of THIS frozen
+      // intent) authorizes the transition. ANY other successful shape —
+      // a bare 200 without the replay marker, or an exchange whose HTTP
+      // status never reached this layer — is AMBIGUOUS: zero photo-adds
+      // minted, the echo applied nowhere, the create never consumed.
+      // The verbatim replay of the same frozen bytes produces valid
+      // evidence later (the server dedups), so nothing is lost.
+      const directEvidence = status === 201 || (status === 200 && replayed === true);
+      if (!directEvidence) {
+        throw new RemoteRecipeStoreError(
+          'write-uncertain',
+          'the create response is not direct execution evidence (201, or 200 with meta.replayed) — zero photos authorized; the frozen intent stays persisted for its verbatim replay',
+          [...cache],
+        );
+      }
+    }
+    // Pre-mint and validate BEFORE the commit: the mutation callback
+    // must be infallible — a throw mid-mutation would leave partial
+    // in-memory state, breaking the atomicity the transaction exists
+    // to guarantee. A crafted or torn ref set fails the WHOLE dispatch
+    // closed BEFORE anything mutates: the create intent survives
+    // durable and untouched, recovery replays it verbatim.
+    const minted: PendingPhotoAddIntent[] = refs.map((ref) => {
+      const photoIntent: PendingPhotoAddIntent = {
+        kind: 'photo-add',
+        recipeId: doc.id,
+        photoId: ref.photoId,
+        fileName: ref.fileName,
+        mimeType: mimeOf(ref.fileName),
+        localContentHash: ref.localContentHash,
+        uploadContentHash: ref.uploadContentHash,
+        stagingKey: `pa-${ref.photoId}`,
+        baseRev: doc.rev,
+        markedAt: Date.now(),
+        attempts: [],
+        revision: 0,
+        budget: {
+          budgetVersion: 1,
+          automaticGranted: AUTOMATIC_SIGN_BUDGET,
+          extensions: [],
+          slots: [],
+        },
+        state: provenance === 'live' ? 'active' : 'recovery-pending',
+      };
+      if (!isValidPhotoIntent(photoIntent as unknown as Record<string, unknown>)) {
+        throw new RemoteRecipeStoreError(
+          'invalid',
+          'derived photo-add intent fails validation — transaction refused before any mutation',
+        );
+      }
+      return photoIntent;
+    });
+    // THE TRANSACTION (§3.3.1) — one atomic durable write under the
+    // partition lock: consume the create, persist N photo-adds, apply
+    // the echo. Commit-all-or-nothing. The reference revalidation
+    // inside persist (P1-#49) may refuse the write — a photo original
+    // deleted externally mid-flight can never be committed as a
+    // dangling reference. In-memory mutations are rolled back exactly,
+    // so memory and disk never diverge: the create intent survives
+    // durable, and the verbatim replay (stable photoIds, server dedup)
+    // re-attempts the transaction — exactly-once by construction.
+    if (minted.length > 0) {
+      // Snapshot the EXACT prior state of every collection the commit
+      // can touch — including indirect mutations (applyItem may clear
+      // a pending update intent of the echoed id, and it REPLACES a
+      // cache record already present). Position and identity both
+      // matter: the rollback restores the arrays as they were, so a
+      // pre-existing cache record survives byte-identical and the
+      // frozen create keeps its position in the durable order.
+      const cacheBefore = [...cache];
+      const createsBefore = [...createIntents];
+      const photoBefore = [...photoIntents];
+      const pendingBefore = [...pendingIntents];
+      const refsBefore = new Set(pendingNewPhotoRefs);
+      let durable = false;
+      let commitError: unknown = null;
+      try {
+        removeCreateIntent(entry);
+        applyItem(doc);
+        for (const photoIntent of minted) {
+          pendingNewPhotoRefs.add(photoIntent.fileName);
+          photoIntents = [...photoIntents, photoIntent];
+        }
+        durable = await persist();
+      } catch (e) {
+        commitError = e;
+      }
+      if (!durable) {
+        // NOT COMMITTED — exact rollback of every mutation above.
+        cache = cacheBefore;
+        createIntents = createsBefore;
+        photoIntents = photoBefore;
+        pendingIntents = pendingBefore;
+        pendingNewPhotoRefs.clear();
+        for (const refName of refsBefore) pendingNewPhotoRefs.add(refName);
+        // A persistence THROW propagates verbatim (storage failure,
+        // dangling-reference refusal, stale owner) — never through
+        // settleCreateError, never consuming the frozen create.
+        if (commitError) throw commitError;
+        // persist() === false: the partition claim was lost before the
+        // write — the transition NEVER became durable. Zero confirmed,
+        // zero success, zero photo traffic; the frozen create survives
+        // recoverable. Owner/claim truth decides the honest error.
+        if (!isOwner()) throw staleOwnerError();
+        throw new RemoteRecipeStoreError(
+          'write-uncertain',
+          'the CREATE → photo-adds transition never became durable — the frozen create intent stays persisted and recovery replays it exactly once',
+          [...cache],
+        );
+      }
+    } else {
+      // Photoless create — exactly the pre-4F.3 commit path.
+      await settleCache(() => {
+        removeCreateIntent(entry);
+        applyItem(doc);
+      });
+    }
+    // Keyed by clientId AND by the now-proven server id — the echo
+    // or `replayed` answer attests the identity, so both lookups work.
+    settlements.set(entry.clientId, 'operation-confirmed');
+    settlements.set(doc.id, 'operation-confirmed');
+    // Chain dispatch (§3.3.1): only live-born intents dispatch — the
+    // recovery-born wait for explicit authorization with zero traffic.
+    // The continuation rides the serialized queue AFTER this slot, so
+    // the create resolves with the echo immediately while the chain
+    // keeps total order. Per-op failures settle honestly inside the
+    // photo doctrine — they never reject the already-committed create.
+    const live = minted.filter((x) => x.state === 'active');
+    if (live.length > 0) {
+      const chain = async (): Promise<void> => {
+        for (const x of live) {
+          if (!isOwner()) return;
+          if (!photoIntents.includes(x)) continue; // discarded/cancelled meanwhile
+          await dispatchPhotoAdd(x).catch(() => undefined);
+        }
+      };
+      queue = queue.then(chain, chain);
+    }
+    return toSyncedRecipe(doc);
   };
 
   /** Create-specific settle — the persisted intent decides what survives. */

@@ -324,25 +324,42 @@ export class FakeRecipesBackend implements RecipesApi {
     return { items, deleted, nextSince };
   }
 
+  /** Test-only override — force the next create response shape (e.g. a
+   *  bare 200 without the replay marker: the AMBIGUOUS response that must
+   *  never authorize photos). Null = faithful server behavior. */
+  forcedCreateShape: { status: number; replayed: boolean } | null = null;
+
   async create(
     _bearer: string,
     body: CreateRecipeRequest,
     _o?: CallOptions,
-  ): Promise<{ recipe: Recipe; replayed: boolean }> {
+  ): Promise<{ recipe: Recipe; replayed: boolean; status?: number }> {
     this.calls.create += 1;
     const existingId = this.byClientId.get(body.clientId);
     if (existingId) {
       const existing = this.docs.get(existingId)!;
       if (existing.deletedAt != null) throw new ApiError(410, 'RECIPE_GONE', undefined, {});
       if (existing.contentHash === body.contentHash) {
-        return { recipe: this.publicDoc(existing), replayed: true };
+        const shape = this.forcedCreateShape;
+        this.forcedCreateShape = null;
+        return {
+          recipe: this.publicDoc(existing),
+          replayed: shape?.replayed ?? true,
+          status: shape?.status ?? 200,
+        };
       }
       throw new ApiError(409, 'RECIPE_CLIENTID_CONFLICT', undefined, {
         recipe: this.publicDoc(existing),
       });
     }
     const doc = this.serverCreate(body);
-    return { recipe: this.publicDoc(doc), replayed: false };
+    const shape = this.forcedCreateShape;
+    this.forcedCreateShape = null;
+    return {
+      recipe: this.publicDoc(doc),
+      replayed: shape?.replayed ?? false,
+      status: shape?.status ?? 201,
+    };
   }
 
   async get(_bearer: string, id: string, _o?: CallOptions): Promise<{ recipe: Recipe }> {

@@ -41,6 +41,7 @@ import type { PhotoLegs } from '../lib/recipe-photo-legs';
 import type { RecipesApi } from '../lib/sync-client';
 import type { LocalRecipe, SyncedRecipe } from '../data/local-recipe';
 import { listEligiblePhotos } from '../../settings/manage-photos';
+import { claimPartition, createPartitionClaim } from '../../sync/storage-partitions';
 
 jest.useFakeTimers({ legacyFakeTimers: false });
 
@@ -163,6 +164,7 @@ interface Harness {
   sent: CreateRecipeRequest[];
   createMode: { mode: 'ok' | 'timeout' | 'land-then-timeout' | 'network' };
   makeStore: () => RemoteRecipeStore;
+  hooks: { onCreateDispatched?: () => void };
 }
 
 function makeHarness(): Harness {
@@ -173,6 +175,7 @@ function makeHarness(): Harness {
   const seam = ownerSeam(OWNER);
   const sent: CreateRecipeRequest[] = [];
   const createMode = { mode: 'ok' as 'ok' | 'timeout' | 'land-then-timeout' | 'network' };
+  const hooks: { onCreateDispatched?: () => void } = {};
   const api: RecipesApi = backend.asApi({
     create: async (b, body) => {
       sent.push(body);
@@ -180,6 +183,7 @@ function makeHarness(): Harness {
       if (createMode.mode === 'network') throw new ApiNetworkError();
       const res = await backend.create(b, body);
       if (createMode.mode === 'land-then-timeout') throw new ApiTimeoutError(5000);
+      hooks.onCreateDispatched?.();
       return res;
     },
   });
@@ -196,7 +200,7 @@ function makeHarness(): Harness {
       uploadOrigins: ['https://provider.test'],
       photoFileExists: async (fileName) => ms.originals.has(fileName),
     } satisfies RemoteRecipeStoreDeps);
-  return { storage, backend, ms, harness, seam, sent, createMode, makeStore };
+  return { storage, backend, ms, harness, seam, sent, createMode, makeStore, hooks };
 }
 
 let draftSeq = 0;
@@ -934,5 +938,186 @@ describe('E4F.53 — cancellation mid-upload + restart', () => {
     expect(h.harness.calls.register).toHaveLength(registersBefore);
     // No photo under that id ever materializes server-side through us.
     expect(h.backend.docs.get(saved.id)!.photos.filter((p) => p.id === 'photo-cx')).toHaveLength(0);
+  });
+});
+
+// ══ PR #53 audit round — deterministic regressions ════════════════════
+// 1/2. Local transaction failures are NOT transport errors: the frozen
+//      create is never consumed, never dropAndThrow, exact prior state.
+// 3.  persist() === false (lost claim) means NOT COMMITTED: zero
+//      confirmed, zero success, zero photo traffic, create recoverable.
+// 4.  Direct-evidence gate: only 201 or 200+replayed:true mint photo-adds.
+
+describe('audit — setItem fails once after CREATE: frozen create survives, replay recovers exactly once', () => {
+  it('storage failure inside the transaction never consumes the create; recovery completes the transition', async () => {
+    const h = makeHarness();
+    // Fail the FIRST write that carries minted photo-add intents — the
+    // transaction commit — exactly once. The create-intent write does
+    // not match (photoRefs carry no `kind`), nor does any pull write.
+    const realSetItem = h.storage.setItem.bind(h.storage);
+    let failArmed = true;
+    h.storage.setItem = async (k: string, v: string) => {
+      if (failArmed && v.includes('"photo-add"')) {
+        failArmed = false;
+        throw new Error('injected storage failure');
+      }
+      return realSetItem(k, v);
+    };
+    const store = h.makeStore();
+    await store.hydrate();
+    seedPhoto(h.ms, 'aaaaaaaa-0000-4000-8000-0000000000a1.jpg', 'a1');
+    const draft = makeDraftWithPhotos([
+      { photoId: 'photo-a1', fileName: 'aaaaaaaa-0000-4000-8000-0000000000a1.jpg' },
+    ]);
+
+    // The CREATE exchange SUCCEEDS (201) — then the local commit fails.
+    await expect(store.save(draft)).rejects.toThrow('injected storage failure');
+    // The frozen create was NOT consumed: still durable with its refs.
+    const creates = createIntentsIn(h.storage);
+    expect(creates).toHaveLength(1);
+    expect((creates[0]!.photoRefs as unknown[]).length).toBe(1);
+    // Zero photo intents durable, zero photo traffic, zero confirmation.
+    expect(photoIntentsIn(h.storage)).toHaveLength(0);
+    expect(h.harness.calls.sign).toHaveLength(0);
+    expect(store.settlementOf(creates[0]!.clientId as string)).not.toBe('operation-confirmed');
+    // IN-MEMORY truth after the rollback — the durable file always survives
+    // (setItem threw before writing); the rollback is what restores memory.
+    // A create consumed in memory here could never be retried in-session.
+    expect(store.pendingCreates()).toHaveLength(1);
+    expect(store.snapshotRecipes()).toHaveLength(0);
+
+    // Recovery — the verbatim replay hits server dedup (200+replayed),
+    // the transaction commits this time, exactly once. In-session first:
+    // the SAME store can still drive the frozen intent (memory intact).
+    const store2 = h.makeStore();
+    await store2.hydrate();
+    await waitFor(() => photoIntentsIn(h.storage).length === 1);
+    expect(h.backend.docs.size).toBe(1); // never a duplicate recipe
+    expect(h.sent.length).toBe(2); // exactly one replay, byte-frozen
+    expect(h.sent[1]!.clientId).toBe(h.sent[0]!.clientId);
+    const intent = photoIntentsIn(h.storage)[0]!;
+    expect(intent.state).toBe('recovery-pending');
+    expect(h.harness.calls.sign).toHaveLength(0);
+    await store2.resumePhotoOps(intent.recipeId as string);
+    await waitFor(() => h.backend.docs.get(intent.recipeId as string)?.photos.length === 1);
+    expect(h.harness.calls.sign).toHaveLength(1); // exactly once end-to-end
+    expect(photoIntentsIn(h.storage)).toHaveLength(0); // consumed after completion
+  });
+});
+
+describe('audit — previously populated cache: rollback preserves the prior record', () => {
+  it('a failed transition after the pull populated the cache never drops the pre-existing record', async () => {
+    const h = makeHarness();
+    h.createMode.mode = 'land-then-timeout';
+    const realSetItem = h.storage.setItem.bind(h.storage);
+    let failArmed = true;
+    h.storage.setItem = async (k: string, v: string) => {
+      if (failArmed && v.includes('"photo-add"')) {
+        failArmed = false;
+        throw new Error('injected storage failure');
+      }
+      return realSetItem(k, v);
+    };
+    const store = h.makeStore();
+    await store.hydrate();
+    seedPhoto(h.ms, 'aaaaaaaa-0000-4000-8000-0000000000b2.jpg', 'b2');
+    const draft = makeDraftWithPhotos([
+      { photoId: 'photo-b2', fileName: 'aaaaaaaa-0000-4000-8000-0000000000b2.jpg' },
+    ]);
+    await expect(reasonOf(store.save(draft))).resolves.toBe('write-uncertain');
+    expect(createIntentsIn(h.storage)).toHaveLength(1);
+    h.createMode.mode = 'ok';
+
+    // The sync pull populates the cache with the landed recipe — THEN
+    // the automatic replay's transaction hits the injected failure.
+    await store.hydrate();
+    // The rollback must preserve the pre-existing cache record (the old
+    // positional rollback deleted ANY record with the echo's id — even
+    // one the transaction never touched).
+    const serverId = [...h.backend.docs.keys()][0]!;
+    expect(store.snapshotRecipes().some((r) => r.id === serverId)).toBe(true);
+    // In-memory intent survival — the rollback must restore it exactly.
+    expect(store.pendingCreates()).toHaveLength(1);
+    // Durable truth agrees: recipe in cache, create frozen, zero photos.
+    const file = fileOf(h.storage)!;
+    expect(file.recipes.some((r) => r.id === serverId)).toBe(true);
+    expect(createIntentsIn(h.storage)).toHaveLength(1);
+    expect(photoIntentsIn(h.storage)).toHaveLength(0);
+    expect(h.harness.calls.sign).toHaveLength(0);
+
+    // Next sync: the replay re-attempts — the transition now commits.
+    await store.hydrate();
+    await waitFor(() => photoIntentsIn(h.storage).length === 1);
+    expect(h.backend.docs.size).toBe(1);
+    const after = fileOf(h.storage)!;
+    expect(after.recipes.some((r) => r.id === serverId)).toBe(true);
+  });
+});
+
+describe('audit — claim lost during CREATE: zero confirmed, zero photo traffic', () => {
+  it('persist() === false means the transition never committed — nothing is confirmed', async () => {
+    const h = makeHarness();
+    // Steal the partition claim DURING the create exchange — after the
+    // frozen bytes left, before the transaction commit. persist() then
+    // returns false: the transition never becomes durable.
+    h.hooks.onCreateDispatched = () => {
+      claimPartition(CACHE_KEY, createPartitionClaim('audit-thief'));
+    };
+    const store = h.makeStore();
+    await store.hydrate();
+    seedPhoto(h.ms, 'aaaaaaaa-0000-4000-8000-0000000000c3.jpg', 'c3');
+    const draft = makeDraftWithPhotos([
+      { photoId: 'photo-c3', fileName: 'aaaaaaaa-0000-4000-8000-0000000000c3.jpg' },
+    ]);
+
+    await expect(reasonOf(store.save(draft))).resolves.toBe('write-uncertain');
+    // Zero confirmed: no settlement, no durable photo intents, no traffic.
+    expect(photoIntentsIn(h.storage)).toHaveLength(0);
+    expect(h.harness.calls.sign).toHaveLength(0);
+    const clientId = h.sent[0]!.clientId;
+    expect(store.settlementOf(clientId)).not.toBe('operation-confirmed');
+    // The frozen create survives recoverable in the durable file.
+    const creates = createIntentsIn(h.storage);
+    expect(creates).toHaveLength(1);
+    expect((creates[0]!.photoRefs as unknown[]).length).toBe(1);
+  });
+});
+
+describe('audit — direct-evidence gate: ambiguous CREATE response mints zero photo-adds', () => {
+  it('bare 200 without meta.replayed → zero photos, frozen intent, replay resolves; positive controls 201 and replayed', async () => {
+    // ── Ambiguous: a 200 WITHOUT the replay marker is not evidence ──
+    const h = makeHarness();
+    h.backend.forcedCreateShape = { status: 200, replayed: false };
+    const store = h.makeStore();
+    await store.hydrate();
+    seedPhoto(h.ms, 'aaaaaaaa-0000-4000-8000-0000000000d4.jpg', 'd4');
+    const draft = makeDraftWithPhotos([
+      { photoId: 'photo-d4', fileName: 'aaaaaaaa-0000-4000-8000-0000000000d4.jpg' },
+    ]);
+    await expect(reasonOf(store.save(draft))).resolves.toBe('write-uncertain');
+    // Zero photo-adds minted, zero traffic, echo applied nowhere, frozen intent.
+    expect(photoIntentsIn(h.storage)).toHaveLength(0);
+    expect(h.harness.calls.sign).toHaveLength(0);
+    expect(createIntentsIn(h.storage)).toHaveLength(1);
+    expect(fileOf(h.storage)!.recipes).toHaveLength(0);
+    // Positive control — replayed:true: the verbatim replay IS evidence.
+    const store2 = h.makeStore();
+    await store2.hydrate();
+    await waitFor(() => photoIntentsIn(h.storage).length === 1);
+    expect(h.backend.docs.size).toBe(1);
+
+    // ── Positive control 201: a fresh execution authorizes inline ──
+    const h2 = makeHarness();
+    const storeB = h2.makeStore();
+    await storeB.hydrate();
+    seedPhoto(h2.ms, 'aaaaaaaa-0000-4000-8000-0000000000e5.jpg', 'e5');
+    const draftB = makeDraftWithPhotos([
+      { photoId: 'photo-e5', fileName: 'aaaaaaaa-0000-4000-8000-0000000000e5.jpg' },
+    ]);
+    await storeB.save(draftB);
+    await waitFor(
+      () => photoIntentsIn(h2.storage).length === 0 && h2.harness.calls.sign.length > 0,
+    );
+    expect(h2.backend.docs.size).toBe(1);
   });
 });
