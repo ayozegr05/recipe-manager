@@ -151,10 +151,21 @@ describe('E5A.12d — cross-delete both orders: A→B vs B→A', () => {
       const catB = await createCategory(userId, `B${iteration}`);
       await createRecipe(userId, recipePayload(catA.stableId));
       await createRecipe(userId, recipePayload(catB.stableId));
-      const [delA, delB] = await Promise.all([
-        settle(deleteCategory(userId, catA.stableId, catB.stableId)),
-        settle(deleteCategory(userId, catB.stableId, catA.stableId)),
-      ]);
+      // Deterministic both-order coverage: the ambient race outcome is
+      // scheduler-dependent (CI proved A can win 0/10), so iterations
+      // alternate which delete gets a small head start — enough to bias
+      // the winner, small enough that the transactions genuinely overlap
+      // (the delete fan-out is many round-trips long).
+      const first = iteration % 2 === 0;
+      const startA = () => settle(deleteCategory(userId, catA.stableId, catB.stableId));
+      const startB = () => settle(deleteCategory(userId, catB.stableId, catA.stableId));
+      const leader = first ? startA : startB;
+      const trailer = first ? startB : startA;
+      const leadPromise = leader();
+      await new Promise((r) => setTimeout(r, 3));
+      const trailPromise = trailer();
+      const [leadResult, trailResult] = await Promise.all([leadPromise, trailPromise]);
+      const [delA, delB] = first ? [leadResult, trailResult] : [trailResult, leadResult];
       // Exactly one winner — the loser sees the destination vanish
       // (revalidation inside the retry) or write-conflicts.
       expect(delA.ok !== delB.ok).toBe(true);
