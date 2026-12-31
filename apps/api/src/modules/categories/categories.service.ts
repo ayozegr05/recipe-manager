@@ -67,6 +67,29 @@ export async function touchCategory(stableId: string, session: ClientSession): P
 export const categoryUnknownError = () =>
   new AppError(422, 'RECIPE_CATEGORY_UNKNOWN', 'The referenced category does not exist');
 
+/**
+ * Scoped duplicate-key translation (audit correction): ONLY a 11000
+ * whose key pattern is the per-owner (ownerId, nameNormalized) unique
+ * index becomes CATEGORY_NAME_DUPLICATE. stableId violations or any
+ * other collection/index are never reclassified. Under concurrency the
+ * snapshot dupe-read can miss a rival that commits first — the index
+ * is the authoritative backstop and this is its honest surfacing.
+ */
+const isNameDuplicateKeyError = (err: unknown): boolean => {
+  if (typeof err !== 'object' || err === null) return false;
+  const e = err as { code?: number; keyPattern?: Record<string, unknown> };
+  return e.code === 11000 && e.keyPattern != null && 'nameNormalized' in e.keyPattern;
+};
+
+const duplicateNameError = () =>
+  new AppError(409, 'CATEGORY_NAME_DUPLICATE', 'A category with this name already exists');
+
+/** Rethrows name-index duplicate keys as honest 409s; anything else passes through. */
+const translateNameDuplicate = (err: unknown): never => {
+  if (isNameDuplicateKeyError(err)) throw duplicateNameError();
+  throw err;
+};
+
 // ─── Create ─────────────────────────────────────────────────────────
 
 export async function createCategory(
@@ -114,20 +137,24 @@ export async function createCategory(
     }
 
     const stableId = randomUUID();
-    const [doc] = await Category.create(
-      [
-        {
-          stableId,
-          ownerId: new Types.ObjectId(ownerId),
-          name,
-          nameNormalized,
-          writeEpoch: 0,
-          deletedAt: null,
-        },
-      ],
-      { session },
-    );
-    return doc!;
+    try {
+      const [doc] = await Category.create(
+        [
+          {
+            stableId,
+            ownerId: new Types.ObjectId(ownerId),
+            name,
+            nameNormalized,
+            writeEpoch: 0,
+            deletedAt: null,
+          },
+        ],
+        { session },
+      );
+      return doc!;
+    } catch (err) {
+      return translateNameDuplicate(err);
+    }
   }, deps);
 }
 
@@ -172,7 +199,11 @@ export async function renameCategory(
     doc.nameNormalized = nameNormalized;
     // The write itself is what serializes rename against validating
     // recipe writes — the id is immutable, only the label moves.
-    await doc.save({ session });
+    try {
+      await doc.save({ session });
+    } catch (err) {
+      return translateNameDuplicate(err);
+    }
     return doc;
   }, deps);
 }
@@ -246,7 +277,13 @@ export async function deleteCategory(
       );
       const seq = counter!.seq;
       const updated = await Recipe.findOneAndUpdate(
-        { _id: recipe._id, ownerId: oid, categoryId: stableId },
+        // Fence on the rev OBSERVED IN THE SCAN (audit correction): a
+        // concurrent live write that keeps the category but moves rev
+        // (text edit, photo op) must also miss — the scan basis is
+        // stale and the whole unit retries with a fresh one. Without
+        // this the reassignment would silently apply on top of a
+        // document version we never saw.
+        { _id: recipe._id, ownerId: oid, categoryId: stableId, rev: recipe.rev },
         { $set: { categoryId: reassignTo, changeSeq: seq }, $inc: { rev: 1 } },
         { returnDocument: 'after', session },
       );

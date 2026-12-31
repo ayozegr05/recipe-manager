@@ -218,6 +218,14 @@ export async function runManualTransaction<T>(
             const base = TX_BACKOFF_MS[Math.min(backoffIndex, TX_BACKOFF_MS.length - 1)]!;
             if (!withinDeadline(base)) throw new TransactionOutcomeUncertainError();
             await backoff();
+            // Revalidate AFTER the backoff and BEFORE the retry: if the
+            // deadline expired while we waited, the retry is new work the
+            // budget no longer authorizes. The outcome stays honestly
+            // uncertain — the body is never re-run and abort is never
+            // attempted on this session.
+            if (now() - startedAt >= TX_DEADLINE_MS) {
+              throw new TransactionOutcomeUncertainError();
+            }
             continue; // commit-only retry — same session, no body re-run
           }
           if (isTransient(commitError)) {

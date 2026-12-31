@@ -312,6 +312,37 @@ describe('E5A.20 — UnknownTransactionCommitResult: commit-only retry, exactly-
     expect(commitCalls).toBe(TX_MAX_LOGICAL_ATTEMPTS);
   });
 
+  it('deadline expiring DURING the commit-retry backoff stops the retry — zero further commits', async () => {
+    let clock = 0;
+    let commitCalls = 0;
+    let bodyRuns = 0;
+    const deps: TxRunnerDeps = {
+      now: () => clock,
+      random: () => 0,
+      sleep: async () => {
+        clock += 6_000; // the backoff itself overruns the 5s deadline
+      },
+    };
+    await expect(
+      runManualTransaction(async (session) => {
+        bodyRuns += 1;
+        await probeWrite(session, 'deadline-during-backoff');
+        session.commitTransaction = (async () => {
+          commitCalls += 1;
+          (
+            session as unknown as { transaction: { transition: (s: string) => void } }
+          ).transaction.transition('TRANSACTION_COMMITTED');
+          throw labeledError('UnknownTransactionCommitResult');
+        }) as typeof session.commitTransaction;
+        return 'never';
+      }, deps),
+    ).rejects.toBeInstanceOf(TransactionOutcomeUncertainError);
+    // Exactly ONE commit attempt — the retry was never authorized after
+    // the backoff overran the deadline; the body never re-ran; no abort.
+    expect(commitCalls).toBe(1);
+    expect(bodyRuns).toBe(1);
+  });
+
   it('uncertain-commit exhaustion reports honest uncertainty (503 TRANSACTION_OUTCOME_UNCERTAIN)', async () => {
     await expect(
       runManualTransaction(async (session) => {
