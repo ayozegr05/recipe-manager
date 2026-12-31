@@ -6,6 +6,12 @@ import type {
   UpdateRecipeRequest,
 } from '@recipe-manager/shared';
 import { AppError } from '../../core/errors';
+import {
+  categoryUnknownError,
+  resolveCategoryReference,
+  touchCategory,
+} from '../categories/categories.service';
+import { runManualTransaction, type TxRunnerDeps } from '../categories/transactions';
 import { RecipeSeqCounter } from './counter.model';
 import { RecipeEvent, type RecipeEventKind } from './recipe-event.model';
 import { Recipe, toPublicRecipe, type RecipeDocument } from './recipe.model';
@@ -117,44 +123,84 @@ interface CommitResult {
  * atomic update; a null result aborts the whole tx — no counter burned,
  * no event, no gap in the feed.
  */
+/**
+ * Shared commit-body: conditional write → seq allocation inside the
+ * commit → changeSeq stamp → feed event. Byte-identical guarantees in
+ * both execution variants (strictly monotone seq, no gaps from aborted
+ * attempts, exactly one event per commit).
+ */
+async function commitBody(
+  opts: {
+    ownerId: string;
+    kind: RecipeEventKind;
+    write: (session: ClientSession) => Promise<RecipeDocument | null>;
+  },
+  session: ClientSession,
+): Promise<CommitResult | null> {
+  const recipe = await opts.write(session);
+  if (!recipe) return null;
+  // Seq allocation INSIDE the commit — strictly monotone per owner,
+  // handed out only to writes that actually commit.
+  const counter = await RecipeSeqCounter.findOneAndUpdate(
+    { _id: new Types.ObjectId(opts.ownerId) },
+    { $inc: { seq: 1 } },
+    { returnDocument: 'after', upsert: true, session },
+  );
+  const seq = counter!.seq;
+  recipe.changeSeq = seq;
+  await recipe.save({ session });
+  await RecipeEvent.create(
+    [
+      {
+        ownerId: recipe.ownerId,
+        seq,
+        recipeId: recipe._id,
+        kind: opts.kind,
+        rev: recipe.rev,
+        at: new Date(),
+      },
+    ],
+    { session },
+  );
+  return { recipe, seq };
+}
+
 export async function commitRecipeWrite(opts: {
   ownerId: string;
   kind: RecipeEventKind;
   write: (session: ClientSession) => Promise<RecipeDocument | null>;
+  /**
+   * Phase 5.1a (design §3.2a/§3.2b v5): when present, the write
+   * INTRODUCES or REINTRODUCES a reference to this category — the
+   * commit runs on the manual-control transaction runner, validates
+   * the reference inside the transaction and writeEpoch-touches the
+   * category document (write-skew materialization). When absent, the
+   * CLASSIC path is byte-identical to the pre-5.1a behavior:
+   * `withTransaction`, no validation, no touch, no application retry.
+   */
+  categoryRef?: string;
+  /** Test seam — deterministic clock/sleep/jitter for the runner. */
+  txDeps?: TxRunnerDeps;
 }): Promise<CommitResult | null> {
-  const session = await mongoose.startSession();
-  try {
-    return await session.withTransaction(async () => {
-      const recipe = await opts.write(session);
-      if (!recipe) return null;
-      // Seq allocation INSIDE the commit — strictly monotone per owner,
-      // handed out only to writes that actually commit.
-      const counter = await RecipeSeqCounter.findOneAndUpdate(
-        { _id: new Types.ObjectId(opts.ownerId) },
-        { $inc: { seq: 1 } },
-        { returnDocument: 'after', upsert: true, session },
-      );
-      const seq = counter!.seq;
-      recipe.changeSeq = seq;
-      await recipe.save({ session });
-      await RecipeEvent.create(
-        [
-          {
-            ownerId: recipe.ownerId,
-            seq,
-            recipeId: recipe._id,
-            kind: opts.kind,
-            rev: recipe.rev,
-            at: new Date(),
-          },
-        ],
-        { session },
-      );
-      return { recipe, seq };
-    });
-  } finally {
-    await session.endSession();
+  if (opts.categoryRef == null) {
+    const session = await mongoose.startSession();
+    try {
+      return await session.withTransaction(async () => commitBody(opts, session));
+    } finally {
+      await session.endSession();
+    }
   }
+  const categoryRef = opts.categoryRef;
+  return runManualTransaction(async (session) => {
+    // Reference validation + touch BEFORE the write — both roll back
+    // if the conditional write misses. Ordering discipline: category
+    // document first, recipe document second, everywhere (the delete
+    // fan-out follows the same order).
+    const category = await resolveCategoryReference(opts.ownerId, categoryRef, session);
+    if (!category) throw categoryUnknownError();
+    await touchCategory(categoryRef, session);
+    return commitBody(opts, session);
+  }, opts.txDeps);
 }
 
 const isDuplicateKey = (err: unknown): boolean =>
@@ -242,6 +288,9 @@ export async function createRecipe(
     committed = await commitRecipeWrite({
       ownerId,
       kind: 'created',
+      // A create INTRODUCES the reference — validate + writeEpoch touch
+      // inside the commit transaction (design §3.2a).
+      categoryRef: payload.categoryId,
       write: async (session) => (await Recipe.create([fields], { session }))[0] ?? null,
     });
   } catch (err) {
@@ -295,9 +344,17 @@ export async function updateRecipe(
     ...(content.description === undefined ? { description: '' } : {}),
     ...(content.cookMinutes === undefined ? { cookMinutes: '' } : {}),
   };
+  // Phase 5.1a: validation+touch only when the reference CHANGES.
+  // The pre-transaction read is sound because the write fence pins
+  // `rev: baseRev` — if the stored category moved, rev moved too, the
+  // write misses and nothing commits; a COMMITTING write therefore
+  // always implies the comparison was exact.
+  const prior = await Recipe.findOne({ _id: id, ownerId, rev: baseRev, deletedAt: null }).lean();
+  const referenceChanges = prior != null && prior.categoryId !== content.categoryId;
   const committed = await commitRecipeWrite({
     ownerId,
     kind: 'updated',
+    ...(referenceChanges ? { categoryRef: content.categoryId as string } : {}),
     write: (session) =>
       Recipe.findOneAndUpdate(
         { _id: id, ownerId, rev: baseRev, deletedAt: null },
@@ -328,9 +385,16 @@ export async function restoreRecipe(
   id: string,
   baseRev: number,
 ): Promise<RecipeDocument> {
+  // Phase 5.1a (P1-Codex): a restore REINTRODUCES a live reference to
+  // whatever category the tombstone carries — the stored categoryId is
+  // revalidated inside the commit transaction (historical/dangling
+  // references reject honestly) and writeEpoch-touched, closing the
+  // restore-vs-delete interleaving in both orders.
+  const tombstone = await Recipe.findOne({ _id: id, ownerId, rev: baseRev }).lean();
   const committed = await commitRecipeWrite({
     ownerId,
     kind: 'restored',
+    ...(tombstone?.categoryId ? { categoryRef: tombstone.categoryId as string } : {}),
     write: (session) =>
       Recipe.findOneAndUpdate(
         { _id: id, ownerId, rev: baseRev, deletedAt: { $ne: null } },

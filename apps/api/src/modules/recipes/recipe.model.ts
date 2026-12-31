@@ -1,7 +1,6 @@
 import { Schema, model, type HydratedDocument, type InferSchemaType } from 'mongoose';
 import {
   MEASUREMENT_UNITS,
-  RECIPE_CATEGORY_IDS,
   RECIPE_DIFFICULTIES,
   RECIPE_PHOTO_PROVIDERS,
   RECIPE_SOURCE_TYPES,
@@ -80,7 +79,10 @@ const recipeSchema = new Schema(
     clientId: { type: String, required: true },
     title: { type: String, required: true, trim: true, minlength: 1, maxlength: 200 },
     description: { type: String, maxlength: 2000 },
-    categoryId: { type: String, required: true, enum: RECIPE_CATEGORY_IDS },
+    // Widened in Phase 5.1a — any seed stableId or a live custom owned
+    // by the recipe owner; semantic validity is enforced by the service
+    // inside the commit transaction, not by schema enum.
+    categoryId: { type: String, required: true },
     prepMinutes: { type: Number, required: true, min: 1, max: 1440 },
     cookMinutes: { type: Number, min: 1, max: 1440 },
     minutes: { type: Number, required: true, min: 1 },

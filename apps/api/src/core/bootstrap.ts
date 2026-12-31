@@ -1,6 +1,9 @@
 import type { Server } from 'node:http';
 import { app } from '../app';
 import { Session } from '../modules/auth/session.model';
+import { Category } from '../modules/categories/category.model';
+import { CategoryCounter } from '../modules/categories/category-counter.model';
+import { ensureSeedCategories } from '../modules/categories/seed';
 import { RecipeSeqCounter } from '../modules/recipes/counter.model';
 import { Recipe } from '../modules/recipes/recipe.model';
 import { RecipeEvent } from '../modules/recipes/recipe-event.model';
@@ -24,6 +27,7 @@ export interface BootstrapDeps {
   models?: IndexableModel[];
   connect?: (uri: string | undefined) => Promise<unknown>;
   createIndexes?: (models: IndexableModel[]) => Promise<unknown>;
+  seedCategories?: () => Promise<unknown>;
   listen?: (port: number) => Server;
   installShutdown?: (server: Server) => void;
   port?: number;
@@ -97,9 +101,10 @@ export async function bootstrap(deps: BootstrapDeps = {}): Promise<Server> {
   const {
     jwtSecret = config.JWT_SECRET,
     mongodbUri = config.MONGODB_URI,
-    models = [User, Session, Recipe, RecipeEvent, RecipeSeqCounter],
+    models = [User, Session, Recipe, RecipeEvent, RecipeSeqCounter, Category, CategoryCounter],
     connect = connectDatabase,
     createIndexes = ensureIndexes,
+    seedCategories = ensureSeedCategories,
     listen = (port: number) => {
       const server = app.listen(port, () => {
         logger.info({ port, env: config.NODE_ENV }, 'api listening');
@@ -117,6 +122,9 @@ export async function bootstrap(deps: BootstrapDeps = {}): Promise<Server> {
   try {
     await connect(mongodbUri);
     await createIndexes(models);
+    // Idempotent global seed categories (Phase 5.1a) — after indexes so
+    // the stableId uniqueness backstop exists before any upsert.
+    await seedCategories();
   } catch (err) {
     throw sanitizeMongoError(err);
   }
