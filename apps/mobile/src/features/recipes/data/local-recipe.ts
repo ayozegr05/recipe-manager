@@ -6,7 +6,6 @@ import {
   type RecipeDifficulty,
 } from '@recipe-manager/shared';
 import {
-  RECIPE_CATEGORIES,
   type CategoryId,
   type DemoRecipe,
   type RecipeIngredient,
@@ -198,7 +197,20 @@ export function recipePhotoSources(recipe: Recipe): ImageSourcePropType[] {
 
 const UNITS = new Set<string>(MEASUREMENT_UNITS);
 const DIFFICULTIES = new Set<string>(RECIPE_DIFFICULTIES);
-const CATEGORIES = new Set<string>(RECIPE_CATEGORIES);
+/**
+ * Phase 5.1b validation relaxation (design §3.4): categoryId is no
+ * longer validated by SEED-ENUM MEMBERSHIP but by the wire FORMAT of
+ * the widened shared contract — a non-empty string of at most 64
+ * characters, mirroring `categoryStableIdSchema`. Semantic validity
+ * (the id resolves to a seed or a live owned custom) is enforced
+ * server-side at the write boundary; the local fail-closed culture is
+ * preserved at exactly that boundary, never at render/cache-read —
+ * a custom id minted on another device must survive local validation
+ * so the whole-collection parse does not wedge.
+ */
+export function isValidCategoryIdFormat(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length >= 1 && value.length <= 64;
+}
 
 /** Serving bounds — identical to the editor's (see lib/quantity). */
 const MIN_STORED_SERVINGS = 1;
@@ -324,7 +336,7 @@ export function validateStoredRecipe(value: unknown): LocalRecipe | null {
     value.title.trim() === '' ||
     (value.description != null && typeof value.description !== 'string') ||
     typeof value.categoryId !== 'string' ||
-    !CATEGORIES.has(value.categoryId) ||
+    !isValidCategoryIdFormat(value.categoryId) ||
     !isPositiveInt(value.prepMinutes, RECIPE_MAX_MINUTES) ||
     (value.cookMinutes != null && !isPositiveInt(value.cookMinutes, RECIPE_MAX_MINUTES)) ||
     typeof value.minutes !== 'number' ||
@@ -411,7 +423,7 @@ export function validateSyncedRecipe(value: unknown): SyncedRecipe | null {
     value.title.trim() === '' ||
     (value.description != null && typeof value.description !== 'string') ||
     typeof value.categoryId !== 'string' ||
-    !CATEGORIES.has(value.categoryId) ||
+    !isValidCategoryIdFormat(value.categoryId) ||
     !isPositiveInt(value.prepMinutes, RECIPE_MAX_MINUTES) ||
     (value.cookMinutes != null && !isPositiveInt(value.cookMinutes, RECIPE_MAX_MINUTES)) ||
     typeof value.minutes !== 'number' ||

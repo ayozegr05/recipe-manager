@@ -8,6 +8,8 @@ import {
 } from '@/features/recipes/lib/local-recipe-store';
 import type { LocalRecipe } from '@/features/recipes/data/local-recipe';
 import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
+import { MemStore, deferred } from '@/test-utils/mem-store';
+import { createCategoriesCacheStore } from '@/features/categories/lib/categories-store';
 import RecipeFormScreen from '../form';
 
 const noPendingWrites = {
@@ -1119,5 +1121,163 @@ describe('E4D.53 — stale-save rejection and the explicit copy recovery', () =>
     await waitFor(() => expect(saves.length).toBe(3));
     expect(saves[2]!.id).toBe(mintedId);
     expect(new Set([saves[1]!.id, saves[2]!.id]).size).toBe(1);
+  });
+});
+
+describe('RecipeFormScreen — unknown category invalid-on-edit (Phase 5.1b audit correction)', () => {
+  const CUSTOM_ID = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
+  const OWNER = 'a'.repeat(24);
+
+  const seedRecipeWithCategory = async (categoryId: string) => {
+    const existing: LocalRecipe = {
+      id: 'local-cat-edit',
+      title: 'Categorizada',
+      categoryId,
+      prepMinutes: 5,
+      minutes: 5,
+      difficulty: 'easy',
+      servings: 2,
+      photos: [],
+      ingredients: [{ id: 'i', customName: 'X', quantity: 1, unit: 'unit' }],
+      steps: [{ id: 's', text: 'Do.' }],
+      tags: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    await AsyncStorage.setItem(
+      LOCAL_RECIPES_STORAGE_KEY,
+      JSON.stringify({ version: 1, recipes: [existing] }),
+    );
+    mockRouteParams = { id: 'local-cat-edit' };
+  };
+
+  /**
+   * Categories seams: authenticated owner over a controllable read
+   * double; the durable cache is a throwaway memory partition. The
+   * `respond` hook lets each test decide what the refresh returns.
+   */
+  const categoriesSeams = (respond: () => Promise<{ items: unknown[] }>) => {
+    const mem = new MemStore(new Map());
+    return {
+      auth: {
+        status: 'authenticated',
+        user: { id: OWNER },
+        ownerContext: () => ({ gen: 1, sid: `sid-${OWNER}`, userId: OWNER, opSeq: 0 }),
+        authedRequest: async (run: (bearer: string) => Promise<unknown>) => run('bearer-test'),
+      } as never,
+      api: { list: () => respond() } as never,
+      cacheStoreFactory: () => createCategoriesCacheStore({ storage: mem }) as never,
+    };
+  };
+
+  const storedCategoryOf = async (id: string) => {
+    const raw = await AsyncStorage.getItem(LOCAL_RECIPES_STORAGE_KEY);
+    const recipes = JSON.parse(raw!).recipes as LocalRecipe[];
+    return recipes.find((r) => r.id === id)?.categoryId;
+  };
+
+  beforeEach(async () => {
+    await AsyncStorage.clear();
+  });
+
+  // The seeded records are complete and valid — the wizard walks
+  // straight to the last step, where the save button lives.
+  const walkToSaveStep = async () => {
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('ingredients-editor'));
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('steps-editor'));
+  };
+
+  it('blocks the save while the id is unresolvable — the draft and the stored record stay intact', async () => {
+    await seedRecipeWithCategory(CUSTOM_ID);
+    // Offline catalog: the custom id never resolves.
+    await renderWithProviders(<RecipeFormScreen />, {
+      categories: categoriesSeams(async () => {
+        throw new Error('offline');
+      }),
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('step-general-title')).toHaveProp('value', 'Categorizada'),
+    );
+    // The picker shows NO selection for the unknown id — the user is
+    // already looking at an explicit-choice state. The wizard gates
+    // step advancement on live step validity, so the invalid category
+    // blocks the path to the save button itself: pressing next reveals
+    // the unresolved-category copy and refuses to advance...
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('step-general-category-error'));
+    expect(screen.queryByTestId('ingredients-editor')).toBeNull();
+    // ...and since save can never be reached, the record on disk stays
+    // byte-identical — never silently substituted, never dropped.
+    expect(await storedCategoryOf('local-cat-edit')).toBe(CUSTOM_ID);
+  });
+
+  it('a valid explicit selection unblocks the save — the user choice is what persists', async () => {
+    await seedRecipeWithCategory(CUSTOM_ID);
+    await renderWithProviders(<RecipeFormScreen />, {
+      categories: categoriesSeams(async () => {
+        throw new Error('offline');
+      }),
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('step-general-title')).toHaveProp('value', 'Categorizada'),
+    );
+    // Explicit choice: pick a seed — the error clears and the save
+    // persists THE USER'S CHOICE, not a substitution.
+    await fireEvent.press(screen.getByTestId('step-general-category-field'));
+    await fireEvent.press(screen.getByTestId('step-general-category-option-mains'));
+    await walkToSaveStep();
+    await fireEvent.press(screen.getByTestId('form-save'));
+    await waitFor(async () => expect(await storedCategoryOf('local-cat-edit')).toBe('mains'));
+    expect(screen.queryByTestId('step-general-category-error')).toBeNull();
+  });
+
+  it('catalog resolution after refresh unblocks the save with the ORIGINAL id preserved', async () => {
+    await seedRecipeWithCategory(CUSTOM_ID);
+    // Stale catalog at open: the hydration refresh returns EMPTY — the
+    // id is genuinely unresolvable and the editor is blocked. The lazy
+    // observation the editor reports then drives a SECOND refresh —
+    // GATED by the test, so the blocked state is measured deterministically
+    // before the recovery lands, never in a race against it.
+    const recovery = deferred();
+    let calls = 0;
+    await renderWithProviders(<RecipeFormScreen />, {
+      categories: categoriesSeams(async () => {
+        calls += 1;
+        if (calls === 1) return { items: [] };
+        await recovery.promise;
+        return {
+          items: [
+            {
+              stableId: CUSTOM_ID,
+              ownerId: OWNER,
+              name: 'Recuperada',
+              createdAt: '2027-01-15T08:00:00.000Z',
+              updatedAt: '2027-01-15T08:00:00.000Z',
+            },
+          ],
+        };
+      }),
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('step-general-title')).toHaveProp('value', 'Categorizada'),
+    );
+    // Initially blocked — same invalid-on-edit state as the first test;
+    // the lazy refresh is already in flight but cannot land yet.
+    await fireEvent.press(screen.getByTestId('form-next'));
+    await waitFor(() => screen.getByTestId('step-general-category-error'));
+    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(2));
+    // Reconnect: the gated refresh commits the custom — the error
+    // clears without ANY user re-selection.
+    await act(async () => {
+      recovery.resolve();
+    });
+    await waitFor(() => expect(screen.queryByTestId('step-general-category-error')).toBeNull());
+    await walkToSaveStep();
+    await fireEvent.press(screen.getByTestId('form-save'));
+    // Save proceeds — and the persisted category is the ORIGINAL custom
+    // id, proving resolution unblocked it rather than any substitution.
+    await waitFor(async () => expect(await storedCategoryOf('local-cat-edit')).toBe(CUSTOM_ID));
   });
 });

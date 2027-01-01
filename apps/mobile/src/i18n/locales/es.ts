@@ -54,6 +54,8 @@ export const es: Messages = {
   'categories.tapas': 'Tapas y dips',
   'categories.soups-salads': 'Sopas y ensaladas',
   'categories.desserts': 'Postres',
+  'categories.unknown': 'Categoría desconocida',
+  'categories.customBadge': 'Personalizada',
 
   'favorites.title': 'Favoritos',
   'favorites.empty.title': 'Sin favoritos todavía',
@@ -195,6 +197,7 @@ export const es: Messages = {
   'recipeEditor.dragHint': 'Mantén pulsado el asa y arrastra para reordenar',
   'recipeEditor.errors.titleRequired': 'El nombre es obligatorio',
   'recipeEditor.errors.categoryRequired': 'Elige una categoría',
+  'recipeEditor.errors.categoryUnresolved': 'Esta categoría no está disponible — elige una válida',
   'recipeEditor.errors.difficultyRequired': 'Elige una dificultad',
   'recipeEditor.errors.servingsInvalid': 'Las raciones deben estar entre %{min} y %{max}',
   'recipeEditor.errors.prepInvalid': 'Introduce un tiempo de preparación válido',

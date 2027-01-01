@@ -57,6 +57,8 @@ export const en = {
   'categories.tapas': 'Tapas & dips',
   'categories.soups-salads': 'Soups & salads',
   'categories.desserts': 'Desserts',
+  'categories.unknown': 'Unknown category',
+  'categories.customBadge': 'Custom',
 
   'favorites.title': 'Favorites',
   'favorites.empty.title': 'No favorites yet',
@@ -197,6 +199,8 @@ export const en = {
   'recipeEditor.dragHint': 'Press and hold the grip, then drag to reorder',
   'recipeEditor.errors.titleRequired': 'A name is required',
   'recipeEditor.errors.categoryRequired': 'Choose a category',
+  'recipeEditor.errors.categoryUnresolved':
+    'This category is no longer available — pick a valid one',
   'recipeEditor.errors.difficultyRequired': 'Choose a difficulty',
   'recipeEditor.errors.servingsInvalid': 'Servings must be between %{min} and %{max}',
   'recipeEditor.errors.prepInvalid': 'Enter a valid preparation time',

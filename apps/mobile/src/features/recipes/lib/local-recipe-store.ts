@@ -110,6 +110,17 @@ export interface SaveOptions {
 
 export interface RecipeStore {
   hydrate(): Promise<HydrationResult>;
+  /**
+   * Warm revalidation for user-facing refresh gestures (Phase 5.1b).
+   * Semantics differ per lane: the remote store re-runs the sync pull
+   * coordinated through its write queue WITHOUT restart semantics (the
+   * live intent ledger, photo-op object identities and partition claim
+   * are all preserved); stores without a sync lane may omit it — the
+   * caller falls back to `hydrate()`, which is safe for ledger-less
+   * lanes. Implementations must never apply boot recovery transforms
+   * to a live store.
+   */
+  refresh?(): Promise<HydrationResult>;
   /** Create or update one recipe. Returns the persisted record. */
   save(recipe: StoredRecipe, opts?: SaveOptions): Promise<StoredRecipe>;
   /**

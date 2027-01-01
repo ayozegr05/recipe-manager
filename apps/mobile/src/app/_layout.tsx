@@ -22,6 +22,7 @@ import { FavoritesProvider, useFavorites } from '@/features/recipes/lib/Favorite
 import { RecipesProvider, useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { RecipeDraftProvider } from '@/features/recipes/lib/RecipeDraftProvider';
 import { AuthProvider } from '@/features/auth/AuthProvider';
+import { CategoriesProvider } from '@/features/categories/lib/CategoriesProvider';
 
 /**
  * The root stack is anchored on the guest-first tab navigator: `(tabs)` is
@@ -113,13 +114,15 @@ export default function RootLayout() {
       <ThemeProvider>
         <I18nProvider>
           <AuthProvider>
-            <RecipesProvider>
-              <FavoritesProvider>
-                <RecipeDraftProvider>
-                  <RootShell />
-                </RecipeDraftProvider>
-              </FavoritesProvider>
-            </RecipesProvider>
+            <CategoriesProvider>
+              <RecipesProvider>
+                <FavoritesProvider>
+                  <RecipeDraftProvider>
+                    <RootShell />
+                  </RecipeDraftProvider>
+                </FavoritesProvider>
+              </RecipesProvider>
+            </CategoriesProvider>
           </AuthProvider>
         </I18nProvider>
       </ThemeProvider>

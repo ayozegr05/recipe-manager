@@ -1,5 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
-import { FlatList, StyleSheet, type LayoutChangeEvent } from 'react-native';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
+import {
+  FlatList,
+  StyleSheet,
+  type LayoutChangeEvent,
+  type RefreshControlProps,
+} from 'react-native';
 import { router } from 'expo-router';
 import { EmptyState } from '@/design-system/components';
 import { spacing } from '@/design-system/tokens';
@@ -17,6 +22,13 @@ export interface RecipeGridProps {
    * partially hidden behind a stale scroll offset.
    */
   listResetKey?: string;
+  /**
+   * Optional pull-to-refresh control forwarded verbatim to the list.
+   * The grid does not own refresh semantics — the screen composes
+   * which lanes (recipes, categories) the gesture revalidates
+   * (Phase 5.1b §3.1b).
+   */
+  refreshControl?: ReactElement<RefreshControlProps>;
 }
 
 /**
@@ -29,7 +41,13 @@ export interface RecipeGridProps {
  * full row width, so an explicit pixel width keeps every card at one
  * column regardless of row occupancy.
  */
-export function RecipeGrid({ recipes, emptyTitle, emptyMessage, listResetKey }: RecipeGridProps) {
+export function RecipeGrid({
+  recipes,
+  emptyTitle,
+  emptyMessage,
+  listResetKey,
+  refreshControl,
+}: RecipeGridProps) {
   const listRef = useRef<FlatList<Recipe>>(null);
   const [listWidth, setListWidth] = useState(0);
   const itemWidth = listWidth > 0 ? (listWidth - spacing.md) / 2 : 0;
@@ -51,6 +69,7 @@ export function RecipeGrid({ recipes, emptyTitle, emptyMessage, listResetKey }: 
       data={recipes as Recipe[]}
       keyExtractor={(item) => item.id}
       numColumns={2}
+      refreshControl={refreshControl}
       columnWrapperStyle={styles.row}
       contentContainerStyle={styles.content}
       showsVerticalScrollIndicator={false}

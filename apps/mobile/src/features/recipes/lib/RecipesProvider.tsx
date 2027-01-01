@@ -99,6 +99,17 @@ interface RecipesContextValue {
    * process itself is going away.
    */
   isOwnerSessionLive(sessionKey: string): boolean;
+  /**
+   * User-facing refresh (Phase 5.1b pull-to-refresh): re-runs the
+   * store's hydration — the ONLY sanctioned refresh semantics of the
+   * recipes lane — and commits the result under the SAME generation
+   * guard as the binding effect. Unlike the binding effect it never
+   * pre-resets to 'loading': the collection stays warm while the
+   * refresh is in flight, and a superseded result (owner switched
+   * mid-refresh) commits nothing. Concurrent hydration is safe by the
+   * store's own generation discipline (3E listSeq generalized).
+   */
+  refresh(): Promise<void>;
   status: RecipesStatus;
   /** Demo first, then owned — stable merge order. */
   recipes: Recipe[];
@@ -312,6 +323,25 @@ export function RecipesProvider({
       cancelled = true;
     };
   }, [store]);
+
+  const refresh = useCallback(async () => {
+    // Generation check BEFORE entering the store (audit P1.2): a stale
+    // callback captured before a session rotation must be fully inert —
+    // zero store invocations, because even a read-path entry has side
+    // effects (hydrate's loadCache CLAIMS the partition unconditionally,
+    // stealing it from the live generation). The settle-time check below
+    // remains as the second fence for rotations landing mid-flight.
+    const key = ownerKey;
+    if (ownerKeyRef.current !== key) return;
+    // Warm path when the store offers it (audit P1.1): the remote
+    // store's refresh preserves live operations instead of applying
+    // boot recovery semantics to them. Ledger-less lanes (the guest
+    // local store) fall back to hydrate — safe there because no op
+    // identity ledger exists to orphan.
+    const result = await (store.refresh ? store.refresh() : store.hydrate());
+    if (ownerKeyRef.current !== key) return;
+    commitBound(key, result.status, result.recipes);
+  }, [store, ownerKey, commitBound]);
 
   const pendingCount = useMemo(
     () => localRecipes.filter((r) => isSyncedRecipe(r) && r.pendingSync === true).length,
@@ -644,6 +674,7 @@ export function RecipesProvider({
     () => ({
       ownerKey,
       isOwnerSessionLive,
+      refresh,
       status,
       recipes: [...DEMO_RECIPES, ...localRecipes],
       localRecipes,
@@ -669,6 +700,7 @@ export function RecipesProvider({
     [
       ownerKey,
       isOwnerSessionLive,
+      refresh,
       status,
       localRecipes,
       syncState,

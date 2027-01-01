@@ -7,21 +7,29 @@ import { RecipesProvider } from '@/features/recipes/lib/RecipesProvider';
 import { RecipeDraftProvider } from '@/features/recipes/lib/RecipeDraftProvider';
 import type { RecipeStore } from '@/features/recipes/lib/local-recipe-store';
 import { AuthProvider, type AuthProviderProps } from '@/features/auth/AuthProvider';
+import {
+  CategoriesProvider,
+  type CategoriesProviderProps,
+} from '@/features/categories/lib/CategoriesProvider';
 
 type AuthSeams = Pick<AuthProviderProps, 'vault' | 'api' | 'controller' | 'hydrate'>;
+type CategoriesSeams = Pick<CategoriesProviderProps, 'auth' | 'api' | 'cacheStoreFactory'>;
 
 function Providers({
   children,
   store,
   auth,
-}: PropsWithChildren<{ store?: RecipeStore; auth?: AuthSeams }>) {
+  categories,
+}: PropsWithChildren<{ store?: RecipeStore; auth?: AuthSeams; categories?: CategoriesSeams }>) {
   return (
     <ThemeProvider>
       <I18nProvider>
         <FavoritesProvider>
           <RecipesProvider store={store}>
             <RecipeDraftProvider>
-              <AuthProvider {...auth}>{children}</AuthProvider>
+              <AuthProvider {...auth}>
+                <CategoriesProvider {...categories}>{children}</CategoriesProvider>
+              </AuthProvider>
             </RecipeDraftProvider>
           </RecipesProvider>
         </FavoritesProvider>
@@ -37,11 +45,13 @@ function Providers({
  */
 export function renderWithProviders(
   ui: ReactElement,
-  options?: RenderOptions & { store?: RecipeStore; auth?: AuthSeams },
+  options?: RenderOptions & { store?: RecipeStore; auth?: AuthSeams; categories?: CategoriesSeams },
 ) {
-  const { store, auth, ...rest } = options ?? {};
+  const { store, auth, categories, ...rest } = options ?? {};
   return render(ui, {
-    wrapper: (props: PropsWithChildren) => <Providers {...props} store={store} auth={auth} />,
+    wrapper: (props: PropsWithChildren) => (
+      <Providers {...props} store={store} auth={auth} categories={categories} />
+    ),
     ...rest,
   });
 }

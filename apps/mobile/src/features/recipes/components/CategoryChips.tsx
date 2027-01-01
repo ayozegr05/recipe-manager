@@ -11,6 +11,7 @@ import { Chip } from '@/design-system/components';
 import { spacing } from '@/design-system/tokens';
 import { useI18n } from '@/i18n';
 import type { MessageKey } from '@/i18n/locales/en';
+import { useCategories, useCategoryLabel } from '@/features/categories/lib/CategoriesProvider';
 import { CATEGORY_LABEL_KEYS, RECIPE_CATEGORIES, type CategoryId } from '../data/demo-recipes';
 
 export interface CategoryChipsProps {
@@ -42,6 +43,15 @@ interface ChipLayout {
  */
 export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
   const { t } = useI18n();
+  const { customs, status, resolveCategory } = useCategories();
+  // The fallback label goes through the sanctioned resolution path —
+  // a deep-linked unknown id IS staleness evidence, so the lazy
+  // refresh it may trigger is correct here.
+  const unknownSelected =
+    selected != null && status === 'ready' && resolveCategory(selected).kind === 'unknown'
+      ? selected
+      : null;
+  const unknownLabel = useCategoryLabel(unknownSelected ?? undefined) ?? '';
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const layouts = useRef<Partial<Record<CategoryId, ChipLayout>>>({});
   const scrollX = useRef(0);
@@ -120,6 +130,33 @@ export function CategoryChips({ selected, onSelect }: CategoryChipsProps) {
           />
         </View>
       ))}
+      {customs.map((custom) => (
+        <View
+          key={custom.stableId}
+          onLayout={recordLayout(custom.stableId)}
+          testID={`category-chip-${custom.stableId}`}
+        >
+          <Chip
+            label={custom.name}
+            selected={selected === custom.stableId}
+            onPress={() => onSelect(custom.stableId)}
+          />
+        </View>
+      ))}
+      {/* Unknown-id fallback chip: only when the ACTIVE filter is an
+          id the catalog cannot resolve (deep-link staleness) — the
+          filter stays visibly labeled with the neutral fallback
+          instead of silently showing "everything is unselected"
+          (E5B.5). Never rendered for catalog-known ids. */}
+      {unknownSelected != null ? (
+        <View
+          key={unknownSelected}
+          onLayout={recordLayout(unknownSelected)}
+          testID={`category-chip-${unknownSelected}`}
+        >
+          <Chip label={unknownLabel} selected onPress={() => onSelect(unknownSelected)} />
+        </View>
+      ) : null}
     </ScrollView>
   );
 }

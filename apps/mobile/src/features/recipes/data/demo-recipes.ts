@@ -29,49 +29,21 @@ import type { IngredientId } from './ingredients';
  */
 
 /**
- * Seed stable identifiers — never index by translated label.
- * Phase 5.1a type-compat widening (zero runtime change):
- * is now ANY valid category reference — a seed or a server-validated
- * custom stableId, mirroring the widened shared contract.
- * keeps the closed four-id union for the seed-only tables below. The
- * dynamic catalog (custom labels, unknown-id presentation) is 5.1b
- * scope — until then seed tables must NEVER be treated as exhaustive:
- * use , which returns undefined for non-seeds.
+ * Seed category constants — RE-HOMED to
+ * `features/categories/data/seeds.ts` in Phase 5.1b. These compat
+ * re-exports keep every existing import working verbatim; new code
+ * should import from the categories feature directly.
  */
-export type SeedCategoryId = 'mains' | 'tapas' | 'soups-salads' | 'desserts';
-export type CategoryId = string;
-
-export const RECIPE_CATEGORIES: readonly SeedCategoryId[] = [
-  'mains',
-  'tapas',
-  'soups-salads',
-  'desserts',
-] as const;
-
-/** i18n key per SEED category id — filters stay id-based, labels localized. */
-export const CATEGORY_LABEL_KEYS = {
-  mains: 'categories.mains',
-  tapas: 'categories.tapas',
-  'soups-salads': 'categories.soups-salads',
-  desserts: 'categories.desserts',
-} as const;
-
-/** Type-honest seed membership check — no casts. */
-export function isSeedCategoryId(id: CategoryId): id is SeedCategoryId {
-  return Object.prototype.hasOwnProperty.call(CATEGORY_LABEL_KEYS, id);
-}
-
-/** The literal union of seed i18n keys — exactly what `t()` accepts. */
-export type SeedCategoryLabelKey = (typeof CATEGORY_LABEL_KEYS)[SeedCategoryId];
-
-/**
- * Label-key lookup for ANY category reference — undefined for customs
- * until 5.1b ships the dynamic catalog. This is the only sanctioned
- * way to resolve labels from arbitrary recipe data.
- */
-export function seedCategoryLabelKey(id: CategoryId): SeedCategoryLabelKey | undefined {
-  return isSeedCategoryId(id) ? CATEGORY_LABEL_KEYS[id] : undefined;
-}
+export {
+  CATEGORY_LABEL_KEYS,
+  RECIPE_CATEGORIES,
+  isSeedCategoryId,
+  seedCategoryLabelKey,
+  type CategoryId,
+  type SeedCategoryId,
+  type SeedCategoryLabelKey,
+} from '../../categories/data/seeds';
+import type { CategoryId } from '../../categories/data/seeds';
 
 export interface RecipeIngredient {
   /** Stable entry id, unique within the recipe. */

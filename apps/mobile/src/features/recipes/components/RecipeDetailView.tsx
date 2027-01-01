@@ -1,8 +1,7 @@
 import { StyleSheet, View, type ImageSourcePropType } from 'react-native';
-import { useI18n } from '@/i18n';
 import { Badge, AppText } from '@/design-system/components';
 import { radii, spacing } from '@/design-system/tokens';
-import { seedCategoryLabelKey } from '../data/demo-recipes';
+import { useCategoryLabel } from '@/features/categories/lib/CategoriesProvider';
 import { recipePhotoSources, type Recipe } from '../data/local-recipe';
 import { RecipeMetadata } from './RecipeMetadata';
 import { ServingSelector } from './ServingSelector';
@@ -37,10 +36,14 @@ export function RecipeDetailView({
   photoSources,
   sessionKey,
 }: RecipeDetailViewProps) {
-  const { t } = useI18n();
   const session = useCookingSession(sessionKey ?? recipe.id, recipe.servings);
   const sources = photoSources ?? recipePhotoSources(recipe);
-  const categoryLabelKey = seedCategoryLabelKey(recipe.categoryId);
+  // Dynamic catalog resolution (Phase 5.1b): seed → localized label,
+  // custom → the owner's name verbatim, unknown → the neutral fallback
+  // — the recipe is NEVER hidden or blocked, and the unknown case
+  // self-reports for lazy catalog refresh (E5B.5/E5B.6). Null only
+  // while the draft has no category yet (the preview case below).
+  const categoryLabel = useCategoryLabel(recipe.categoryId);
 
   return (
     <>
@@ -56,11 +59,8 @@ export function RecipeDetailView({
       <View style={styles.body}>
         {/* Hidden while the draft has no category yet (preview) — an
             empty category has no honest label, same rule as the
-            conditional description below. Seed-only lookup in the 5.1a
-            type-compat shape: customs render no badge until 5.1b ships
-            the dynamic catalog (the same fallthrough this JSX already
-            had, now type-honest). */}
-        {categoryLabelKey != null ? <Badge label={t(categoryLabelKey)} variant="accent" /> : null}
+            conditional description below. */}
+        {categoryLabel != null ? <Badge label={categoryLabel} variant="accent" /> : null}
         <AppText variant="display" testID="detail-title" accessibilityRole="header">
           {recipe.title}
         </AppText>

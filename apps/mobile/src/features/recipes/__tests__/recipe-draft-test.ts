@@ -113,6 +113,24 @@ describe('validateDraft — general info', () => {
     expect(errors.difficulty).toBe('difficultyRequired');
   });
 
+  it('unknown catalog ids are invalid-on-edit when the oracle is supplied (Phase 5.1b)', () => {
+    const draft = { ...validDraft(), categoryId: 'custom-not-in-catalog' };
+    // Without the oracle: format is the only gate — backwards compatible.
+    expect(validateDraft(draft).category).toBeUndefined();
+    // Oracle resolves → valid; oracle cannot resolve → invalid-on-edit.
+    expect(validateDraft(draft, { isCategoryResolvable: () => true }).category).toBeUndefined();
+    expect(validateDraft(draft, { isCategoryResolvable: () => false }).category).toBe(
+      'categoryUnresolved',
+    );
+    // A null category stays categoryRequired — never mislabeled.
+    expect(
+      validateDraft({ ...validDraft(), categoryId: null }, { isCategoryResolvable: () => false })
+        .category,
+    ).toBe('categoryRequired');
+    // The draft itself is NEVER mutated by validation.
+    expect(draft.categoryId).toBe('custom-not-in-catalog');
+  });
+
   it('bounds servings to integers within the scaler contract', () => {
     for (const servings of ['0', '-2', '1.5', 'abc', '']) {
       expect(validateDraft({ ...validDraft(), servings }).servings).toBe('servingsInvalid');

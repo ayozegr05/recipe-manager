@@ -163,10 +163,28 @@ export function validateIngredientEntry(entry: RecipeIngredient): string | undef
   return undefined;
 }
 
-export function validateDraft(draft: RecipeDraft): DraftErrors {
+export function validateDraft(
+  draft: RecipeDraft,
+  opts?: {
+    /**
+     * Catalog oracle (Phase 5.1b, audit correction): whether a category
+     * id currently resolves in the owner's catalog. When supplied, a
+     * non-null id the catalog cannot resolve is invalid-on-edit — the
+     * picker already shows it as an unselected placeholder, so saving
+     * it would persist a reference the user cannot even see. Blocking
+     * the save forces the explicit choice; the draft itself is NEVER
+     * mutated or silently re-categorized.
+     */
+    isCategoryResolvable?: (id: CategoryId) => boolean;
+  },
+): DraftErrors {
   const errors: DraftErrors = {};
   if (draft.title.trim() === '') errors.title = 'titleRequired';
-  if (draft.categoryId == null) errors.category = 'categoryRequired';
+  if (draft.categoryId == null) {
+    errors.category = 'categoryRequired';
+  } else if (opts?.isCategoryResolvable != null && !opts.isCategoryResolvable(draft.categoryId)) {
+    errors.category = 'categoryUnresolved';
+  }
   if (draft.difficulty == null) errors.difficulty = 'difficultyRequired';
 
   const servings = parseInteger(draft.servings);

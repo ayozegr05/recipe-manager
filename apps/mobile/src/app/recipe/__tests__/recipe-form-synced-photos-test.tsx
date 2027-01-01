@@ -31,6 +31,7 @@ import { I18nProvider } from '@/i18n';
 import { ThemeProvider } from '@/design-system/theme/ThemeProvider';
 import { RecipeDraftProvider } from '@/features/recipes/lib/RecipeDraftProvider';
 import { RecipesProvider, type RecipesAuthSeam } from '@/features/recipes/lib/RecipesProvider';
+import { CategoriesProvider } from '@/features/categories/lib/CategoriesProvider';
 import {
   createRemoteRecipeStore,
   type RemoteRecipeStore,
@@ -259,7 +260,9 @@ function Tree({
           storage={storage}
           photoOpsPollIntervalMs={40}
         >
-          <RecipeDraftProvider>{children}</RecipeDraftProvider>
+          <RecipeDraftProvider>
+            <CategoriesProvider>{children}</CategoriesProvider>
+          </RecipeDraftProvider>
         </RecipesProvider>
       </ThemeProvider>
     </I18nProvider>

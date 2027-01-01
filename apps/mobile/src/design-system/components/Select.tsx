@@ -18,6 +18,13 @@ import { FieldLabel } from './FieldLabel';
 export interface SelectOption {
   value: string;
   label: string;
+  /**
+   * Optional trailing accessory label rendered dimmed after the option
+   * text (e.g. the custom-category distinction badge, Phase 5.1b) —
+   * visual distinction never relies on the label text itself, and the
+   * accessory is part of the accessibility label.
+   */
+  accessoryLabel?: string;
 }
 
 export interface SelectProps {
@@ -214,6 +221,11 @@ export function Select({
                   key={option.value}
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
+                  accessibilityLabel={
+                    option.accessoryLabel
+                      ? `${option.label}, ${option.accessoryLabel}`
+                      : option.label
+                  }
                   onPress={() => {
                     onChange(option.value);
                     close();
@@ -231,6 +243,15 @@ export function Select({
                   >
                     {option.label}
                   </AppText>
+                  {option.accessoryLabel ? (
+                    <AppText
+                      variant="caption"
+                      color="textSecondary"
+                      testID={`${testID}-accessory-${option.value}`}
+                    >
+                      {option.accessoryLabel}
+                    </AppText>
+                  ) : null}
                   {selected ? (
                     <Check
                       size={iconSizes.sm}

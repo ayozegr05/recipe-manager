@@ -27,6 +27,8 @@ import {
   type OwnedRecipe,
   type SyncedRecipe,
 } from '@/features/recipes/data/local-recipe';
+import { useCategories } from '@/features/categories/lib/CategoriesProvider';
+import type { CategoryId } from '@/features/recipes/data/demo-recipes';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
 import {
@@ -78,6 +80,13 @@ const STEP_ERROR_KEYS: (keyof DraftErrors)[][] = [
  */
 export default function RecipeFormScreen() {
   const { t, locale } = useI18n();
+  const { resolveCategory } = useCategories();
+  // Invalid-on-edit (audit correction): a draft category the catalog
+  // cannot resolve blocks saving exactly like a missing one — the
+  // picker already renders it unselected, so persisting it would write
+  // an invisible reference. Never mutated, never silently substituted:
+  // the user chooses explicitly, or the lazy catalog refresh resolves
+  // the id and unblocks the save.
   const { id } = useLocalSearchParams<{ id?: string }>();
   const {
     getRecipe,
@@ -293,7 +302,9 @@ export default function RecipeFormScreen() {
     );
   }
 
-  const live = validateDraft(draft);
+  const isCategoryResolvable = (id: CategoryId) => resolveCategory(id).kind !== 'unknown';
+
+  const live = validateDraft(draft, { isCategoryResolvable });
   const errors: DraftErrors = {};
   for (const key of revealed) {
     const value = live[key];
@@ -597,7 +608,7 @@ export default function RecipeFormScreen() {
     // Synchronous guards — a pending photo pipeline or an in-flight
     // write owns the draft; no second save may start.
     if (savingRef.current || photoBusyRef.current) return;
-    const all = validateDraft(draft);
+    const all = validateDraft(draft, { isCategoryResolvable });
     if (!isDraftValid(all)) {
       // A failed save reveals every step's errors and jumps to the first.
       reveal(STEP_ERROR_KEYS.flat());

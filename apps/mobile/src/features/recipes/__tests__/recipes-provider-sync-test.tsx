@@ -21,6 +21,23 @@ jest.mock('expo-crypto', () => {
   };
 });
 
+// P1.2 instrumentation — transparent claimPartition counting. Delegates
+// to the real module unchanged; every other test in this file exercises
+// identical behavior. The probe is read/reset per test.
+const mockClaimProbe = { count: 0 };
+jest.mock('../../sync/storage-partitions', () => {
+  const real = jest.requireActual<typeof import('../../sync/storage-partitions')>(
+    '../../sync/storage-partitions',
+  );
+  return {
+    ...real,
+    claimPartition: (key: string, claim: symbol) => {
+      mockClaimProbe.count += 1;
+      return real.claimPartition(key, claim);
+    },
+  };
+});
+
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { Alert } from 'react-native';
 import type { PropsWithChildren } from 'react';
@@ -1550,5 +1567,73 @@ describe('P1 — prompt gating on verifiable intent ledger (4D.7r4)', () => {
     expect(captured.deps!.journal.snapshot().doc!.run).toBeTruthy();
     expect(recipesCtx.migration.progress?.done).toBe(1);
     expect(recipesCtx.migration.promptVisible).toBe(false);
+  });
+});
+
+describe('P1.2 — stale refresh after same-user rotation is fully inert', () => {
+  it('captured refresh of A + rotation + hydrated B: zero claims, zero storage traffic, B saves', async () => {
+    const storage = memoryStorage();
+    const backend = new FakeRecipesBackend();
+    backend.serverCreate({
+      clientId: 'local-cccccccc-0000-4000-8000-000000000000',
+      contentHash: 'h1',
+      title: 'Remote own',
+      categoryId: 'mains',
+      prepMinutes: 10,
+      minutes: 10,
+      difficulty: 'easy',
+      servings: 4,
+      ingredients: [{ id: 'i', customName: 'X', quantity: 1, unit: 'unit' }] as never,
+      steps: [{ id: 's', text: 'Do it.' }],
+      favorite: false,
+      tags: [],
+    });
+
+    // Session A — real remote store, real partition machinery.
+    const a1 = authSeam(OWNER_A);
+    const r = await render(<Tree auth={a1} api={backend.asApi()} storage={storage} />);
+    await waitFor(() => expect(recipesCtx.status).toBe('ready'));
+
+    // Capture the LIVE session-A refresh callback — it stays referenced
+    // past the rotation, exactly like a consumer gesture in flight.
+    const staleRefresh = recipesCtx.refresh;
+    expect(typeof staleRefresh).toBe('function');
+
+    // Same-user rotation (gen+1): a new binding, a new store instance,
+    // a new hydrate — B becomes the live generation.
+    const a2 = authSeam({ ...OWNER_A, gen: OWNER_A.gen + 1 });
+    await r.rerender(<Tree auth={a2} api={backend.asApi()} storage={storage} />);
+    await waitFor(() => expect(recipesCtx.status).toBe('ready'));
+
+    // Boundary: from here the stale gesture must produce NOTHING.
+    mockClaimProbe.count = 0;
+    storage.setKeys.length = 0;
+    storage.getKeys.length = 0;
+
+    await act(async () => {
+      await staleRefresh();
+    });
+
+    // Zero new partition claims — hydrate's loadCache claims
+    // unconditionally on entry, so any store invocation would surface
+    // here and steal the partition from B's generation.
+    expect(mockClaimProbe.count).toBe(0);
+    // Zero storage reads AND zero writes — the callback never entered
+    // the dead store at all.
+    expect(storage.setKeys).toEqual([]);
+    expect(storage.getKeys).toEqual([]);
+
+    // B keeps its save capability end-to-end — proof the partition
+    // ownership survived the stale gesture intact. The write updates
+    // the synced record B hydrated (the known-valid update path).
+    const synced = recipesCtx.localRecipes[0] as SyncedRecipe;
+    expect(synced).toBeTruthy();
+    const updatesBefore = backend.calls.update;
+    let saved: unknown;
+    await act(async () => {
+      saved = await recipesCtx.saveLocalRecipe({ ...synced, title: 'Post-rotation write' });
+    });
+    expect(saved).toBeTruthy();
+    expect(backend.calls.update).toBe(updatesBefore + 1);
   });
 });
