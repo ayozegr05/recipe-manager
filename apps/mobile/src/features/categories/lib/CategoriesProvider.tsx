@@ -304,11 +304,25 @@ export function CategoriesProvider({
         // response of a dead generation must never even invalidate
         // the new owner's refresh, let alone write anything.
         if (!isOwnerLive(key)) return { kind: 'stale' };
-        // The write-through generation claim happens ONLY at commit
-        // time — while the request is in flight, refreshes stay free
-        // to run; the delta applies onto whatever they committed.
-        const seq = ++refreshSeqRef.current;
-        const live = () => seq === refreshSeqRef.current && isOwnerLive(key);
+        // The server CONFIRMED — the commit decision from here is
+        // OWNER-ONLY, never refresh-generation-dependent. Causality:
+        // any refresh starting after this point fetches its list after
+        // the confirmation landed server-side, so a successful one
+        // carries newer-or-equal truth and the delta converges onto it
+        // harmlessly (stableId-keyed upsert/remove); a FAILED one
+        // changes nothing — the confirmed delta remains the newest
+        // available truth and MUST commit: dropping it here would
+        // strand the catalog behind a change the server already
+        // applied, with 'stale' lying to the user about a confirmed
+        // mutation (audit round 2). The generation bump still happens —
+        // its job is the opposite direction: invalidating every
+        // PRE-confirmation in-flight refresh so a stale list can never
+        // overwrite this newer truth. The one bounded imperfection: a
+        // cross-device write newer than this confirmation can be
+        // overwritten by the delta until the next refresh reconverges —
+        // accepted residual, self-healing by design.
+        refreshSeqRef.current += 1;
+        const live = () => isOwnerLive(key);
         if (!live()) return { kind: 'stale' };
         const next = applyWriteDelta(snapshotRef.current.customs, delta);
         const persisted = await cacheStore.persist(forUserId, next, live);

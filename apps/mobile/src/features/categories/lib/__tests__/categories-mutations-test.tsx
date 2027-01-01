@@ -22,7 +22,7 @@ import {
   validateCategoryNameInput,
   type CategoryMutationResult,
 } from '../categories-mutations';
-import { createCategoriesCacheStore } from '../categories-store';
+import { createCategoriesCacheStore, type CategoriesCacheStore } from '../categories-store';
 import { CategoryDeleteFlow } from '../../components/CategoryDeleteFlow';
 import { ApiError, ApiNetworkError, ApiTimeoutError } from '@/lib/api-client';
 import { MemStore, deferred } from '@/test-utils/mem-store';
@@ -1082,5 +1082,196 @@ describe('stale response vs live refresh — a dead generation never invalidates
     // And the zombie wrote nothing anywhere.
     expect(mem.map.get(partitionKey(OWNER_A)) ?? '').not.toContain('TardíaDeA');
     expect(mem.map.get(partitionKey(OWNER_B)) ?? '').not.toContain('TardíaDeA');
+  });
+});
+
+describe('confirmed mutation vs refresh coordination — confirmation is owner-fenced only', () => {
+  /** Wraps the REAL cache store with a gateable persist — every other
+   * behavior (lock, claim, validation) stays production-real; only the
+   * commit window is held open so interleavings are deterministic. */
+  function gatedStore(mem: MemStore) {
+    const real = createCategoriesCacheStore({ storage: mem });
+    const gate = deferred<void>();
+    const state = { armed: false, entered: false };
+    const wrapped: CategoriesCacheStore & {
+      claim(ownerId: string): void;
+      holdsClaim(ownerId: string): boolean;
+    } = {
+      claim: (ownerId) => real.claim(ownerId),
+      holdsClaim: (ownerId) => real.holdsClaim(ownerId),
+      load: (ownerId) => real.load(ownerId),
+      persist: async (ownerId, items, isLive) => {
+        if (state.armed) {
+          // One-shot: only the FIRST persist after arming is held (the
+          // mutation's). Holding every persist would deadlock any
+          // refresh committing inside the same window on the same gate.
+          state.armed = false;
+          state.entered = true;
+          await gate.promise;
+        }
+        return real.persist(ownerId, items, isLive);
+      },
+    };
+    return { wrapped, gate, state };
+  }
+
+  async function treeWithStore(
+    ui: React.ReactElement,
+    auth: CategoriesAuthSeam,
+    api: ApiDouble,
+    store: ReturnType<typeof gatedStore>['wrapped'],
+  ) {
+    return await render(
+      <ThemeProvider>
+        <I18nProvider>
+          <CategoriesProvider auth={auth} api={api} cacheStoreFactory={() => store}>
+            {ui}
+          </CategoriesProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+  }
+
+  async function bootWithGatedStore(api: ApiDouble, mem: MemStore, box: { userId: string | null }) {
+    const gs = gatedStore(mem);
+    activeHarness = ++harnessSeq;
+    const utils = await treeWithStore(
+      <Harness hid={activeHarness} />,
+      mkAuth(box),
+      api,
+      gs.wrapped,
+    );
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await waitFor(() =>
+      expect(mem.ops.filter((o) => o.startsWith('set:')).length).toBeGreaterThan(0),
+    );
+    await flush();
+    return { utils, gs };
+  }
+
+  it('persist retained past confirmation + failing refresh → mutation still commits, result honestly success', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null };
+    const { gs } = await bootWithGatedStore(api, mem, box);
+
+    // Arm the persist gate, then fire the mutation — the server
+    // confirms immediately; the commit parks inside persist.
+    gs.state.armed = true;
+    let mutation: Promise<CategoryMutationResult> | undefined;
+    await act(async () => {
+      mutation = probeCtx.createCategory('Confirmada');
+    });
+    await waitFor(() => expect(gs.state.entered).toBe(true));
+
+    // A refresh starts INSIDE the commit window — its generation bump
+    // used to kill the mutation's oracle. This one FAILS.
+    api.listHandler = async () => {
+      throw new ApiNetworkError();
+    };
+    await act(async () => {
+      await probeCtx.refresh();
+    });
+    await flush();
+    expect(probe.refreshState).toBe('failed');
+
+    // Release the persist: the confirmed delta MUST commit — the
+    // server applied the change; 'stale' would be a lie, and dropping
+    // the delta would strand the catalog behind server truth.
+    let result: CategoryMutationResult | undefined;
+    await act(async () => {
+      gs.gate.resolve();
+      result = await mutation;
+    });
+    await flush();
+    expect(result).toEqual({ kind: 'success' });
+    expect(probe.customs.map((c) => c.name)).toEqual(['Confirmada']);
+    expect(mem.map.get(partitionKey(OWNER_A)) ?? '').toContain('Confirmada');
+  });
+
+  it('control — rotation inside the commit window still voids the mutation completely', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null, gen: 1 };
+    const seam = mkAuth(box);
+    const gs = gatedStore(mem);
+    activeHarness = ++harnessSeq;
+    await treeWithStore(<Harness hid={activeHarness} />, seam, api, gs.wrapped);
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await waitFor(() =>
+      expect(mem.ops.filter((o) => o.startsWith('set:')).length).toBeGreaterThan(0),
+    );
+    await flush();
+
+    gs.state.armed = true;
+    let mutation: Promise<CategoryMutationResult> | undefined;
+    await act(async () => {
+      mutation = probeCtx.createCategory('Huerfana');
+    });
+    await waitFor(() => expect(gs.state.entered).toBe(true));
+
+    // Owner death mid-commit: the confirmation no longer matters —
+    // the write-through must not land anywhere. Attribution discipline:
+    // the zombie's finally re-renders the provider, gen2 hydrates and
+    // its refresh would LEGITIMATELY pull the server-confirmed truth
+    // (same owner, same partition — and the content would coincide
+    // with the zombie's, making attribution impossible). Parking every
+    // list response means gen2 cannot persist inside the measurement
+    // window: any byte movement is the zombie's alone.
+    box.gen = 2;
+    const listGate = deferred<{ items: unknown[] }>();
+    api.listHandler = () => listGate.promise;
+    const bytesBefore = mem.map.get(partitionKey(OWNER_A));
+    let result: CategoryMutationResult | undefined;
+    await act(async () => {
+      gs.gate.resolve();
+      result = await mutation;
+    });
+    await flush();
+    expect(result).toEqual({ kind: 'stale' });
+    expect(mem.map.get(partitionKey(OWNER_A))).toBe(bytesBefore);
+    expect(mem.map.get(partitionKey(OWNER_A)) ?? '').not.toContain('Huerfana');
+    expect(probe.customs.map((c) => c.name)).not.toContain('Huerfana');
+    // Quiescence: release gen2's hydration refresh so no dangling work
+    // leaks into the next test.
+    await act(async () => {
+      listGate.resolve({ items: [seedItem('mains')] });
+    });
+    await flush();
+  });
+
+  it('control — a successful refresh inside the window converges with the write-through', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null };
+    const { gs } = await bootWithGatedStore(api, mem, box);
+
+    gs.state.armed = true;
+    let mutation: Promise<CategoryMutationResult> | undefined;
+    await act(async () => {
+      mutation = probeCtx.createCategory('Confirmada');
+    });
+    await waitFor(() => expect(gs.state.entered).toBe(true));
+
+    // The refresh inside the window SUCCEEDS — its list postdates the
+    // confirmation, so it already carries the new category.
+    api.listHandler = async () => ({ items: [...api.serverItems, seedItem('mains')] });
+    await act(async () => {
+      await probeCtx.refresh();
+    });
+    await flush();
+    expect(probe.refreshState).not.toBe('failed');
+
+    let result: CategoryMutationResult | undefined;
+    await act(async () => {
+      gs.gate.resolve();
+      result = await mutation;
+    });
+    await flush();
+    // Mutation honestly success; exactly ONE catalog entry — never a
+    // duplicate from the delta meeting the refresh's own commit.
+    expect(result).toEqual({ kind: 'success' });
+    expect(probe.customs.map((c) => c.name)).toEqual(['Confirmada']);
+    expect(mem.map.get(partitionKey(OWNER_A)) ?? '').toContain('Confirmada');
   });
 });
