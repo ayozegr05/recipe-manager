@@ -8,6 +8,8 @@ import {
 } from '@/features/recipes/lib/local-recipe-store';
 import type { LocalRecipe } from '@/features/recipes/data/local-recipe';
 import { useRecipeDraft } from '@/features/recipes/lib/RecipeDraftProvider';
+import { MemStore, deferred } from '@/test-utils/mem-store';
+import { createCategoriesCacheStore } from '@/features/categories/lib/categories-store';
 import RecipeFormScreen from '../form';
 
 const noPendingWrites = {
@@ -1155,12 +1157,6 @@ describe('RecipeFormScreen — unknown category invalid-on-edit (Phase 5.1b audi
    * `respond` hook lets each test decide what the refresh returns.
    */
   const categoriesSeams = (respond: () => Promise<{ items: unknown[] }>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { MemStore } =
-      require('@/test-utils/mem-store') as typeof import('@/test-utils/mem-store');
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { createCategoriesCacheStore } =
-      require('@/features/categories/lib/categories-store') as typeof import('@/features/categories/lib/categories-store');
     const mem = new MemStore(new Map());
     return {
       auth: {
@@ -1244,9 +1240,6 @@ describe('RecipeFormScreen — unknown category invalid-on-edit (Phase 5.1b audi
     // observation the editor reports then drives a SECOND refresh —
     // GATED by the test, so the blocked state is measured deterministically
     // before the recovery lands, never in a race against it.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { deferred } =
-      require('@/test-utils/mem-store') as typeof import('@/test-utils/mem-store');
     const recovery = deferred();
     let calls = 0;
     await renderWithProviders(<RecipeFormScreen />, {
