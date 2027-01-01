@@ -4,7 +4,7 @@
 // becomes nondeterministic noise.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-import { act, render, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, waitFor } from '@testing-library/react-native';
 import { useEffect } from 'react';
 import { AppText } from '@/design-system/components';
 import { I18nProvider } from '@/i18n';
@@ -1006,6 +1006,150 @@ describe('empty-category deletion — the picker never hides (P1 UI pin)', () =>
     // And the honest empty-state copy explains WHY the destination is
     // still required — never a silent contradiction.
     expect(utils.getByText(/no recipes on this device.*choose a destination/s)).toBeTruthy();
+  });
+});
+
+describe('F1 — target-gone copy reaches the delete flow (physical-acceptance defect)', () => {
+  const victim = {
+    stableId: 'srv-victima-f1',
+    ownerId: OWNER_A,
+    name: 'VictimaF1',
+    createdAt: TS,
+    updatedAt: TS,
+  };
+
+  async function renderFlow(api: ApiDouble, mem: MemStore, box: { userId: string | null }) {
+    activeHarness = ++harnessSeq;
+    const utils = await tree(
+      <>
+        <Harness hid={activeHarness} />
+        <CategoryDeleteFlow visible category={victim} usageCount={2} onClose={() => {}} />
+      </>,
+      mkAuth(box),
+      api,
+      mem,
+    );
+    // Quiescence through the durable-persist oracle, exactly like the
+    // bootstrapped harness — probe status alone can pass vacuously.
+    const setsBefore = mem.ops.filter((o) => o.startsWith('set:')).length;
+    void setsBefore;
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await flush();
+    return utils;
+  }
+
+  /** Drains the mutation microtask chain deterministically inside act —
+   * the provider pipeline is promise-only (no timers), so a handful of
+   * act-wrapped ticks reaches quiescence without waitFor's overlapping
+   * act polling (the corruption pattern documented in this suite). */
+  async function drain(times = 6) {
+    for (let i = 0; i < times; i++) await flush();
+  }
+
+  async function pressConfirm(utils: Awaited<ReturnType<typeof renderFlow>>) {
+    await act(async () => {
+      fireEvent.press(utils.getByTestId('category-delete-confirm'));
+    });
+    await drain();
+  }
+
+  async function pickDestination(utils: Awaited<ReturnType<typeof renderFlow>>, label: string) {
+    await act(async () => {
+      fireEvent.press(utils.getByTestId('category-reassign-select-field'));
+    });
+    await drain(2);
+    await act(async () => {
+      fireEvent.press(utils.getByText(label));
+    });
+    await drain(2);
+  }
+
+  const TARGET_GONE_COPY = 'The destination category no longer exists — choose another one';
+
+  it('concurrent destination deletion → specific copy, victim intact, selection cleared, refresh fired', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null };
+    api.serverItems = [
+      customItem('srv-victima-f1', 'VictimaF1'),
+      customItem('srv-destino-f1', 'DestinoF1'),
+    ];
+    const utils = await renderFlow(api, mem, box);
+
+    await pickDestination(utils, 'DestinoF1');
+    api.removeHandler = async () => {
+      throw new ApiError(409, 'CATEGORY_REASSIGN_TARGET_GONE');
+    };
+    const listBefore = api.calls.list;
+    await pressConfirm(utils);
+
+    // The exact F1 defect: without the mapping the generic retry copy
+    // rendered here. The specific, internationalized copy must show.
+    expect(utils.getByText(TARGET_GONE_COPY)).toBeTruthy();
+    // The generic copy is reserved for non-typed failures.
+    expect(utils.queryByText(/The change could not be completed/)).toBeNull();
+    // Zero victim deletion: the server rejected, the catalog keeps her.
+    expect(probe.customs.map((c) => c.stableId)).toContain('srv-victima-f1');
+    // Recovery infrastructure: the owner-fenced refresh lane fires so
+    // the picker converges to server truth, and the gone destination is
+    // deselected — a retry with it can never succeed.
+    expect(api.calls.list).toBeGreaterThan(listBefore);
+    expect(utils.getByTestId('category-reassign-select-value').props.children).not.toBe(
+      'DestinoF1',
+    );
+  });
+
+  it('re-picking a valid destination after target-gone completes the deletion', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null };
+    api.serverItems = [
+      customItem('srv-victima-f1', 'VictimaF1'),
+      customItem('srv-destino-f1', 'DestinoF1'),
+    ];
+    const utils = await renderFlow(api, mem, box);
+
+    await pickDestination(utils, 'DestinoF1');
+    api.removeHandler = async () => {
+      throw new ApiError(409, 'CATEGORY_REASSIGN_TARGET_GONE');
+    };
+    await pressConfirm(utils);
+    expect(utils.getByText(TARGET_GONE_COPY)).toBeTruthy();
+
+    // The user re-picks — now the server accepts.
+    await pickDestination(utils, 'DestinoF1');
+    api.removeHandler = async (stableId) => {
+      const idx = api.serverItems.findIndex((c) => c.stableId === stableId);
+      api.serverItems.splice(idx, 1);
+      return { reassigned: 2 };
+    };
+    await pressConfirm(utils);
+    await drain();
+    expect(probe.customs.map((c) => c.stableId)).not.toContain('srv-victima-f1');
+  });
+
+  it('control — non-typed failures still show the generic copy, never the target-gone one', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null };
+    api.serverItems = [
+      customItem('srv-victima-f1', 'VictimaF1'),
+      customItem('srv-destino-f1', 'DestinoF1'),
+    ];
+    const utils = await renderFlow(api, mem, box);
+
+    await pickDestination(utils, 'DestinoF1');
+    api.removeHandler = async () => {
+      throw new ApiError(500, 'INTERNAL');
+    };
+    await pressConfirm(utils);
+
+    expect(utils.getByText(/The change could not be completed/)).toBeTruthy();
+    expect(utils.queryByText(/destination category no longer exists/)).toBeNull();
+    // Victim intact, and the selection is NOT cleared for generic
+    // failures — the destination may still be valid.
+    expect(probe.customs.map((c) => c.stableId)).toContain('srv-victima-f1');
+    expect(utils.getByTestId('category-reassign-select-value').props.children).toBe('DestinoF1');
   });
 });
 

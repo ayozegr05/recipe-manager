@@ -33,6 +33,7 @@ import type { MessageKey } from '@/i18n/locales/en';
 const ERROR_COPY: Partial<Record<CategoryMutationErrorKind, MessageKey>> = {
   uncertain: 'categories.manage.errorUncertain',
   duplicate: 'categories.manage.errorDuplicate',
+  'target-gone': 'categories.manage.errorTargetGone',
   concurrent: 'categories.manage.errorConcurrent',
   'reassign-invalid': 'categories.manage.errorReassignInvalid',
   'not-found': 'categories.manage.errorNotFound',
@@ -65,7 +66,7 @@ export function CategoryDeleteFlow({
 }: CategoryDeleteFlowProps) {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const { customs, deleteCategory, categoryMutationBusy } = useCategories();
+  const { customs, deleteCategory, categoryMutationBusy, refresh } = useCategories();
   const [target, setTarget] = useState<string | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
 
@@ -119,6 +120,15 @@ export function CategoryDeleteFlow({
     }
     if (result.kind === 'error') {
       setError(t(ERROR_COPY[result.error] ?? 'categories.manage.errorFailed'));
+      if (result.error === 'target-gone') {
+        // The chosen destination no longer exists server-side. Keeping it
+        // selected would invite a retry that can never succeed — clear it
+        // so the user consciously re-picks, and converge the picker options
+        // through the existing owner-fenced refresh infrastructure (never
+        // a local fabrication: the refresh is the approved truth lane).
+        setTarget(undefined);
+        void refresh();
+      }
     }
   };
 
