@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { RefreshControl, StyleSheet, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { Share2 } from 'lucide-react-native';
 import { useI18n } from '@/i18n';
@@ -8,6 +8,7 @@ import { iconSizes, iconStrokeWidth, spacing } from '@/design-system/tokens';
 import { AppText, Badge, Card, Screen, SearchInput } from '@/design-system/components';
 import { type CategoryId } from '@/features/recipes/data/demo-recipes';
 import { isValidCategoryIdFormat } from '@/features/recipes/data/local-recipe';
+import { useCategories } from '@/features/categories/lib/CategoriesProvider';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { filterRecipes } from '@/features/recipes/lib/filter';
 import { CategoryChips } from '@/features/recipes/components/CategoryChips';
@@ -36,10 +37,29 @@ function isCategoryId(value: unknown): value is CategoryId {
 export default function RecipesScreen() {
   const { t } = useI18n();
   const { colors } = useTheme();
-  const { recipes, migration } = useRecipes();
+  const { recipes, migration, refresh: refreshRecipes } = useRecipes();
+  const { refresh: refreshCategories } = useCategories();
   const params = useLocalSearchParams<{ category?: string }>();
   const [query, setQuery] = useState('');
   const [categoryId, setCategoryId] = useState<CategoryId | undefined>();
+  const [refreshing, setRefreshing] = useState(false);
+
+  /**
+   * Pull-to-refresh (Phase 5.1b §3.1b): the ONE sanctioned user-facing
+   * catalog trigger beyond mount/recovery. The gesture revalidates BOTH
+   * lanes as one unit — the recipes store hydration and the categories
+   * catalog refresh run concurrently; each lane keeps its own
+   * generation/partition guards, so a pull that spans an account switch
+   * can never cross-commit. Lanes never throw (every outcome commits as
+   * state), so failures never wedge the spinner and never loop — a
+   * failed refresh is retried only by another explicit gesture.
+   */
+  const handleRefresh = useCallback(() => {
+    setRefreshing(true);
+    void Promise.all([refreshRecipes(), refreshCategories()])
+      .catch(() => undefined)
+      .finally(() => setRefreshing(false));
+  }, [refreshRecipes, refreshCategories]);
 
   // The categories screen deep-links here with ?category=<id> — apply it
   // when the param actually changes.
@@ -124,6 +144,13 @@ export default function RecipesScreen() {
         emptyTitle={hasActiveFilter ? t('recipes.noResults.title') : t('recipes.empty.title')}
         emptyMessage={hasActiveFilter ? t('recipes.noResults.body') : t('recipes.empty.body')}
         listResetKey={`${categoryId ?? 'all'}|${query}`}
+        refreshControl={
+          <RefreshControl
+            testID="recipes-refresh-control"
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+          />
+        }
       />
     </Screen>
   );

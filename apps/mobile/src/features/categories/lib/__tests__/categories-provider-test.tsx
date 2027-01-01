@@ -227,6 +227,70 @@ describe('E5B.2 — owner switch: A customs invisible to B session', () => {
   });
 });
 
+describe('Audit P1 — stale generation callbacks are inert end-to-end', () => {
+  it('a refresh callback captured in session A fires zero requests and zero writes after switching to B', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    api.respond([]);
+    const box = { userId: OWNER_A };
+    const seam = mkAuth(box);
+    const ui = () => (
+      <ThemeProvider>
+        <I18nProvider>
+          <CategoriesProvider
+            auth={seam}
+            api={api}
+            cacheStoreFactory={() => createCategoriesCacheStore({ storage: mem })}
+          >
+            <Harness />
+          </CategoriesProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    );
+    const r = await render(ui());
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    const callsBeforeSwitch = api.calls;
+
+    // Capture session A's callback generation — the exact reference a
+    // consumer mounted under A could hold onto.
+    const staleRefreshOfA = probeRefresh;
+
+    // Switch to owner B: B's hydration commits and fires its own refresh.
+    box.userId = OWNER_B;
+    await act(async () => r.rerender(ui()));
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    const callsAfterBSwitch = api.calls;
+
+    // Fire the STALE callback of the dead generation A. Every write to
+    // A's partition so far is legitimate (A's own live-session refresh
+    // persists its catalog) — the oracle under test is that the STALE
+    // fire adds zero requests AND zero writes on top.
+    const aKey = `@recipe-manager/categories/v1/${OWNER_A}`;
+    const setsOnABefore = mem.ops.filter((op) => op === `set:${aKey}`).length;
+    const beforeStale = api.calls;
+    await act(async () => {
+      await staleRefreshOfA();
+    });
+    // Zero network requests attributable to the stale generation...
+    expect(api.calls).toBe(beforeStale);
+    // ...and zero new writes to A's partition — the dead generation is
+    // inert end-to-end, not merely commit-guarded after fetching.
+    expect(mem.ops.filter((op) => op === `set:${aKey}`).length).toBe(setsOnABefore);
+    // B's OWN refresh generation works normally — the positive control:
+    // the guard never paralyzes the live session.
+    api.respond([customItem('cB', 'De B', OWNER_B)]);
+    await act(async () => {
+      await probeRefresh();
+    });
+    await waitFor(() => expect(probe.customs.map((c) => c.name)).toContain('De B'));
+    // Sanity: the only extra calls after the switch are B's own
+    // hydration refresh + the explicit valid one — the stale fire
+    // contributed nothing.
+    expect(callsBeforeSwitch).toBeGreaterThan(0);
+    expect(callsAfterBSwitch).toBeGreaterThanOrEqual(callsBeforeSwitch);
+  });
+});
+
 describe('E5B.3 — offline boot with warm cache renders complete labels', () => {
   it('network failure after cache commit keeps the warm catalog; labels resolve', async () => {
     const mem = new MemStore(new Map());

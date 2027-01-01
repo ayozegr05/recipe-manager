@@ -77,7 +77,7 @@ interface CategoriesContextValue {
   /** Synchronous resolution — the single sanctioned label-path entry. */
   resolveCategory(id: CategoryId): CategoryResolution;
   /** Explicit refresh trigger — fire-and-forget safe; outcome in refreshState. */
-  refresh(): void;
+  refresh(): Promise<void>;
   /**
    * Reports an id observed in recipe data — triggers the lazy
    * staleness refresh exactly once per unknown id per catalog
@@ -163,13 +163,13 @@ export function CategoriesProvider({
   const refreshStateKeyRef = useRef(ownerKey);
 
   const runRefresh = useCallback(
-    (key: string, forUserId: string) => {
-      if (!auth) return;
+    (key: string, forUserId: string): Promise<void> => {
+      if (!auth) return Promise.resolve();
       const seq = ++refreshSeqRef.current;
       /** The commit oracle — owner alive AND this refresh still the latest. */
       const live = () => seq === refreshSeqRef.current && isOwnerLive(key);
       if (refreshStateKeyRef.current === key) setRefreshState('refreshing');
-      void auth
+      return auth
         .authedRequest((bearer) => api.list(bearer))
         .then(async (response) => {
           if (!live()) return;
@@ -274,13 +274,27 @@ export function CategoriesProvider({
     [customsMap],
   );
 
-  const refresh = useCallback(() => {
-    if (userId == null) return;
-    runRefreshRef.current(ownerKeyRef.current, userId);
-  }, [userId]);
+  const refresh = useCallback((): Promise<void> => {
+    if (userId == null) return Promise.resolve();
+    // Generation binding (audit P1): `ownerKey` and `userId` are captured
+    // from the SAME render — they always belong to one session generation,
+    // never a mix of this session's key with a captured-in-closure userId
+    // of another. A STALE callback (consumer fired it after an owner
+    // switch or session rotation) verifies the generation is still the
+    // live one BEFORE anything starts: zero network requests, zero
+    // partition writes — the dead generation is inert end-to-end.
+    const key = ownerKey;
+    if (ownerKeyRef.current !== key) return Promise.resolve();
+    return runRefreshRef.current(key, userId);
+  }, [ownerKey, userId]);
 
   const observeCategoryId = useCallback(
     (id: CategoryId) => {
+      // Generation guard (audit P1): a stale observation callback must
+      // be fully inert — otherwise it would pollute the NEW generation's
+      // dedup set with ids it never observed, suppressing legitimate
+      // lazy refreshes. The guard precedes even the dedup mutation.
+      if (ownerKeyRef.current !== ownerKey) return;
       // Lazy staleness trigger — seeds and known customs never fire;
       // unknowns fire ONCE per id per catalog generation (dedup set),
       // and only after the cache read settled: an unsettled catalog
@@ -289,9 +303,9 @@ export function CategoriesProvider({
       if (isSeedCategoryId(id) || customsMap.has(id)) return;
       if (lazyReportedRef.current.has(id)) return;
       lazyReportedRef.current.add(id);
-      refresh();
+      void refresh();
     },
-    [visible.status, customsMap, refresh],
+    [ownerKey, visible.status, customsMap, refresh],
   );
 
   const value = useMemo<CategoriesContextValue>(

@@ -99,6 +99,17 @@ interface RecipesContextValue {
    * process itself is going away.
    */
   isOwnerSessionLive(sessionKey: string): boolean;
+  /**
+   * User-facing refresh (Phase 5.1b pull-to-refresh): re-runs the
+   * store's hydration — the ONLY sanctioned refresh semantics of the
+   * recipes lane — and commits the result under the SAME generation
+   * guard as the binding effect. Unlike the binding effect it never
+   * pre-resets to 'loading': the collection stays warm while the
+   * refresh is in flight, and a superseded result (owner switched
+   * mid-refresh) commits nothing. Concurrent hydration is safe by the
+   * store's own generation discipline (3E listSeq generalized).
+   */
+  refresh(): Promise<void>;
   status: RecipesStatus;
   /** Demo first, then owned — stable merge order. */
   recipes: Recipe[];
@@ -312,6 +323,17 @@ export function RecipesProvider({
       cancelled = true;
     };
   }, [store]);
+
+  const refresh = useCallback(async () => {
+    // Generation binding: the key is captured at call time from the
+    // LIVE binding — this callback is recreated per store/ownerKey so
+    // a stale render's reference can never mix generations; the commit
+    // is additionally guarded at settle time.
+    const key = ownerKey;
+    const result = await store.hydrate();
+    if (ownerKeyRef.current !== key) return;
+    commitBound(ownerKey, result.status, result.recipes);
+  }, [store, ownerKey, commitBound]);
 
   const pendingCount = useMemo(
     () => localRecipes.filter((r) => isSyncedRecipe(r) && r.pendingSync === true).length,
@@ -644,6 +666,7 @@ export function RecipesProvider({
     () => ({
       ownerKey,
       isOwnerSessionLive,
+      refresh,
       status,
       recipes: [...DEMO_RECIPES, ...localRecipes],
       localRecipes,
@@ -669,6 +692,7 @@ export function RecipesProvider({
     [
       ownerKey,
       isOwnerSessionLive,
+      refresh,
       status,
       localRecipes,
       syncState,

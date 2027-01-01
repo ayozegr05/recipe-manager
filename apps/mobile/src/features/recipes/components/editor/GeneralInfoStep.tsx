@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { RECIPE_DIFFICULTIES, type RecipeDifficulty } from '@recipe-manager/shared';
 import { useI18n } from '@/i18n';
@@ -79,7 +79,17 @@ export function GeneralInfoStep({
   // in ONE list, customs visually distinguished by the accessory badge
   // (never by color or label-text tricks); selection writes the
   // stableId into the draft exactly as before.
-  const { customs, resolveCategory } = useCategories();
+  const { customs, resolveCategory, observeCategoryId } = useCategories();
+  // Lazy staleness report (audit correction): a draft whose category the
+  // catalog cannot resolve IS the design's staleness evidence — the
+  // provider dedups and fires one refresh per id per owner generation,
+  // so a merely-stale catalog self-heals while the editor is open and
+  // the invalid-on-edit block lifts without any user re-selection.
+  useEffect(() => {
+    if (draft.categoryId != null && resolveCategory(draft.categoryId).kind === 'unknown') {
+      observeCategoryId(draft.categoryId);
+    }
+  }, [draft.categoryId, resolveCategory, observeCategoryId]);
   const categoryOptions = [
     ...RECIPE_CATEGORIES.map((id: SeedCategoryId) => ({
       value: id as string,

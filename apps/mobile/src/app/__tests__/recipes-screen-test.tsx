@@ -1,7 +1,17 @@
-import { act, fireEvent, screen } from '@testing-library/react-native';
+// React act environment before the reconciler initializes — async
+// provider commits (categories lane refresh) must process inside act
+// scope or they queue forever (see categories-provider-test.tsx).
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { StyleSheet } from 'react-native';
 import { renderWithProviders } from '@/test-utils/renderWithProviders';
 import { DEMO_RECIPES } from '@/features/recipes/data/demo-recipes';
+import { createLocalRecipeStore } from '@/features/recipes/lib/local-recipe-store';
+import { createCategoriesCacheStore } from '@/features/categories/lib/categories-store';
+import type { CategoriesApi } from '@/features/categories/lib/categories-api';
+import type { CategoriesAuthSeam } from '@/features/categories/lib/CategoriesProvider';
+import { MemStore } from '@/test-utils/mem-store';
 import RecipesScreen from '../(tabs)/index';
 
 // expo-router: the screen reads ?category=, the grid navigates via
@@ -168,5 +178,190 @@ describe('RecipesScreen (collection)', () => {
     await renderWithProviders(<RecipesScreen />);
     await fireEvent.press(screen.getByText('Mains'));
     expect(mockSetParams).toHaveBeenCalledWith({ category: 'mains' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pull-to-refresh — categories lane (Phase 5.1b audit correction P2)
+// ---------------------------------------------------------------------------
+
+const P2_OWNER = 'a'.repeat(24);
+
+const p2Auth = (): CategoriesAuthSeam =>
+  ({
+    status: 'authenticated',
+    user: { id: P2_OWNER },
+    ownerContext: () => ({ gen: 1, sid: `sid-${P2_OWNER}`, userId: P2_OWNER, opSeq: 0 }) as never,
+    authedRequest: async (run: (bearer: string) => Promise<unknown>) => run('bearer-test'),
+  }) as never;
+
+/** Pre-populates the owner's durable cache partition with customs. */
+async function seededCategoriesMem(items: { stableId: string; name: string }[]) {
+  const mem = new MemStore(new Map());
+  const store = createCategoriesCacheStore({ storage: mem });
+  store.claim(P2_OWNER);
+  await store.persist(
+    P2_OWNER,
+    items.map((i) => ({ ...i, updatedAt: '2027-01-15T08:00:00.000Z' })),
+    () => true,
+  );
+  return mem;
+}
+
+/**
+ * Fires the pull gesture through the composite RefreshControl element.
+ * RN strips testID off the native RCTRefreshControl host view, so the
+ * honest query target is the composite component instance — the same
+ * element the grid forwards verbatim into the list.
+ */
+function pullToRefresh() {
+  // RN strips testID/props off the native RCTRefreshControl host view in
+  // the test renderer, so the honest gesture target is the host element
+  // reached through its fiber chain: the composite RefreshControl fiber
+  // carries the original onRefresh handler the screen wired in. This is
+  // the documented unstable_fiber escape hatch — used exactly once, for
+  // a control RN renders opaque.
+  const root = screen.root;
+  if (!root) throw new Error('test renderer root not mounted');
+  const host = root.queryAll((n) => n.type === 'RCTRefreshControl')[0];
+  if (!host) throw new Error('RefreshControl host not rendered');
+  type Fiberish = {
+    memoizedProps?: { onRefresh?: unknown };
+    return?: Fiberish | null;
+  } | null;
+  let fiber = (host as unknown as { unstable_fiber: Fiberish }).unstable_fiber;
+  while (fiber) {
+    const handler = fiber.memoizedProps?.onRefresh;
+    if (typeof handler === 'function') {
+      (handler as () => void)();
+      return;
+    }
+    fiber = fiber.return ?? null;
+  }
+  throw new Error('RefreshControl onRefresh handler not found in fiber chain');
+}
+
+describe('pull-to-refresh — categories lane (Phase 5.1b P2)', () => {
+  it('revalidates BOTH lanes on the gesture and surfaces renamed/new customs after reconnection', async () => {
+    // Offline boot with a warm cache: the mount refresh fails, the
+    // cached custom label keeps rendering honestly.
+    const mem = await seededCategoriesMem([{ stableId: 'custom-1', name: 'Antiguo' }]);
+    let offline = true;
+    let listCalls = 0;
+    const api: CategoriesApi = {
+      list: async () => {
+        listCalls += 1;
+        if (offline) throw new Error('offline');
+        return {
+          items: [
+            // Renamed in place (same stableId) + one brand-new custom —
+            // exactly the §3.1b pull-refresh revalidation payload.
+            {
+              stableId: 'custom-1',
+              ownerId: P2_OWNER,
+              name: 'Renombrada',
+              createdAt: '2027-01-15T08:00:00.000Z',
+              updatedAt: '2027-01-16T08:00:00.000Z',
+            },
+            {
+              stableId: 'custom-2',
+              ownerId: P2_OWNER,
+              name: 'Nueva',
+              createdAt: '2027-01-16T08:00:00.000Z',
+              updatedAt: '2027-01-16T08:00:00.000Z',
+            },
+          ],
+        };
+      },
+    } as never;
+    const recipeStore = createLocalRecipeStore();
+    const hydrateSpy = jest.spyOn(recipeStore, 'hydrate');
+
+    await renderWithProviders(<RecipesScreen />, {
+      store: recipeStore,
+      categories: {
+        auth: p2Auth(),
+        api,
+        cacheStoreFactory: () => createCategoriesCacheStore({ storage: mem }),
+      },
+    });
+
+    // Offline boot: cache-first render — the stale name is the honest label.
+    await waitFor(() => expect(screen.getByText('Antiguo')).toBeTruthy());
+    expect(screen.queryByText('Renombrada')).toBeNull();
+    const callsAfterBoot = listCalls;
+    expect(callsAfterBoot).toBeGreaterThanOrEqual(1);
+    const hydrationsAfterBoot = hydrateSpy.mock.calls.length;
+    expect(hydrationsAfterBoot).toBeGreaterThanOrEqual(1);
+
+    // Reconnect + pull: the ONE explicit gesture revalidates both lanes.
+    offline = false;
+    await act(async () => {
+      pullToRefresh();
+    });
+
+    // Renamed in place, new custom surfaced — catalog freshness visible.
+    await waitFor(() => expect(screen.getByText('Renombrada')).toBeTruthy());
+    expect(screen.getByText('Nueva')).toBeTruthy();
+    expect(screen.queryByText('Antiguo')).toBeNull();
+    // Categories lane fired exactly one NEW request for the gesture.
+    expect(listCalls).toBe(callsAfterBoot + 1);
+    // Recipes lane re-hydrated alongside — the lanes refresh as a unit.
+    expect(hydrateSpy.mock.calls.length).toBeGreaterThan(hydrationsAfterBoot);
+  });
+
+  it('a failed refresh never loops and recovers only through an explicit gesture', async () => {
+    const mem = await seededCategoriesMem([{ stableId: 'custom-1', name: 'Antiguo' }]);
+    let offline = true;
+    let listCalls = 0;
+    const api: CategoriesApi = {
+      list: async () => {
+        listCalls += 1;
+        if (offline) throw new Error('offline');
+        return {
+          items: [
+            {
+              stableId: 'custom-1',
+              ownerId: P2_OWNER,
+              name: 'Recuperada',
+              createdAt: '2027-01-15T08:00:00.000Z',
+              updatedAt: '2027-01-16T08:00:00.000Z',
+            },
+          ],
+        };
+      },
+    } as never;
+
+    await renderWithProviders(<RecipesScreen />, {
+      categories: {
+        auth: p2Auth(),
+        api,
+        cacheStoreFactory: () => createCategoriesCacheStore({ storage: mem }),
+      },
+    });
+    await waitFor(() => expect(screen.getByText('Antiguo')).toBeTruthy());
+    const callsAfterBoot = listCalls;
+
+    // Pull while still offline — the failure must not wedge anything.
+    await act(async () => {
+      pullToRefresh();
+    });
+    await waitFor(() => expect(listCalls).toBe(callsAfterBoot + 1));
+
+    // No retry loop: settle several macro-tasks and the count must be
+    // frozen — recovery is exclusively user-driven.
+    for (let i = 0; i < 5; i += 1) {
+      await act(async () => {});
+    }
+    expect(listCalls).toBe(callsAfterBoot + 1);
+    expect(screen.getByText('Antiguo')).toBeTruthy();
+
+    // Explicit gesture after reconnection recovers the catalog.
+    offline = false;
+    await act(async () => {
+      pullToRefresh();
+    });
+    await waitFor(() => expect(screen.getByText('Recuperada')).toBeTruthy());
+    expect(listCalls).toBe(callsAfterBoot + 2);
   });
 });
