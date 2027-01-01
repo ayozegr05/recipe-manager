@@ -325,14 +325,22 @@ export function RecipesProvider({
   }, [store]);
 
   const refresh = useCallback(async () => {
-    // Generation binding: the key is captured at call time from the
-    // LIVE binding — this callback is recreated per store/ownerKey so
-    // a stale render's reference can never mix generations; the commit
-    // is additionally guarded at settle time.
+    // Generation check BEFORE entering the store (audit P1.2): a stale
+    // callback captured before a session rotation must be fully inert —
+    // zero store invocations, because even a read-path entry has side
+    // effects (hydrate's loadCache CLAIMS the partition unconditionally,
+    // stealing it from the live generation). The settle-time check below
+    // remains as the second fence for rotations landing mid-flight.
     const key = ownerKey;
-    const result = await store.hydrate();
     if (ownerKeyRef.current !== key) return;
-    commitBound(ownerKey, result.status, result.recipes);
+    // Warm path when the store offers it (audit P1.1): the remote
+    // store's refresh preserves live operations instead of applying
+    // boot recovery semantics to them. Ledger-less lanes (the guest
+    // local store) fall back to hydrate — safe there because no op
+    // identity ledger exists to orphan.
+    const result = await (store.refresh ? store.refresh() : store.hydrate());
+    if (ownerKeyRef.current !== key) return;
+    commitBound(key, result.status, result.recipes);
   }, [store, ownerKey, commitBound]);
 
   const pendingCount = useMemo(

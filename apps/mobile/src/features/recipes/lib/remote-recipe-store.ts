@@ -377,6 +377,16 @@ interface RemoteCacheFile {
 
 /** Remote-store surface beyond `RecipeStore` (Phase 4D.3). */
 export interface RemoteRecipeStore extends RecipeStore {
+  /**
+   * Warm revalidation (Phase 5.1b pull-to-refresh): re-runs the sync
+   * pull coordinated through the write queue — behind in-flight writes
+   * and photo ops — preserving the live intent ledger, photo-op object
+   * identities and the partition claim verbatim. Never applies restart
+   * semantics (no ledger rebuild, no recovery-pending flips, no
+   * writeAllowed degradation on pull failure). A dead owner produces
+   * zero claims, zero storage reads and zero network traffic.
+   */
+  refresh(): Promise<HydrationResult>;
   /** Persisted create intents — held (bound), uncertain or conflicted. */
   pendingCreates(): PendingCreate[];
   /**
@@ -2861,99 +2871,164 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     }
   };
 
-  return {
-    async hydrate(): Promise<HydrationResult> {
-      const pull = ++pullSeq;
-      const live = () => pull === pullSeq && isOwner();
-      const file = await loadCache();
-      if (file === 'corrupt' || file === 'timeout' || file === 'error') {
-        hydrated = true;
-        writeAllowed = false;
-        // The ledger is NOT verifiable from this read — unless a
-        // previous successful hydrate already loaded it (its in-memory
-        // state is still the verified one: a failed re-read does not
-        // erase verified knowledge, it proves nothing new either way).
-        if (intentsVerifiable === 'loading') intentsVerifiable = 'unknown';
-        return { status: file, recipes: [] };
-      }
+  const hydrateImpl = async (): Promise<HydrationResult> => {
+    const pull = ++pullSeq;
+    const live = () => pull === pullSeq && isOwner();
+    const file = await loadCache();
+    if (file === 'corrupt' || file === 'timeout' || file === 'error') {
       hydrated = true;
-      intentsVerifiable = 'ready';
-      if (file) {
-        cache = file.recipes;
-        sinceSeq = file.sinceSeq;
-        pendingWatermark = file.pendingWatermark;
-        // Fully validated at parse (§4) — legacy files carry no field.
-        const persisted = file.pendingIntents ?? [];
-        pendingIntents = persisted.filter(
-          (p): p is PendingWriteIntent =>
-            p.kind !== 'create' && p.kind !== 'photo-add' && p.kind !== 'photo-del',
-        );
-        createIntents = persisted.filter((p): p is PendingCreateIntent => p.kind === 'create');
-        // Photo intents (4F.1): anything the process died in the middle
-        // of is INDISTINGUISHABLE from a cancelled op whose durable
-        // write failed (P2.4-v3) — so NOTHING photo-related ever
-        // auto-resumes after a restart: every non-cancelled intent
-        // flips durable `recovery-pending` and waits for the explicit
-        // user authorization of `resumePhotoOps`. Cancelled intents
-        // keep their permanent veto exactly as persisted.
-        photoIntents = persisted.filter(
-          (p): p is PendingPhotoIntent => p.kind === 'photo-add' || p.kind === 'photo-del',
-        );
-        // DEFECTO-2 v4: migrate legacy budget-less intents (§9 — derives
-        // only from the immutable attempts history, idempotent) and
-        // settle recovered reservations (every `reserved` slot consumes,
-        // §3 C2/C3) BEFORE the recovery-pending persist below, so both
-        // mutations land in the same durable commit.
-        let budgetMigrated = false;
-        for (const x of photoIntents) {
-          if (x.kind === 'photo-add') {
-            if (migratePhotoAddBudget(x)) budgetMigrated = true;
-            if (settleRecoveredReservations(x)) budgetMigrated = true;
-          }
-          if (x.cancelledAt == null && x.state === 'active') x.state = 'recovery-pending';
+      writeAllowed = false;
+      // The ledger is NOT verifiable from this read — unless a
+      // previous successful hydrate already loaded it (its in-memory
+      // state is still the verified one: a failed re-read does not
+      // erase verified knowledge, it proves nothing new either way).
+      if (intentsVerifiable === 'loading') intentsVerifiable = 'unknown';
+      return { status: file, recipes: [] };
+    }
+    hydrated = true;
+    intentsVerifiable = 'ready';
+    if (file) {
+      cache = file.recipes;
+      sinceSeq = file.sinceSeq;
+      pendingWatermark = file.pendingWatermark;
+      // Fully validated at parse (§4) — legacy files carry no field.
+      const persisted = file.pendingIntents ?? [];
+      pendingIntents = persisted.filter(
+        (p): p is PendingWriteIntent =>
+          p.kind !== 'create' && p.kind !== 'photo-add' && p.kind !== 'photo-del',
+      );
+      createIntents = persisted.filter((p): p is PendingCreateIntent => p.kind === 'create');
+      // Photo intents (4F.1): anything the process died in the middle
+      // of is INDISTINGUISHABLE from a cancelled op whose durable
+      // write failed (P2.4-v3) — so NOTHING photo-related ever
+      // auto-resumes after a restart: every non-cancelled intent
+      // flips durable `recovery-pending` and waits for the explicit
+      // user authorization of `resumePhotoOps`. Cancelled intents
+      // keep their permanent veto exactly as persisted.
+      photoIntents = persisted.filter(
+        (p): p is PendingPhotoIntent => p.kind === 'photo-add' || p.kind === 'photo-del',
+      );
+      // DEFECTO-2 v4: migrate legacy budget-less intents (§9 — derives
+      // only from the immutable attempts history, idempotent) and
+      // settle recovered reservations (every `reserved` slot consumes,
+      // §3 C2/C3) BEFORE the recovery-pending persist below, so both
+      // mutations land in the same durable commit.
+      let budgetMigrated = false;
+      for (const x of photoIntents) {
+        if (x.kind === 'photo-add') {
+          if (migratePhotoAddBudget(x)) budgetMigrated = true;
+          if (settleRecoveredReservations(x)) budgetMigrated = true;
         }
-        // Integrity scan BEFORE any replay (E4D.40 ext): an intent whose
-        // frozen bytes no longer hash to its contentHash was altered or
-        // corrupted on disk — HELD for review: zero dispatch, never
-        // dropped, never confirmed. Intents are self-certifying, so one
-        // corrupt intent does not condemn the others or the partition.
-        corruptCreateIds = new Set();
-        for (const c of createIntents) {
-          if (!(await verifyCreateIntegrity(c))) corruptCreateIds.add(c.clientId);
-        }
-        // Persist the recovery-pending flip BEFORE any traffic — the
-        // durable record must never show resumable-active after a restart.
-        if (budgetMigrated || photoIntents.some((x) => x.state === 'recovery-pending')) {
-          await persist();
-        }
-        // Conservative recovery: a persisted intent means a write may
-        // have dispatched before the process died — re-flag the record
-        // so the block + UI survive until a pull or the user resolves
-        // it. A pull observing newer state clears flag + intent.
-        if (pendingIntents.length > 0) {
-          const intentIds = new Set(pendingIntents.map((p) => p.serverId));
-          cache = cache.map((r) =>
-            intentIds.has(r.id) && r.pendingSync !== true ? { ...r, pendingSync: true } : r,
-          );
-        }
+        if (x.cancelledAt == null && x.state === 'active') x.state = 'recovery-pending';
       }
-      try {
+      // Integrity scan BEFORE any replay (E4D.40 ext): an intent whose
+      // frozen bytes no longer hash to its contentHash was altered or
+      // corrupted on disk — HELD for review: zero dispatch, never
+      // dropped, never confirmed. Intents are self-certifying, so one
+      // corrupt intent does not condemn the others or the partition.
+      corruptCreateIds = new Set();
+      for (const c of createIntents) {
+        if (!(await verifyCreateIntegrity(c))) corruptCreateIds.add(c.clientId);
+      }
+      // Persist the recovery-pending flip BEFORE any traffic — the
+      // durable record must never show resumable-active after a restart.
+      if (budgetMigrated || photoIntents.some((x) => x.state === 'recovery-pending')) {
+        await persist();
+      }
+      // Conservative recovery: a persisted intent means a write may
+      // have dispatched before the process died — re-flag the record
+      // so the block + UI survive until a pull or the user resolves
+      // it. A pull observing newer state clears flag + intent.
+      if (pendingIntents.length > 0) {
+        const intentIds = new Set(pendingIntents.map((p) => p.serverId));
+        cache = cache.map((r) =>
+          intentIds.has(r.id) && r.pendingSync !== true ? { ...r, pendingSync: true } : r,
+        );
+      }
+    }
+    try {
+      if (sinceSeq == null) await fullSync(live);
+      else await deltaSync(live);
+    } catch (e) {
+      if (e instanceof RemoteRecipeStoreError && e.reason === 'stale-owner') {
+        return { status: 'error', recipes: [] };
+      }
+      writeAllowed = false;
+      return { status: 'error', recipes: [...cache] };
+    }
+    writeAllowed = true;
+    writesBlocked = false;
+    // After the pull completes — ordinary creates only (E4D.38/58).
+    await replayOrdinaryCreates(live);
+    if (!isOwner()) return { status: 'error', recipes: [] };
+    return { status: cache.length > 0 ? 'ready' : 'empty', recipes: [...cache] };
+  };
+
+  /**
+   * Warm refresh (Phase 5.1b pull-to-refresh — audit P1.1): revalidates
+   * server truth on an ALREADY-HYDRATED store WITHOUT restart semantics.
+   *
+   * What this path deliberately never does — all of them boot-only
+   * recovery transforms, dishonest on a live store:
+   *  - it never re-reads the cache file nor rebuilds the intent ledger:
+   *    the in-memory ledger is authoritative (every mutation persists
+   *    through the same queue), and rebuilding it would orphan the
+   *    object identity in-flight photo ops consume by reference
+   *    (`consumePhotoIntent` removes by identity — a rebuilt copy would
+   *    survive consumption as a phantom intent and replay duplicate
+   *    traffic);
+   *  - it never flips `active` photo ops to `recovery-pending` — the
+   *    process is alive and the ops are running;
+   *  - it never re-claims the partition — this generation claimed it at
+   *    boot and the claim protocol already guards staleness;
+   *  - a failed pull degrades NOTHING: `writeAllowed`/`writesBlocked`
+   *    are untouched because a failed revalidation proves nothing about
+   *    the already-verified state.
+   *
+   * Queue coordination: the sync pull serializes through the SAME write
+   * queue as every write/photo-op, so pull mutations never interleave
+   * with write mutations. The replay of ordinary creates happens after
+   * the queued segment — replayOrdinaryCreates enqueues itself, and
+   * awaiting it from INSIDE the queue would self-deadlock.
+   */
+  const refreshImpl = async (): Promise<HydrationResult> => {
+    // Cold store — the boot path applies; concurrent hydrates compose
+    // safely by the pullSeq supersede discipline (3E generalized).
+    if (!hydrated) return hydrateImpl();
+    // Owner truth BEFORE any work: a dead generation's gesture must
+    // produce zero claims, zero storage reads, zero network traffic.
+    if (!isOwner()) return { status: 'error', recipes: [] };
+    const pull = ++pullSeq;
+    const live = () => pull === pullSeq && isOwner();
+    try {
+      await enqueue(async () => {
+        if (!live()) throw staleOwnerError();
         if (sinceSeq == null) await fullSync(live);
         else await deltaSync(live);
-      } catch (e) {
-        if (e instanceof RemoteRecipeStoreError && e.reason === 'stale-owner') {
-          return { status: 'error', recipes: [] };
-        }
-        writeAllowed = false;
-        return { status: 'error', recipes: [...cache] };
+      });
+    } catch (e) {
+      if (e instanceof RemoteRecipeStoreError && e.reason === 'stale-owner') {
+        return { status: 'error', recipes: [] };
       }
-      writeAllowed = true;
-      writesBlocked = false;
-      // After the pull completes — ordinary creates only (E4D.38/58).
-      await replayOrdinaryCreates(live);
-      if (!isOwner()) return { status: 'error', recipes: [] };
-      return { status: cache.length > 0 ? 'ready' : 'empty', recipes: [...cache] };
-    },
+      // Pull failure mutates nothing — the warm state stays exactly as
+      // verified; recovery is exclusively the next explicit gesture.
+      return { status: 'error', recipes: [...cache] };
+    }
+    if (!live()) return { status: 'error', recipes: [] };
+    // The pull is the sanctioned unblock path (same post-pull contract
+    // as hydrate): uncertain intents reconciled by observation during
+    // the sync; replays below re-establish the block honestly if a
+    // replayed create turns out uncertain again. Ordering matters —
+    // replays re-enter guardWrites(), so the block clears first.
+    writesBlocked = false;
+    await replayOrdinaryCreates(live);
+    if (!isOwner()) return { status: 'error', recipes: [] };
+    return { status: cache.length > 0 ? 'ready' : 'empty', recipes: [...cache] };
+  };
+
+  return {
+    hydrate: hydrateImpl,
+    refresh: refreshImpl,
 
     save(recipe, opts?: SaveOptions) {
       const guard = guardWrites() ?? (!isOwner() ? staleOwnerError() : null);
