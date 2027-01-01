@@ -1099,7 +1099,7 @@ describe('confirmed mutation vs refresh coordination — confirmation is owner-f
     } = {
       claim: (ownerId) => real.claim(ownerId),
       holdsClaim: (ownerId) => real.holdsClaim(ownerId),
-      load: (ownerId) => real.load(ownerId),
+      load: (ownerId, isLive) => real.load(ownerId, isLive),
       persist: async (ownerId, items, isLive) => {
         if (state.armed) {
           // One-shot: only the FIRST persist after arming is held (the
@@ -1273,5 +1273,210 @@ describe('confirmed mutation vs refresh coordination — confirmation is owner-f
     expect(result).toEqual({ kind: 'success' });
     expect(probe.customs.map((c) => c.name)).toEqual(['Confirmada']);
     expect(mem.map.get(partitionKey(OWNER_A)) ?? '').toContain('Confirmada');
+  });
+});
+
+describe('hydration read/write serialization — a pending write is never bypassed (P2 round 3)', () => {
+  /** Wraps MemStore with a one-shot gateable setItem — the ONLY way to
+   * reproduce the audit interleaving deterministically: a confirmed
+   * mutation's byte write genuinely retained at the storage layer. */
+  function gatedStorage(mem: MemStore) {
+    const gate = deferred<void>();
+    const state = { armed: false, entered: false };
+    const storage = {
+      getItem: (k: string) => mem.getItem(k),
+      setItem: async (k: string, v: string) => {
+        if (state.armed) {
+          // One-shot: only the FIRST write after arming is held (the
+          // mutation's). Later writes must flow or the pipeline wedges.
+          state.armed = false;
+          state.entered = true;
+          await gate.promise;
+        }
+        return mem.setItem(k, v);
+      },
+    };
+    return { storage, gate, state };
+  }
+
+  async function bootWithStorage(
+    api: ApiDouble,
+    mem: MemStore,
+    storage: {
+      getItem(k: string): Promise<string | null>;
+      setItem(k: string, v: string): Promise<void>;
+    },
+    seam: CategoriesAuthSeam,
+  ) {
+    activeHarness = ++harnessSeq;
+    const utils = await render(
+      <ThemeProvider>
+        <I18nProvider>
+          <CategoriesProvider
+            auth={seam}
+            api={api}
+            cacheStoreFactory={() => createCategoriesCacheStore({ storage })}
+          >
+            <Harness hid={activeHarness} />
+          </CategoriesProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await waitFor(() =>
+      expect(mem.ops.filter((o) => o.startsWith('set:')).length).toBeGreaterThan(0),
+    );
+    await flush();
+    return utils;
+  }
+
+  it('retained write of A + same-user rotation + confirmed Y → durable keeps X and Y, no duplicates', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null, gen: 1 };
+    const seam = mkAuth(box);
+    const gs = gatedStorage(mem);
+    const utils = await bootWithStorage(api, mem, gs.storage, seam);
+
+    // 1. A fires mutation X — the server confirms; the write-through
+    //    enters the partition lock and its setItem is RETAINED there.
+    gs.state.armed = true;
+    let mutationX: Promise<CategoryMutationResult> | undefined;
+    await act(async () => {
+      mutationX = probeCtx.createCategory('Equis');
+    });
+    await waitFor(() => expect(gs.state.entered).toBe(true));
+
+    // 2. Same-user rotation — gen2 hydration begins. Its load MUST
+    //    queue inside the partition lock behind the pending write
+    //    instead of reading pre-write bytes. B's refresh stays gated
+    //    so the whole interleaving is deterministic.
+    box.gen = 2;
+    const listGate = deferred<{ items: unknown[] }>();
+    api.listHandler = () => listGate.promise;
+    const ui = () => (
+      <ThemeProvider>
+        <I18nProvider>
+          <CategoriesProvider
+            auth={seam}
+            api={api}
+            cacheStoreFactory={() => createCategoriesCacheStore({ storage: gs.storage })}
+          >
+            <Harness hid={activeHarness} />
+          </CategoriesProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    );
+    await act(async () => {
+      utils.rerender(ui());
+    });
+    // The hydration cannot complete while A's write is retained — the
+    // catalog is still booting, nothing stale was read or committed.
+    expect(probe.status).not.toBe('ready');
+
+    // 3. Release A's write: it lands FIRST (lock order), then the
+    //    hydration read executes — and MUST observe the post-write
+    //    bytes. X is part of the hydrated base.
+    await act(async () => {
+      gs.gate.resolve();
+    });
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await flush();
+    expect(probe.customs.map((c) => c.name)).toEqual(['Equis']);
+    // A's mutation resolves 'stale' — the generation died while its
+    // (already dispatched) write was in flight, so the in-memory
+    // commit and the caller-facing verdict belong to a dead generation.
+    // The BYTES legitimately landed: the dispatch-time oracle passed
+    // while gen1 was alive, the content is server-confirmed truth for
+    // the SAME owner's partition, and nothing aborts a setItem
+    // mid-flight — exactly the audit scenario's premise ("A termina de
+    // escribir"). Honesty is preserved because gen2 never observes a
+    // pre-write snapshot: its hydration read serialized behind the
+    // write and served X.
+    let resultX: CategoryMutationResult | undefined;
+    await act(async () => {
+      resultX = await mutationX;
+    });
+    expect(resultX).toEqual({ kind: 'stale' });
+
+    // 4. B confirms Y while its refresh is STILL pending (list gated).
+    let resultY: CategoryMutationResult | undefined;
+    await act(async () => {
+      resultY = await probeCtx.createCategory('Ygriega');
+    });
+    expect(resultY).toEqual({ kind: 'success' });
+    await flush();
+
+    // 5. Final durable truth: X and Y exactly once each — the stale-
+    //    base overwrite of the audit scenario is impossible because
+    //    the hydration never read pre-write bytes.
+    const durable = mem.map.get(partitionKey(OWNER_A)) ?? '';
+    expect(durable).toContain('Equis');
+    expect(durable).toContain('Ygriega');
+    expect((durable.match(/srv-equis/g) ?? []).length).toBe(1);
+    expect((durable.match(/srv-ygriega/g) ?? []).length).toBe(1);
+
+    // 6. Legitimate recovery control: release the refresh — it
+    //    completes normally and the catalog converges to server truth.
+    await act(async () => {
+      listGate.resolve({ items: [...api.serverItems, seedItem('mains')] });
+    });
+    await flush();
+    expect(probe.customs.map((c) => c.name).sort()).toEqual(['Equis', 'Ygriega']);
+  });
+
+  it('control — rotation to a DIFFERENT user mid-pending-write: zero cross-partition contamination', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null, gen: 1 };
+    const seam = mkAuth(box);
+    const gs = gatedStorage(mem);
+    const utils = await bootWithStorage(api, mem, gs.storage, seam);
+
+    gs.state.armed = true;
+    await act(async () => {
+      void probeCtx.createCategory('Equis');
+    });
+    await waitFor(() => expect(gs.state.entered).toBe(true));
+
+    // Rotate to a DIFFERENT user — B's hydration touches only B's own
+    // partition; A's pending write concerns A's partition alone.
+    box.userId = OWNER_B;
+    box.gen = 2;
+    api.serverItems = [];
+    const listGate = deferred<{ items: unknown[] }>();
+    api.listHandler = () => listGate.promise;
+    const ui = () => (
+      <ThemeProvider>
+        <I18nProvider>
+          <CategoriesProvider
+            auth={seam}
+            api={api}
+            cacheStoreFactory={() => createCategoriesCacheStore({ storage: gs.storage })}
+          >
+            <Harness hid={activeHarness} />
+          </CategoriesProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    );
+    await act(async () => {
+      utils.rerender(ui());
+    });
+    await act(async () => {
+      gs.gate.resolve();
+    });
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await flush();
+    // B's catalog carries zero trace of A's custom; B's partition is
+    // untouched by A's write; A's partition received its confirmed
+    // truth (dispatched pre-rotation — correct, owner-partitioned).
+    expect(probe.customs).toEqual([]);
+    expect(mem.map.get(partitionKey(OWNER_B)) ?? '').not.toContain('Equis');
+    expect(mem.map.get(partitionKey(OWNER_A)) ?? '').toContain('Equis');
+    // Quiescence.
+    await act(async () => {
+      listGate.resolve({ items: [seedItem('mains')] });
+    });
+    await flush();
   });
 });

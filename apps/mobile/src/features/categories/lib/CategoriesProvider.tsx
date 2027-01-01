@@ -360,16 +360,23 @@ export function CategoriesProvider({
     const forUserId = userId;
     commitSnapshot({ key, status: 'loading', customs: [] });
     let cancelled = false;
-    cacheStore.claim(forUserId);
-    void cacheStore.load(forUserId).then((read) => {
-      if (cancelled || !isOwnerLive(key)) return;
-      // Cache-first render: whatever the read found — including
-      // corrupt/empty (→ zero customs) — commits now; corruption is
-      // never repaired by fabrication, the next successful refresh
-      // rewrites the partition.
-      commitSnapshot({ key, status: 'ready', customs: read.items });
-      runRefreshRef.current(key, forUserId);
-    });
+    // Claim + read are serialized inside the partition lock by the
+    // store itself (audit round 3): the read can never bypass a
+    // pending write of this partition, and the owner oracle is
+    // revalidated at lock acquisition — a rotation landing while the
+    // load waits produces zero claim, zero read.
+    void cacheStore
+      .load(forUserId, () => isOwnerLive(key))
+      .then((read) => {
+        if (cancelled || !isOwnerLive(key)) return;
+        if (read.status === 'stale-owner') return;
+        // Cache-first render: whatever the read found — including
+        // corrupt/empty (→ zero customs) — commits now; corruption is
+        // never repaired by fabrication, the next successful refresh
+        // rewrites the partition.
+        commitSnapshot({ key, status: 'ready', customs: read.items });
+        runRefreshRef.current(key, forUserId);
+      });
     return () => {
       cancelled = true;
     };
