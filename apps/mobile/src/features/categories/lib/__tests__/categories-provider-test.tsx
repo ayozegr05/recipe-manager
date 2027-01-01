@@ -291,6 +291,66 @@ describe('Audit P1 — stale generation callbacks are inert end-to-end', () => {
   });
 });
 
+describe('Audit round 5 — rotation without re-render: runRefresh consults the live controller', () => {
+  it('a stale callback fired after controller-only rotation is inert end-to-end; the re-rendered generation refreshes fine', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    api.respond([]);
+    const box = { userId: OWNER_A, gen: 1 };
+    const seam = mkAuth(box);
+    const ui = () => (
+      <ThemeProvider>
+        <I18nProvider>
+          <CategoriesProvider
+            auth={seam}
+            api={api}
+            cacheStoreFactory={() => createCategoriesCacheStore({ storage: mem })}
+          >
+            <Harness />
+          </CategoriesProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    );
+    const r = await render(ui());
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await waitFor(() => expect(probe.refreshState).toBe('idle'));
+    // Capture generation-1's callback — the exact reference a consumer
+    // mounted under gen 1 could hold onto.
+    const staleRefresh = probeRefresh;
+    const aKey = `@recipe-manager/categories/v1/${OWNER_A}`;
+    const callsBefore = api.calls;
+    const writesBefore = mem.ops.filter((op) => op === `set:${aKey}`).length;
+
+    // Rotate the session in the CONTROLLER ONLY — no re-render. The
+    // provider's ownerKeyRef still holds generation 1's key, so the
+    // render-ref entry guard at the public callback passes verbatim;
+    // only the live-controller check inside runRefresh can stop this
+    // fire. (Without that check this test fails at the very next
+    // assertion — the request fires.)
+    box.gen = 2;
+    await act(async () => {
+      await staleRefresh();
+    });
+    // Zero network requests...
+    expect(api.calls).toBe(callsBefore);
+    // ...zero partition writes attributable to the dead generation...
+    expect(mem.ops.filter((op) => op === `set:${aKey}`).length).toBe(writesBefore);
+    // ...and zero state changes — refreshState never even flickered.
+    expect(probe.refreshState).toBe('idle');
+
+    // Positive control: once the provider re-renders, generation 2's
+    // OWN refresh works normally — the guard never paralyzes the live
+    // session.
+    api.respond([customItem('cG2', 'Gen dos')]);
+    await act(async () => r.rerender(ui()));
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await act(async () => {
+      await probeRefresh();
+    });
+    await waitFor(() => expect(probe.customs.map((c) => c.name)).toContain('Gen dos'));
+  });
+});
+
 describe('E5B.3 — offline boot with warm cache renders complete labels', () => {
   it('network failure after cache commit keeps the warm catalog; labels resolve', async () => {
     const mem = new MemStore(new Map());

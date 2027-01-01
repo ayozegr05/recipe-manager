@@ -165,6 +165,17 @@ export function CategoriesProvider({
   const runRefresh = useCallback(
     (key: string, forUserId: string): Promise<void> => {
       if (!auth) return Promise.resolve();
+      // Owner-liveness FIRST (audit round 5): the render-ref comparison
+      // at the public callback cannot see a session rotation that has
+      // not yet re-rendered the provider — ownerKeyRef still holds the
+      // rotated-away key, so that guard passes while the auth
+      // controller already reports the new generation. isOwnerLive
+      // consults the LIVE controller. This check precedes EVERYTHING:
+      // the seq increment itself is state attributable to the caller —
+      // a stale fire must not even invalidate the live generation's
+      // in-flight refresh oracle — and of course no refreshState
+      // mutation and no network request.
+      if (!isOwnerLive(key)) return Promise.resolve();
       const seq = ++refreshSeqRef.current;
       /** The commit oracle — owner alive AND this refresh still the latest. */
       const live = () => seq === refreshSeqRef.current && isOwnerLive(key);
