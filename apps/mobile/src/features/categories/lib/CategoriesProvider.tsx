@@ -13,6 +13,12 @@ import type { AuthStatus, OwnerContext, RequestOptions } from '@/features/auth/a
 import { useAuthOptional } from '@/features/auth/AuthProvider';
 import { isSeedCategoryId, seedCategoryLabelKey, type CategoryId } from '../data/seeds';
 import { createCategoriesApi, type CategoriesApi } from './categories-api';
+import {
+  applyWriteDelta,
+  classifyMutationError,
+  type CategoryMutationResult,
+  type CategoryWriteDelta,
+} from './categories-mutations';
 import { createCategoriesCacheStore, type CachedCategory } from './categories-store';
 
 /**
@@ -84,6 +90,20 @@ interface CategoriesContextValue {
    * generation. Idempotent, render-safe (schedules, never fetch-loop).
    */
   observeCategoryId(id: CategoryId): void;
+  /**
+   * Online-only custom-category mutations (Phase 5.1c, design D3) —
+   * NEVER queued, NEVER optimistic: success means the server confirmed
+   * and the catalog write-through committed atomically; any failure
+   * produces zero local effect. One mutation at a time per owner
+   * generation (double-submit guard); a dead generation is inert
+   * end-to-end.
+   */
+  createCategory(name: string): Promise<CategoryMutationResult>;
+  renameCategory(stableId: string, name: string): Promise<CategoryMutationResult>;
+  deleteCategory(stableId: string, reassignTo: string): Promise<CategoryMutationResult>;
+  /** True while a mutation of the CURRENT owner generation is in
+   * flight — UIs disable every mutation affordance on it. */
+  categoryMutationBusy: boolean;
 }
 
 const CategoriesContext = createContext<CategoriesContextValue | null>(null);
@@ -229,6 +249,80 @@ export function CategoriesProvider({
   const runRefreshRef = useRef(runRefresh);
   runRefreshRef.current = runRefresh;
 
+  // ── Online-only mutations (Phase 5.1c) ─────────────────────────
+  // In-flight tracking: `{id, key}` — the id tag matters because a
+  // zombie mutation of a DEAD generation must neither block nor clear
+  // the busy state of the LIVE generation's own mutation (rotation
+  // mid-flight). A mutation of another key never blocks: its oracle
+  // is dead, it can commit nothing anywhere.
+  const activeMutationRef = useRef<{ id: number; key: string } | null>(null);
+  const mutationIdSeqRef = useRef(0);
+  const [mutationBusyKey, setMutationBusyKey] = useState<string | null>(null);
+
+  /**
+   * The mutation engine — one generic pipeline for create/rename/
+   * delete:
+   *  1. Owner-liveness of the LIVE auth controller FIRST (same audit
+   *     round-5 discipline as runRefresh — a render-stale callback
+   *     must not even start).
+   *  2. Single-flight per owner generation + catalog-readiness gate:
+   *     write-through needs the committed catalog as its basis, so a
+   *     mutation cannot start before the first cache read settled.
+   *  3. `execute` runs through authedRequest — token refresh/session
+   *     expiry stay inside the existing auth machinery, untouched.
+   *  4. SUCCESS write-through: the mutation becomes the NEWEST catalog
+   *     generation (refreshSeq bump) so no in-flight refresh — whose
+   *     list response may predate the mutation server-side — can
+   *     overwrite the confirmed delta. The delta applies by stableId
+   *     onto the CURRENT committed customs, durable persist evaluates
+   *     the oracle inside the partition lock exactly like a refresh,
+   *     and the in-memory commit is one atomic snapshot swap.
+   *  5. ANY failure: zero state mutation, zero durable bytes — the
+   *     error classifies into the typed honesty vocabulary. Nothing
+   *     is ever queued or optimistically shown (invariant 6).
+   */
+  const runMutation = useCallback(
+    async (
+      key: string,
+      forUserId: string,
+      execute: (bearer: string) => Promise<CategoryWriteDelta>,
+    ): Promise<CategoryMutationResult> => {
+      if (!auth) return { kind: 'stale' };
+      if (!isOwnerLive(key)) return { kind: 'stale' };
+      const active = activeMutationRef.current;
+      if (active != null && active.key === key) return { kind: 'busy' };
+      if (snapshotRef.current.status !== 'ready') return { kind: 'busy' };
+      const id = ++mutationIdSeqRef.current;
+      activeMutationRef.current = { id, key };
+      setMutationBusyKey(key);
+      try {
+        const delta = await auth.authedRequest(execute);
+        // The write-through generation claim happens ONLY at commit
+        // time — while the request is in flight, refreshes stay free
+        // to run; the delta applies onto whatever they committed.
+        const seq = ++refreshSeqRef.current;
+        const live = () => seq === refreshSeqRef.current && isOwnerLive(key);
+        if (!live()) return { kind: 'stale' };
+        const next = applyWriteDelta(snapshotRef.current.customs, delta);
+        const persisted = await cacheStore.persist(forUserId, next, live);
+        if (!live()) return { kind: 'stale' };
+        commitSnapshot({ key, status: 'ready', customs: next });
+        if (!persisted && refreshStateKeyRef.current === key) setRefreshState('failed');
+        return { kind: 'success' };
+      } catch (err) {
+        return { kind: 'error', error: classifyMutationError(err) };
+      } finally {
+        if (activeMutationRef.current?.id === id) {
+          activeMutationRef.current = null;
+          setMutationBusyKey(null);
+        }
+      }
+    },
+    [auth, cacheStore, commitSnapshot, isOwnerLive],
+  );
+  const runMutationRef = useRef(runMutation);
+  runMutationRef.current = runMutation;
+
   // Hydration — owner-keyed: reset to seeds-only instantly (never
   // expose the previous owner's catalog), load THIS owner's durable
   // cache, commit it, then refresh in the background.
@@ -299,6 +393,62 @@ export function CategoriesProvider({
     return runRefreshRef.current(key, userId);
   }, [ownerKey, userId]);
 
+  /**
+   * Public mutation entries — same generation-binding discipline as
+   * `refresh`: key and userId are captured from the SAME render, and a
+   * stale callback verifies the generation is still live before
+   * anything starts. The server contract trims names; the client sends
+   * the canonical trimmed value verbatim.
+   */
+  const createCategory = useCallback(
+    (name: string): Promise<CategoryMutationResult> => {
+      if (userId == null) return Promise.resolve({ kind: 'stale' });
+      const key = ownerKey;
+      if (ownerKeyRef.current !== key) return Promise.resolve({ kind: 'stale' });
+      const trimmed = name.trim();
+      return runMutationRef.current(key, userId, (bearer) =>
+        api.create(bearer, trimmed).then(({ category }) => ({
+          op: 'upsert',
+          stableId: category.stableId,
+          name: category.name,
+          updatedAt: category.updatedAt,
+        })),
+      );
+    },
+    [ownerKey, userId, api],
+  );
+
+  const renameCategory = useCallback(
+    (stableId: string, name: string): Promise<CategoryMutationResult> => {
+      if (userId == null) return Promise.resolve({ kind: 'stale' });
+      const key = ownerKey;
+      if (ownerKeyRef.current !== key) return Promise.resolve({ kind: 'stale' });
+      const trimmed = name.trim();
+      return runMutationRef.current(key, userId, (bearer) =>
+        api.rename(bearer, stableId, trimmed).then(({ category }) => ({
+          op: 'upsert',
+          stableId: category.stableId,
+          name: category.name,
+          updatedAt: category.updatedAt,
+        })),
+      );
+    },
+    [ownerKey, userId, api],
+  );
+
+  const deleteCategory = useCallback(
+    (stableId: string, reassignTo: string): Promise<CategoryMutationResult> => {
+      if (userId == null) return Promise.resolve({ kind: 'stale' });
+      const key = ownerKey;
+      if (ownerKeyRef.current !== key) return Promise.resolve({ kind: 'stale' });
+      return runMutationRef.current(key, userId, async (bearer) => {
+        await api.remove(bearer, stableId, reassignTo);
+        return { op: 'remove', stableId };
+      });
+    },
+    [ownerKey, userId, api],
+  );
+
   const observeCategoryId = useCallback(
     (id: CategoryId) => {
       // Generation guard (audit P1): a stale observation callback must
@@ -328,6 +478,10 @@ export function CategoriesProvider({
       resolveCategory,
       refresh,
       observeCategoryId,
+      createCategory,
+      renameCategory,
+      deleteCategory,
+      categoryMutationBusy: mutationBusyKey === ownerKey,
     }),
     [
       ownerKey,
@@ -337,6 +491,10 @@ export function CategoriesProvider({
       resolveCategory,
       refresh,
       observeCategoryId,
+      createCategory,
+      renameCategory,
+      deleteCategory,
+      mutationBusyKey,
     ],
   );
 
