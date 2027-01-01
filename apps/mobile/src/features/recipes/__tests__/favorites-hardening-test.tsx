@@ -27,7 +27,7 @@ jest.mock('expo-crypto', () => {
  * simulated store state. Barriers are deterministic deferreds; there
  * are no synchronization sleeps anywhere in this file.
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { Text, View } from 'react-native';
 import { ApiNetworkError, ApiError } from '@/lib/api-client';
 import { draftToRecipe, emptyDraft } from '../lib/recipe-draft';
@@ -1466,5 +1466,189 @@ describe('P2 — intent persist failure: honestly classified local-persistence r
     // Heart unchanged — zero phantom pending.
     expect(screen.getByTestId('fav').props.children).toBe('false');
     expect(backend.calls.update).toBe(0);
+  });
+});
+
+describe('P2 isolation — a dead session never publishes a rejection into the new session', () => {
+  /**
+   * Audit P2 (PR#58, isolation): the async catch of the toggle seam
+   * published its rejection without revalidating that the session which
+   * started the gesture is still live. Interleaving: A toggles with
+   * setItem held; rotation to B and B hydrates; A's setItem rejects;
+   * A's catch would publish a notice into B's session. The correction
+   * binds the gesture to its originating session key and revalidates
+   * the live oracle before publishing anything.
+   */
+
+  function IsoProbe2({ id }: { id: string }) {
+    const { isFavorite, toggleFavorite, rejection } = useFavorites();
+    return (
+      <View>
+        <Text testID="fav">{String(isFavorite(id))}</Text>
+        <Text testID="rejection">{rejection ? rejection.kind : 'none'}</Text>
+        <Text testID="toggle" onPress={() => toggleFavorite(id)}>
+          toggle
+        </Text>
+      </View>
+    );
+  }
+
+  /** Real store + storage whose next write is HELD then rejected. */
+  async function rig() {
+    const backend = new FakeRecipesBackend();
+    const base = memoryStorage();
+    const gate = deferred();
+    const hold = { armed: false, failOnRelease: true };
+    const storage = {
+      ...base,
+      setKeys: base.setKeys,
+      getKeys: base.getKeys,
+      map: base.map,
+      setItem: async (key: string, value: string) => {
+        if (hold.armed) {
+          await gate.promise;
+          if (hold.failOnRelease) throw new Error('ENOSPC: no space left on device');
+        }
+        return base.setItem(key, value);
+      },
+    } as typeof base;
+    const gen = await seededStore(backend, storage);
+    return { backend, storage, gen, gate, hold };
+  }
+
+  function seamFor(
+    gen: Awaited<ReturnType<typeof rig>>['gen'],
+    session: { key: string; liveKey: () => string },
+    settled?: { done: boolean },
+  ) {
+    return {
+      getRecipe: (id: string | undefined) =>
+        gen.store.snapshotRecipes().find((r) => r.id === id) as never,
+      saveLocalRecipe: (recipe: never) => {
+        const p = gen.store.save(recipe) as Promise<unknown>;
+        // Settlement spy — the provider's catch chains AFTER this, so
+        // observing settlement + a drained microtask queue PROVES the
+        // catch had its chance to publish (non-vacuous negatives).
+        void p.catch(() => {
+          if (settled) settled.done = true;
+        });
+        return p as never;
+      },
+      status: 'ready' as const,
+      hydrationCause: null,
+      ownerKey: session.key,
+      isOwnerSessionLive: (k: string) => k === session.liveKey(),
+    };
+  }
+
+  /** Drain the microtask queue inside act so React state publishes. */
+  async function drainReact() {
+    await act(async () => {
+      await flush(30);
+    });
+  }
+
+  it('rotation to a DIFFERENT user mid-toggle — zero notice, zero state mutation in B', async () => {
+    const { backend, gen, gate, hold } = await rig();
+    let liveKey = '1|sidA|user-a';
+    const settled = { done: false };
+    const seam = seamFor(gen, { key: '1|sidA|user-a', liveKey: () => liveKey }, settled);
+    await render(
+      <FavoritesProvider recipes={seam as never}>
+        <IsoProbe2 id={gen.doc.id} />
+      </FavoritesProvider>,
+    );
+    expect(screen.getByTestId('rejection').props.children).toBe('none');
+
+    // 1. A toggles — the intent persist is genuinely HELD inside setItem.
+    hold.armed = true;
+    await fireEvent.press(screen.getByTestId('toggle'));
+    await flush(30);
+
+    // 2. Rotation to B — B's session is now the live one (B hydrates
+    //    successfully: the live binding IS B's healthy session).
+    liveKey = '1|sidB|user-b';
+
+    // 3. A's retained setItem rejects — the dead session's catch fires.
+    gate.resolve();
+    // NON-VACUOUS negative: wait until the rejection chain observably
+    // settled at the seam, then drain React — the catch had its full
+    // chance to publish before the assertion reads the surface.
+    await waitFor(() => expect(settled.done).toBe(true));
+    await drainReact();
+
+    // ZERO notice in B's session — the rejection belonged to dead A.
+    expect(screen.getByTestId('rejection').props.children).toBe('none');
+    // Zero mutation of B's state anywhere: no heart change, no traffic.
+    expect(screen.getByTestId('fav').props.children).toBe('false');
+    expect(backend.calls.update).toBe(0);
+  });
+
+  it('rotation to the SAME user with a new session generation — still fenced', async () => {
+    const { gen, gate, hold } = await rig();
+    let liveKey = '1|sidA|user-a';
+    const settled = { done: false };
+    const seam = seamFor(gen, { key: '1|sidA|user-a', liveKey: () => liveKey }, settled);
+    await render(
+      <FavoritesProvider recipes={seam as never}>
+        <IsoProbe2 id={gen.doc.id} />
+      </FavoritesProvider>,
+    );
+    hold.armed = true;
+    await fireEvent.press(screen.getByTestId('toggle'));
+    await flush(30);
+    // Same userId, NEW generation — a re-login is a different session.
+    liveKey = '2|sidA2|user-a';
+    gate.resolve();
+    await waitFor(() => expect(settled.done).toBe(true));
+    await drainReact();
+    expect(screen.getByTestId('rejection').props.children).toBe('none');
+  });
+
+  it('positive control — the SAME session still live: the honest local-failure notice appears', async () => {
+    const { gen, gate, hold } = await rig();
+    const liveKey = '1|sidA|user-a';
+    const seam = seamFor(gen, { key: liveKey, liveKey: () => liveKey });
+    await render(
+      <FavoritesProvider recipes={seam as never}>
+        <IsoProbe2 id={gen.doc.id} />
+      </FavoritesProvider>,
+    );
+    hold.armed = true;
+    await fireEvent.press(screen.getByTestId('toggle'));
+    await flush(30);
+    // No rotation — the originating session is still the live one.
+    gate.resolve();
+    await waitFor(() =>
+      expect(screen.getByTestId('rejection').props.children).toBe('device-save-failed'),
+    );
+  });
+
+  it('a notice visible in session A is cleared when the session changes', async () => {
+    const { gen, gate, hold } = await rig();
+    const liveKey = '1|sidA|user-a';
+    const seamA = seamFor(gen, { key: liveKey, liveKey: () => liveKey });
+    const { rerender } = await render(
+      <FavoritesProvider recipes={seamA as never}>
+        <IsoProbe2 id={gen.doc.id} />
+      </FavoritesProvider>,
+    );
+    hold.armed = true;
+    await fireEvent.press(screen.getByTestId('toggle'));
+    await flush(30);
+    gate.resolve();
+    await waitFor(() =>
+      expect(screen.getByTestId('rejection').props.children).toBe('device-save-failed'),
+    );
+
+    // Session rotation — the provider re-renders bound to B: the
+    // previous session's notice never carries over.
+    const seamB = { ...seamA, ownerKey: '1|sidB|user-b' };
+    rerender(
+      <FavoritesProvider recipes={seamB as never}>
+        <IsoProbe2 id={gen.doc.id} />
+      </FavoritesProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('rejection').props.children).toBe('none'));
   });
 });

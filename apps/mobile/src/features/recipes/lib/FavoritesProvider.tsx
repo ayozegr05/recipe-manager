@@ -68,6 +68,16 @@ export interface FavoritesRecipesSeam {
   /** Typed hydration surface forwarded by the recipes lane (5.2). */
   status?: HydrationResult['status'] | 'loading';
   hydrationCause?: HydrationCause | null;
+  /**
+   * Session binding of the owning lane (PR#58 audit P2-isolation):
+   * `ownerKey` is captured at gesture time and the live oracle is
+   * re-validated before ANY async continuation publishes a rejection —
+   * a dead session never surfaces a notice into the new session, nor
+   * mutates its state. Present in production (the recipes context
+   * carries both); optional only for minimal injected test seams.
+   */
+  ownerKey?: string;
+  isOwnerSessionLive?: (sessionKey: string) => boolean;
 }
 
 /**
@@ -160,6 +170,14 @@ export function FavoritesProvider({
   // §3.6): write access is never restored silently or by connectivity
   // alone — when the lane commits a healthy status the refusal that
   // the user saw is stale, and the notice clears.
+  // Session isolation (PR#58 P2-isolation): a visible rejection belongs
+  // to the session that produced it — on owner rotation the notice
+  // clears instead of leaking into the new session.
+  const recipesOwnerKey = recipes?.ownerKey;
+  useEffect(() => {
+    setRejection(null);
+  }, [recipesOwnerKey]);
+
   const recipesStatus = recipes?.status;
   useEffect(() => {
     // Only lane-related refusals clear — a demo/local durable-write
@@ -184,7 +202,19 @@ export function FavoritesProvider({
         // other failure mode (uncertain write, conflict) carries its
         // own durable evidence and surfaces through the established
         // pending/conflict surface — never here.
+        // Session binding captured AT GESTURE TIME (PR#58 P2-isolation):
+        // the async continuation revalidates the live oracle before
+        // publishing anything — a rejection minted by a dead session
+        // never surfaces in the new session.
+        const sessionKey = seam.ownerKey;
         void seam.saveLocalRecipe({ ...recipe, favorite: !recipe.favorite }).catch((e: unknown) => {
+          if (
+            sessionKey != null &&
+            seam.isOwnerSessionLive != null &&
+            !seam.isOwnerSessionLive(sessionKey)
+          ) {
+            return;
+          }
           if (!(e instanceof RemoteRecipeStoreError)) return;
           if (e.reason === 'persist-failed') {
             // The intent never became durable on THIS device — a local

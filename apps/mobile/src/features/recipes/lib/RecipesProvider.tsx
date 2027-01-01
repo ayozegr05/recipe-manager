@@ -780,7 +780,7 @@ export function useRecipes(): RecipesContextValue {
  */
 export function useRecipesOptional(): Pick<
   RecipesContextValue,
-  'getRecipe' | 'saveLocalRecipe' | 'status' | 'hydrationCause'
+  'getRecipe' | 'saveLocalRecipe' | 'status' | 'hydrationCause' | 'ownerKey' | 'isOwnerSessionLive'
 > | null {
   const ctx = useContext(RecipesContext);
   return ctx;
