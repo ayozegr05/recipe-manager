@@ -18,6 +18,7 @@ import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { isOwnedRecipe, isSyncedRecipe, type Recipe } from '@/features/recipes/data/local-recipe';
 import { detailPhotoSources } from '@/features/recipes/lib/detail-photo-sources';
+import { FavoriteRejectionNotice } from '@/features/recipes/components/FavoriteRejectionNotice';
 import { RecipeDetailView } from '@/features/recipes/components/RecipeDetailView';
 import {
   ConfirmDeleteRecipeDialog,
@@ -173,6 +174,8 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
                 icon={HeartIcon}
                 accessibilityLabel={t(favorite ? 'favorites.remove' : 'favorites.add')}
                 tone={favorite ? 'primary' : 'text'}
+                accessibilityState={{ busy: pending }}
+                disabled={pending}
                 onPress={() => toggleFavorite(recipe.id)}
                 testID="detail-favorite"
               />
@@ -196,6 +199,7 @@ function RecipeDetail({ recipe, locale }: { recipe: Recipe; locale: string }) {
           ),
         }}
       />
+      <FavoriteRejectionNotice />
       {pending ? (
         <View
           style={[

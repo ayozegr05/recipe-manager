@@ -15,6 +15,7 @@ import { CategoryChips } from '@/features/recipes/components/CategoryChips';
 import { MigrationPromptCard } from '@/features/sync/components/MigrationPromptCard';
 import { MigrationProgressCard } from '@/features/sync/components/MigrationProgressCard';
 import { PendingCreatesBanner } from '@/features/sync/components/PendingCreatesBanner';
+import { FavoriteRejectionNotice } from '@/features/recipes/components/FavoriteRejectionNotice';
 import { RecipeGrid } from '@/features/recipes/components/RecipeGrid';
 
 /**
@@ -105,6 +106,8 @@ export default function RecipesScreen() {
       <MigrationProgressCard migration={migration} />
 
       <PendingCreatesBanner migration={migration} />
+
+      <FavoriteRejectionNotice />
 
       <Card style={styles.importCta}>
         <View style={styles.importRow}>

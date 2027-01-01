@@ -80,13 +80,36 @@ const LOAD_TIMEOUT_MS = 2_000;
 /** A record any RecipeStore may hold — local drafts or synced server records. */
 export type StoredRecipe = OwnedRecipe;
 
+/**
+ * Typed cause of a hydration failure (Phase 5.2, design §3.6) — the
+ * rejection surface is driven EXCLUSIVELY by this discriminator, never
+ * inferred from error text or recipe counts:
+ *  - `local-storage-error` — the durable cache could not be READ
+ *    (adapter failure; `timeout`/`corrupt` carry their own status).
+ *  - `local-persist-error` — the server WAS reachable, but the pulled
+ *    state could not be durably recorded on this device.
+ *  - `sync-remote-failed` — positively typed API/network failure during
+ *    the pull; recoverable by reconnecting.
+ *  - `stale-owner` — the owner binding rotated under the hydration.
+ *    Session-neutral: never read as a logout.
+ *  - `unknown` — none of the typed causes matched; generic honest copy.
+ */
+export type HydrationCause =
+  'local-storage-error' | 'local-persist-error' | 'sync-remote-failed' | 'stale-owner' | 'unknown';
+
 /** What hydrate() found — callers decide whether writes are allowed. */
 export type HydrationResult =
   | { status: 'empty'; recipes: StoredRecipe[] }
   | { status: 'ready'; recipes: StoredRecipe[] }
   /** 'error' may serve the last confirmed cache (remote sync failure). */
-  | { status: 'error'; recipes: StoredRecipe[] }
-  | { status: 'timeout' | 'corrupt'; recipes: [] };
+  | { status: 'error'; recipes: StoredRecipe[]; cause?: HydrationCause }
+  | { status: 'timeout' | 'corrupt'; recipes: [] }
+  /**
+   * A NEWER hydration of the same store instance displaced this one —
+   * a typed NON-error outcome: the newer hydration owns the result.
+   * Providers ignore it entirely (never committed, never a notice).
+   */
+  | { status: 'superseded'; recipes: [] };
 
 /**
  * Migration binding for a create (Phase 4D.3, design §10 P1-03/P2-01):
