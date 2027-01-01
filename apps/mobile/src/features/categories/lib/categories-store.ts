@@ -50,6 +50,10 @@ export interface CachedCategory {
 export type CategoriesCacheRead =
   | { status: 'empty'; items: [] }
   | { status: 'ready'; items: CachedCategory[] }
+  /** The owner generation died while the read waited for the
+   * partition lock — zero claim, zero read performed (the recipe-store
+   * audit-round-4 discipline). */
+  | { status: 'stale-owner'; items: [] }
   | { status: 'corrupt' | 'timeout' | 'error'; items: [] };
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -101,8 +105,19 @@ export interface CategoriesCacheStore {
    * Reads + validates the owner's partition. NEVER throws — every
    * failure mode is a typed status (the read path must degrade, never
    * crash).
+   *
+   * HYDRATION-SERIALIZED (audit round 3): the read executes INSIDE the
+   * partition lock, so it can never bypass a pending write of the same
+   * partition — a rotation landing while a confirmed mutation's
+   * setItem is in flight used to read pre-write bytes, and every later
+   * write-through built on that stale base silently dropped the
+   * confirmed entries. Claiming happens in the same critical section
+   * (the documented hydrate pattern): one lock acquisition, zero
+   * reacquisition, existing lock order preserved. When `isLive` is
+   * given it is revalidated AT LOCK ACQUISITION — a generation that
+   * died while queued produces zero claim and zero read.
    */
-  load(ownerId: string): Promise<CategoriesCacheRead>;
+  load(ownerId: string, isLive?: () => boolean): Promise<CategoriesCacheRead>;
   /**
    * Atomically replaces the owner's cached catalog. The write executes
    * inside the partition lock ONLY while this generation still holds
@@ -146,27 +161,40 @@ export function createCategoriesCacheStore(
     holdsClaim(ownerId) {
       return holdsPartitionClaim(categoriesPartitionKey(ownerId), claimFor(ownerId));
     },
-    async load(ownerId) {
+    async load(ownerId, isLive) {
       const key = categoriesPartitionKey(ownerId);
-      // withTimeout resolves a sentinel on expiry (it never throws) —
-      // a hung read degrades to the typed 'timeout' status instead of
-      // freezing hydration; a THROWN read is the typed 'error'.
-      const TIMEOUT = Symbol('categories-cache-load-timeout');
-      let raw: string | null | typeof TIMEOUT;
-      try {
-        raw = await withTimeout<string | null | typeof TIMEOUT>(
-          storage.getItem(key),
-          LOAD_TIMEOUT_MS,
-          TIMEOUT,
-        );
-      } catch {
-        return { status: 'error', items: [] };
-      }
-      if (raw === TIMEOUT) return { status: 'timeout', items: [] };
-      if (raw == null) return { status: 'empty', items: [] };
-      const items = parsePayload(raw);
-      if (items == null) return { status: 'corrupt', items: [] };
-      return { status: 'ready', items };
+      return withPartitionLock(key, async (): Promise<CategoriesCacheRead> => {
+        // Owner revalidation AT LOCK ACQUISITION — the rotation can
+        // land while this generation WAITS for the lock behind a
+        // pending write; the entry-time check cannot cover that
+        // window. A dead owner produces zero claim and zero read.
+        if (isLive && !isLive()) return { status: 'stale-owner', items: [] };
+        // Hydrate claims the partition inside the lock (the documented
+        // pattern): a stale generation's in-flight write can only
+        // queue BEFORE this claim (and land, consistent — confirmed
+        // truth) or AFTER it (and be skipped in persist). One lock
+        // acquisition covers claim + read — no reacquisition.
+        claimPartition(key, claimFor(ownerId));
+        // withTimeout resolves a sentinel on expiry (it never throws) —
+        // a hung read degrades to the typed 'timeout' status instead of
+        // freezing hydration; a THROWN read is the typed 'error'.
+        const TIMEOUT = Symbol('categories-cache-load-timeout');
+        let raw: string | null | typeof TIMEOUT;
+        try {
+          raw = await withTimeout<string | null | typeof TIMEOUT>(
+            storage.getItem(key),
+            LOAD_TIMEOUT_MS,
+            TIMEOUT,
+          );
+        } catch {
+          return { status: 'error', items: [] };
+        }
+        if (raw === TIMEOUT) return { status: 'timeout', items: [] };
+        if (raw == null) return { status: 'empty', items: [] };
+        const items = parsePayload(raw);
+        if (items == null) return { status: 'corrupt', items: [] };
+        return { status: 'ready', items };
+      });
     },
     async persist(ownerId, items, isLive) {
       const key = categoriesPartitionKey(ownerId);

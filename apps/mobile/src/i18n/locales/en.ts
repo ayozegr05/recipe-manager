@@ -60,6 +60,46 @@ export const en = {
   'categories.unknown': 'Unknown category',
   'categories.customBadge': 'Custom',
 
+  // Phase 5.1c — custom-category management (create/rename/delete).
+  'categories.manage.createCta': 'New category',
+  'categories.manage.createTitle': 'New category',
+  'categories.manage.renameTitle': 'Rename category',
+  'categories.manage.nameLabel': 'Category name',
+  'categories.manage.namePlaceholder': 'e.g. Sunday roasts',
+  'categories.manage.create': 'Create category',
+  'categories.manage.save': 'Save',
+  'categories.manage.renameA11y': 'Rename %{name}',
+  'categories.manage.deleteA11y': 'Delete %{name}',
+  'categories.manage.limitReached':
+    'You have reached the limit of %{count} custom categories. Delete one to create another.',
+  'categories.manage.errorRequired': 'Enter a category name',
+  'categories.manage.errorTooLong': 'Use at most 40 characters',
+  'categories.manage.errorDuplicate': 'You already have a category with this name',
+  'categories.manage.errorLimit':
+    'Custom category limit reached — delete one before creating another',
+  'categories.manage.errorUncertain':
+    'We could not confirm the change — it may already be applied. Check your categories before trying again.',
+  'categories.manage.errorFailed': 'The change could not be completed — try again',
+  'categories.manage.errorNotFound': 'This category no longer exists',
+  'categories.manage.errorUpgrade': 'Update RecipMe on this device to manage categories',
+  'categories.manage.errorConcurrent':
+    'This category was being changed at the same time — try again',
+  'categories.manage.deleteTitle': 'Delete category',
+  'categories.manage.deleteBody': {
+    one: '%{count} recipe in “%{name}” will move to the category you choose. This cannot be undone.',
+    other:
+      '%{count} recipes in “%{name}” will move to the category you choose. This cannot be undone.',
+  },
+  'categories.manage.deleteEmptyBody':
+    '“%{name}” has no recipes on this device. You still need to choose a destination — any recipes that appear when syncing will move there. The category will be deleted permanently.',
+  'categories.manage.reassignLabel': 'Move recipes to',
+  'categories.manage.reassignPlaceholder': 'Choose a category',
+  'categories.manage.errorReassignRequired': 'Choose where the recipes will go',
+  'categories.manage.errorReassignInvalid': 'Choose a different destination category',
+  'categories.manage.errorTargetGone':
+    'The destination category no longer exists — choose another one',
+  'categories.manage.deleteConfirm': 'Delete permanently',
+
   'favorites.title': 'Favorites',
   'favorites.empty.title': 'No favorites yet',
   'favorites.empty.body': 'Tap the heart on any recipe to keep it here.',

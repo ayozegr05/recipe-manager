@@ -57,6 +57,46 @@ export const es: Messages = {
   'categories.unknown': 'Categoría desconocida',
   'categories.customBadge': 'Personalizada',
 
+  // Phase 5.1c — gestión de categorías personalizadas (crear/renombrar/eliminar).
+  'categories.manage.createCta': 'Nueva categoría',
+  'categories.manage.createTitle': 'Nueva categoría',
+  'categories.manage.renameTitle': 'Renombrar categoría',
+  'categories.manage.nameLabel': 'Nombre de la categoría',
+  'categories.manage.namePlaceholder': 'p. ej. Asados del domingo',
+  'categories.manage.create': 'Crear categoría',
+  'categories.manage.save': 'Guardar',
+  'categories.manage.renameA11y': 'Renombrar %{name}',
+  'categories.manage.deleteA11y': 'Eliminar %{name}',
+  'categories.manage.limitReached':
+    'Has alcanzado el límite de %{count} categorías personalizadas. Elimina una para crear otra.',
+  'categories.manage.errorRequired': 'Escribe un nombre para la categoría',
+  'categories.manage.errorTooLong': 'Usa 40 caracteres como máximo',
+  'categories.manage.errorDuplicate': 'Ya tienes una categoría con este nombre',
+  'categories.manage.errorLimit':
+    'Límite de categorías personalizadas alcanzado: elimina una antes de crear otra',
+  'categories.manage.errorUncertain':
+    'No pudimos confirmar el cambio — puede que ya se haya aplicado. Revisa tus categorías antes de reintentarlo.',
+  'categories.manage.errorFailed': 'No se pudo completar el cambio — inténtalo de nuevo',
+  'categories.manage.errorNotFound': 'Esta categoría ya no existe',
+  'categories.manage.errorUpgrade':
+    'Actualiza RecipMe en este dispositivo para gestionar categorías',
+  'categories.manage.errorConcurrent':
+    'Esta categoría se estaba modificando al mismo tiempo — inténtalo de nuevo',
+  'categories.manage.deleteTitle': 'Eliminar categoría',
+  'categories.manage.deleteBody': {
+    one: '%{count} receta de “%{name}” se moverá a la categoría que elijas. Esto no se puede deshacer.',
+    other:
+      '%{count} recetas de “%{name}” se moverán a la categoría que elijas. Esto no se puede deshacer.',
+  },
+  'categories.manage.deleteEmptyBody':
+    '“%{name}” no tiene recetas en este dispositivo. Aun así debes elegir un destino — las recetas que aparezcan al sincronizar se moverán ahí. La categoría se eliminará permanentemente.',
+  'categories.manage.reassignLabel': 'Mover las recetas a',
+  'categories.manage.reassignPlaceholder': 'Elige una categoría',
+  'categories.manage.errorReassignRequired': 'Elige a dónde irán las recetas',
+  'categories.manage.errorReassignInvalid': 'Elige una categoría de destino distinta',
+  'categories.manage.errorTargetGone': 'La categoría de destino ya no existe — elige otra',
+  'categories.manage.deleteConfirm': 'Eliminar permanentemente',
+
   'favorites.title': 'Favoritos',
   'favorites.empty.title': 'Sin favoritos todavía',
   'favorites.empty.body': 'Toca el corazón de una receta para guardarla aquí.',

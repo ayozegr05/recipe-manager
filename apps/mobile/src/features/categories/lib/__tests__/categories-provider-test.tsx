@@ -74,6 +74,17 @@ function mkApi(): ApiDouble {
         throw err;
       };
     },
+    // Write verbs exist on the read-path harness only to satisfy the
+    // widened 5.1c interface — the mutation suite owns their doubles.
+    create: async () => {
+      throw new Error('read-path harness does not serve mutations');
+    },
+    rename: async () => {
+      throw new Error('read-path harness does not serve mutations');
+    },
+    remove: async () => {
+      throw new Error('read-path harness does not serve mutations');
+    },
   };
   return double;
 }

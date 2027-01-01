@@ -270,8 +270,18 @@ describe('EN/ES parity — the neutral fallback exists in both locales', () => {
       .sort();
     expect(esKeys).toEqual(enKeys);
     for (const k of enKeys) {
-      expect((en as unknown as Record<string, string>)[k].trim().length).toBeGreaterThan(0);
-      expect((es as unknown as Record<string, string>)[k].trim().length).toBeGreaterThan(0);
+      // Values are either plain strings or i18n-js plural objects
+      // ({ one, other }) — the catalog's documented pattern.
+      for (const catalog of [en, es] as const) {
+        const v = (catalog as unknown as Record<string, unknown>)[k];
+        if (typeof v === 'string') {
+          expect(v.trim().length).toBeGreaterThan(0);
+        } else {
+          const plural = v as { one: string; other: string };
+          expect(plural.one.trim().length).toBeGreaterThan(0);
+          expect(plural.other.trim().length).toBeGreaterThan(0);
+        }
+      }
     }
   });
 
