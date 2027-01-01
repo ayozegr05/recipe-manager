@@ -35,6 +35,7 @@ import type { LocalRecipe, SyncedRecipe } from '../data/local-recipe';
 import {
   createRemoteRecipeStore,
   remoteCacheKey,
+  RemoteRecipeStoreError,
   type RemoteOwner,
 } from '../lib/remote-recipe-store';
 import type { RecipesApi } from '../lib/sync-client';
@@ -1349,5 +1350,121 @@ describe('EN/ES parity — every typed rejection copy exists in both locales, pa
     const keysOf = (mod: Record<string, unknown>) =>
       Object.keys(pick(mod, 'favorites.rejected.')).sort();
     expect(keysOf(en)).toEqual(keysOf(es));
+  });
+});
+
+describe('P2 — intent persist failure: honestly classified local-persistence rejection, zero traffic, zero silent loss', () => {
+  /**
+   * Audit P2 (PR#58): a raw storage-adapter exception escaping
+   * persistIntent() propagated untyped — the favorites surface only
+   * presented RemoteRecipeStoreError write-failed/not-hydrated, so the
+   * gesture was silently lost: no save, no notice. The correction types
+   * the failure 'persist-failed' at the store boundary and the surface
+   * maps it to the device-local copy (never connectivity).
+   */
+
+  /** Storage whose NEXT write after arming genuinely fails. */
+  function failingStorage(base: ReturnType<typeof memoryStorage>) {
+    const fail = { armed: false };
+    return {
+      fail,
+      storage: {
+        ...base,
+        setKeys: base.setKeys,
+        getKeys: base.getKeys,
+        map: base.map,
+        setItem: async (key: string, value: string) => {
+          if (fail.armed) throw new Error('ENOSPC: no space left on device');
+          return base.setItem(key, value);
+        },
+      } as typeof base,
+    };
+  }
+
+  it('setItem failing at the intent persist — typed persist-failed, zero PATCH, zero durable intent, record unchanged', async () => {
+    const backend = new FakeRecipesBackend();
+    const base = memoryStorage();
+    const { fail, storage } = failingStorage(base);
+    const gen = await seededStore(backend, storage);
+    const updatesBefore = backend.calls.update;
+    const bytesBefore = durableBytes(storage);
+
+    fail.armed = true;
+    let caught: unknown = null;
+    try {
+      await gen.store.save({ ...gen.synced, favorite: true });
+    } catch (e) {
+      caught = e;
+    }
+    fail.armed = false;
+
+    // Honestly classified — typed at the store boundary, never a raw
+    // adapter exception escaping untyped.
+    expect(caught).toBeInstanceOf(RemoteRecipeStoreError);
+    expect((caught as RemoteRecipeStoreError).reason).toBe('persist-failed');
+    // ZERO traffic — the abort happens BEFORE any dispatch.
+    expect(backend.calls.update).toBe(updatesBefore);
+    // ZERO durable intent — rollback is complete: the file bytes are
+    // exactly what they were before the gesture, so no heart may ever
+    // render pending for it.
+    expect(durableBytes(storage)).toBe(bytesBefore);
+    expect(gen.store.hasPendingWrite(gen.doc.id)).toBe(false);
+    // The record is unchanged — no phantom favorite.
+    const rec = gen.store.snapshotRecipes().find((r) => r.id === gen.doc.id) as SyncedRecipe;
+    expect(rec.favorite).toBe(false);
+    expect(rec.pendingSync).not.toBe(true);
+    // Positive control — healthy storage persists the intent and the
+    // PATCH dispatches normally.
+    const saved = (await gen.store.save({ ...gen.synced, favorite: true })) as SyncedRecipe;
+    expect(saved.favorite).toBe(true);
+    expect(backend.calls.update).toBe(updatesBefore + 1);
+  });
+
+  it('provider surface — the rejection is visible and names the device-local cause, never connectivity', async () => {
+    const backend = new FakeRecipesBackend();
+    const base = memoryStorage();
+    const { fail, storage } = failingStorage(base);
+    const gen = await seededStore(backend, storage);
+
+    // Real-store-backed seam — the gesture drives the genuine save path.
+    const seam = {
+      getRecipe: (id: string | undefined) =>
+        gen.store.snapshotRecipes().find((r) => r.id === id) as never,
+      saveLocalRecipe: (recipe: never) => gen.store.save(recipe) as never,
+      status: 'ready' as const,
+      hydrationCause: null,
+    };
+
+    function P2Probe() {
+      const { isFavorite, toggleFavorite, rejection } = useFavorites();
+      return (
+        <View>
+          <Text testID="fav">{String(isFavorite(gen.doc.id))}</Text>
+          <Text testID="rejection">{rejection ? rejection.kind : 'none'}</Text>
+          <Text testID="toggle" onPress={() => toggleFavorite(gen.doc.id)}>
+            toggle
+          </Text>
+        </View>
+      );
+    }
+    await render(
+      <FavoritesProvider recipes={seam as never}>
+        <P2Probe />
+      </FavoritesProvider>,
+    );
+    expect(screen.getByTestId('rejection').props.children).toBe('none');
+
+    fail.armed = true;
+    await fireEvent.press(screen.getByTestId('toggle'));
+    fail.armed = false;
+
+    // The visible notice names the device-local failure — the copy
+    // ('device-save-failed') never attributes it to connectivity.
+    await waitFor(() =>
+      expect(screen.getByTestId('rejection').props.children).toBe('device-save-failed'),
+    );
+    // Heart unchanged — zero phantom pending.
+    expect(screen.getByTestId('fav').props.children).toBe('false');
+    expect(backend.calls.update).toBe(0);
   });
 });

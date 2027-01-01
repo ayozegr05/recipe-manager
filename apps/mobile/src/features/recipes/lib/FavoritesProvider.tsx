@@ -185,10 +185,15 @@ export function FavoritesProvider({
         // own durable evidence and surfaces through the established
         // pending/conflict surface — never here.
         void seam.saveLocalRecipe({ ...recipe, favorite: !recipe.favorite }).catch((e: unknown) => {
-          if (
-            e instanceof RemoteRecipeStoreError &&
-            (e.reason === 'write-failed' || e.reason === 'not-hydrated')
-          ) {
+          if (!(e instanceof RemoteRecipeStoreError)) return;
+          if (e.reason === 'persist-failed') {
+            // The intent never became durable on THIS device — a local
+            // persistence failure, honestly typed at the store boundary
+            // (PR#58 P2): the copy never attributes it to connectivity.
+            setRejection({ recipeId: id, kind: 'device-save-failed' });
+            return;
+          }
+          if (e.reason === 'write-failed' || e.reason === 'not-hydrated') {
             setRejection({
               recipeId: id,
               kind: rejectionKindOf(seam.status, seam.hydrationCause),

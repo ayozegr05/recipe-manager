@@ -95,6 +95,7 @@ export class RemoteRecipeStoreError extends Error {
       | 'writes-blocked'
       | 'write-failed'
       | 'write-uncertain'
+      | 'persist-failed'
       | 'stale-owner'
       | 'conflict'
       | 'gone'
@@ -1223,7 +1224,21 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       written = await persist();
     } catch (e) {
       pendingIntents = pendingIntents.filter((p) => p !== entry);
-      throw e;
+      // Honestly typed at the store boundary (PR#58 audit P2): a raw
+      // storage-adapter exception escaping here means the intent never
+      // became durable and the dispatch never ran — a LOCAL device
+      // failure, never connectivity. Typed store errors (stale-owner,
+      // dangling photo references) keep their own cause; only the raw
+      // adapter failure is wrapped, so callers can surface the honest
+      // local-persistence rejection instead of losing the gesture
+      // silently. Rollback is already complete above: zero durable
+      // intent, zero traffic, zero pending state.
+      if (e instanceof RemoteRecipeStoreError) throw e;
+      throw new RemoteRecipeStoreError(
+        'persist-failed',
+        'the write intent could not be persisted on this device — nothing was dispatched',
+        [...cache],
+      );
     }
     if (!written) {
       // A newer generation claimed the partition — a skipped persist
