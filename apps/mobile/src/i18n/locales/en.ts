@@ -57,6 +57,8 @@ export const en = {
   'categories.tapas': 'Tapas & dips',
   'categories.soups-salads': 'Soups & salads',
   'categories.desserts': 'Desserts',
+  'categories.unknown': 'Unknown category',
+  'categories.customBadge': 'Custom',
 
   'favorites.title': 'Favorites',
   'favorites.empty.title': 'No favorites yet',

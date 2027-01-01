@@ -15,6 +15,8 @@
  *  - Error messages never contain response content.
  */
 
+import { CLIENT_VERSION_HEADER, RECIPME_CLIENT_VERSION } from './api-client-version';
+
 export const DEFAULT_DEADLINE_MS = 15_000;
 
 export class ApiError extends Error {
@@ -188,7 +190,14 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     });
     timedOut.catch(() => {}); // never an unhandled rejection when the request settles first
 
-    const headers: Record<string, string> = { Accept: 'application/json' };
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      // Client-train announcement (Phase 5.1b) — a truthful capability
+      // property of the binary, sent on every request; the server's
+      // writer gate reads it on category mutations and custom-category-
+      // assigning recipe writes and ignores it everywhere else.
+      [CLIENT_VERSION_HEADER]: RECIPME_CLIENT_VERSION,
+    };
     if (req.body !== undefined) headers['Content-Type'] = 'application/json';
     if (req.bearer) headers.Authorization = `Bearer ${req.bearer}`;
 

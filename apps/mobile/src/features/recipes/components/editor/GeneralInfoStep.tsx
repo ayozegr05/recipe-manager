@@ -10,6 +10,7 @@ import {
   type CategoryId,
   type SeedCategoryId,
 } from '../../data/demo-recipes';
+import { useCategories } from '@/features/categories/lib/CategoriesProvider';
 import { ServingSelector } from '../ServingSelector';
 import type { DraftErrors, RecipeDraft } from '../../lib/recipe-draft';
 import { clampServings, MIN_SERVINGS, MAX_SERVINGS } from '../../lib/quantity';
@@ -74,6 +75,27 @@ export function GeneralInfoStep({
   const categoryError = err('category');
   const difficultyError = err('difficulty');
 
+  // Dynamic catalog options (Phase 5.1b): seeds + the owner's customs
+  // in ONE list, customs visually distinguished by the accessory badge
+  // (never by color or label-text tricks); selection writes the
+  // stableId into the draft exactly as before.
+  const { customs, resolveCategory } = useCategories();
+  const categoryOptions = [
+    ...RECIPE_CATEGORIES.map((id: SeedCategoryId) => ({
+      value: id as string,
+      label: t(CATEGORY_LABEL_KEYS[id] as MessageKey),
+    })),
+    ...customs.map((custom) => ({
+      value: custom.stableId,
+      label: custom.name,
+      accessoryLabel: t('categories.customBadge'),
+    })),
+  ];
+  const categoryPickerValue =
+    draft.categoryId != null && resolveCategory(draft.categoryId).kind !== 'unknown'
+      ? draft.categoryId
+      : undefined;
+
   return (
     <View style={styles.stack} testID={testID}>
       {syncedStrip ?? (
@@ -120,11 +142,14 @@ export function GeneralInfoStep({
         label={t('recipeEditor.field.category')}
         required
         emphasizeLabel
-        value={draft.categoryId ?? undefined}
-        options={RECIPE_CATEGORIES.map((id: SeedCategoryId) => ({
-          value: id,
-          label: t(CATEGORY_LABEL_KEYS[id] as MessageKey),
-        }))}
+        // Invalid-on-edit doctrine (design §3.4): a draft carrying an
+        // id the catalog cannot resolve renders as UNSET — the
+        // placeholder shows and the required-validation fires on save,
+        // forcing an explicit choice rather than silently preserving
+        // a reference the user cannot see. The recipe itself is never
+        // blocked outside the editor.
+        value={categoryPickerValue}
+        options={categoryOptions}
         onChange={(categoryId) => onPatch({ categoryId: categoryId as CategoryId })}
         placeholder={t('recipeEditor.pickCategory')}
         error={categoryError}

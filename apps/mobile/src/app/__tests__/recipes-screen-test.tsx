@@ -83,11 +83,24 @@ describe('RecipesScreen (collection)', () => {
     expect(screen.getByText('Hummus')).toBeTruthy();
   });
 
-  it('ignores invalid category params instead of breaking', async () => {
+  it('malformed category params are rejected at the navigation boundary', async () => {
+    // Overlong garbage (>64 chars) violates the widened wire format —
+    // fail-closed means the param never becomes a filter.
+    mockRouteParams = { category: `x${'y'.repeat(64)}` };
+    await renderWithProviders(<RecipesScreen />);
+    expect(screen.getByText(`${DEMO_RECIPES.length} recipes`)).toBeTruthy();
+  });
+
+  it('well-formed unknown category params honestly filter (stale-catalog doctrine)', async () => {
+    // Phase 5.1b behavior change: a well-formed but unresolvable id IS
+    // applied — the catalog may be stale and recipes referencing the id
+    // must stay visible; ignoring the param would hide them. Zero
+    // matches is the honest outcome when nothing references the id, and
+    // the fallback chip keeps the active filter visibly labeled.
     mockRouteParams = { category: 'not-a-category' };
     await renderWithProviders(<RecipesScreen />);
-    // Full collection is shown; no filter is applied.
-    expect(screen.getByText(`${DEMO_RECIPES.length} recipes`)).toBeTruthy();
+    expect(screen.getByText('No matches')).toBeTruthy();
+    expect(screen.getByText('Unknown category')).toBeTruthy();
   });
 
   it('shows the no-results state for unmatched queries', async () => {
