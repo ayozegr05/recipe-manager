@@ -23,6 +23,7 @@ import {
   type CategoryMutationResult,
 } from '../categories-mutations';
 import { createCategoriesCacheStore } from '../categories-store';
+import { CategoryDeleteFlow } from '../../components/CategoryDeleteFlow';
 import { ApiError, ApiNetworkError, ApiTimeoutError } from '@/lib/api-client';
 import { MemStore, deferred } from '@/test-utils/mem-store';
 
@@ -875,5 +876,211 @@ describe('seed protection — the mutation lane never touches seeds locally', ()
     // The bundled seeds are immutable client-side by construction —
     // nothing in the customs lane could ever represent them.
     expect(probe.customs).toEqual([]);
+  });
+});
+
+describe('503 TRANSACTION_OUTCOME_UNCERTAIN — server-lost commit verdict is uncertain', () => {
+  it('classifyMutationError maps the 503 verdict to uncertain, never failed', () => {
+    expect(classifyMutationError(new ApiError(503, 'TRANSACTION_OUTCOME_UNCERTAIN'))).toBe(
+      'uncertain',
+    );
+    // Adjacent 503s without the verdict code stay generic failures —
+    // only the server's OWN uncertainty verdict earns the honest kind.
+    expect(classifyMutationError(new ApiError(503, 'SERVICE_UNAVAILABLE'))).toBe('failed');
+  });
+
+  it.each([
+    ['create', 'createHandler', () => probeCtx.createCategory('Incerta')] as const,
+    ['rename', 'renameHandler', () => probeCtx.renameCategory('srv-previa', 'Incerta')] as const,
+    ['delete', 'removeHandler', () => probeCtx.deleteCategory('srv-previa', 'mains')] as const,
+  ])(
+    '%s with a lost server verdict → typed uncertain, zero write-through, NO false success',
+    async (_verb, handlerKey, fire) => {
+      const mem = new MemStore(new Map());
+      const api = mkApi();
+      const box = { userId: OWNER_A as string | null };
+      await bootstrapped(api, mem, box, [customItem('srv-previa', 'Previa')]);
+      const bytesBefore = mem.map.get(partitionKey(OWNER_A));
+      api[handlerKey] = async () => {
+        throw new ApiError(503, 'TRANSACTION_OUTCOME_UNCERTAIN');
+      };
+      let result: CategoryMutationResult | undefined;
+      await act(async () => {
+        result = await fire();
+      });
+      // NEVER a false success: the user is told the truth — the outcome
+      // is unknown, the catalog may or may not carry the change.
+      expect(result).toEqual({ kind: 'error', error: 'uncertain' });
+      // Zero local fabrication: neither memory nor durable state move
+      // an inch on an unconfirmed verdict — the next refresh pulls
+      // whichever truth the server actually committed.
+      expect(probe.customs.map((c) => c.name)).toEqual(['Previa']);
+      expect(mem.map.get(partitionKey(OWNER_A))).toBe(bytesBefore);
+    },
+  );
+});
+
+describe('empty-category deletion — the server contract requires a destination always', () => {
+  it('create empty → delete with a valid seed destination round-trips successfully', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null };
+    await bootstrapped(api, mem, box);
+
+    let created: CategoryMutationResult | undefined;
+    await act(async () => {
+      created = await probeCtx.createCategory('Vacía');
+    });
+    expect(created).toEqual({ kind: 'success' });
+    await waitFor(() => expect(probe.customs.map((c) => c.name)).toEqual(['Vacía']));
+
+    // The contract: reassignTo is mandatory EVEN with zero recipes —
+    // the flow always carries a destination (the local empty tally can
+    // never prove the server empty under sync lag).
+    let capturedReassignTo: string | undefined;
+    api.removeHandler = async (stableId, reassignTo) => {
+      capturedReassignTo = reassignTo;
+      const idx = api.serverItems.findIndex((c) => c.stableId === stableId);
+      api.serverItems.splice(idx, 1);
+      return { reassigned: 0 };
+    };
+    let deleted: CategoryMutationResult | undefined;
+    await act(async () => {
+      deleted = await probeCtx.deleteCategory('srv-vacía', 'mains');
+    });
+    expect(deleted).toEqual({ kind: 'success' });
+    expect(capturedReassignTo).toBe('mains');
+    await waitFor(() => expect(probe.customs).toEqual([]));
+    // Durable truth converged: the victim is gone from the partition too.
+    await flush();
+    expect(mem.map.get(partitionKey(OWNER_A)) ?? '').not.toContain('Vacía');
+  });
+
+  it('control — delete with associated recipes (server reassigned count) also succeeds', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null };
+    await bootstrapped(api, mem, box, [customItem('srv-conrecetas', 'ConRecetas')]);
+    api.removeHandler = async (stableId) => {
+      const idx = api.serverItems.findIndex((c) => c.stableId === stableId);
+      api.serverItems.splice(idx, 1);
+      return { reassigned: 3 };
+    };
+    let result: CategoryMutationResult | undefined;
+    await act(async () => {
+      result = await probeCtx.deleteCategory('srv-conrecetas', 'mains');
+    });
+    expect(result).toEqual({ kind: 'success' });
+    await waitFor(() => expect(probe.customs).toEqual([]));
+  });
+});
+
+describe('empty-category deletion — the picker never hides (P1 UI pin)', () => {
+  it('usageCount=0 still renders the reassignment select — the user is never blocked', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null };
+    activeHarness = ++harnessSeq;
+    const victim = {
+      stableId: 'srv-vacia',
+      ownerId: OWNER_A,
+      name: 'Vacía',
+      createdAt: TS,
+      updatedAt: TS,
+    };
+    const utils = await tree(
+      <>
+        <Harness hid={activeHarness} />
+        <CategoryDeleteFlow visible category={victim} usageCount={0} onClose={() => {}} />
+      </>,
+      mkAuth(box),
+      api,
+      mem,
+    );
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    // The exact P1 defect: with zero local recipes the picker used to
+    // be hidden while confirm() still demanded a target — a dead-end
+    // sheet. The select MUST render regardless of the count, because
+    // the server contract requires the destination unconditionally.
+    expect(utils.getByTestId('category-reassign-select-field')).toBeTruthy();
+    // And the honest empty-state copy explains WHY the destination is
+    // still required — never a silent contradiction.
+    expect(utils.getByText(/no recipes on this device.*choose a destination/s)).toBeTruthy();
+  });
+});
+
+describe('stale response vs live refresh — a dead generation never invalidates the living', () => {
+  it('A response resolving after rotation neither writes nor kills B in-flight refresh', async () => {
+    const mem = new MemStore(new Map());
+    const api = mkApi();
+    const box = { userId: OWNER_A as string | null, gen: 1 };
+    const seam = mkAuth(box);
+    const utils = await bootstrapped(api, mem, box, [], undefined, seam);
+
+    // A fires a create whose response is RETAINED.
+    const createGate = deferred<{ category: ReturnType<typeof customItem> }>();
+    api.createHandler = () => createGate.promise;
+    let zombie: Promise<CategoryMutationResult> | undefined;
+    await act(async () => {
+      zombie = probeCtx.createCategory('TardíaDeA');
+    });
+    expect(api.calls.create).toBe(1);
+
+    // Rotate to B through the same provider instance; B's hydration
+    // fires its refresh — parked behind the list gate, IN FLIGHT.
+    box.userId = OWNER_B;
+    box.gen = 2;
+    api.serverItems = [customItem('srv-de-b', 'DeB', OWNER_B)];
+    const listGate = deferred<{ items: unknown[] }>();
+    api.listHandler = () => listGate.promise;
+    const ui = () => (
+      <ThemeProvider>
+        <I18nProvider>
+          <CategoriesProvider
+            auth={seam}
+            api={api}
+            cacheStoreFactory={() => createCategoriesCacheStore({ storage: mem })}
+          >
+            <Harness hid={activeHarness} />
+          </CategoriesProvider>
+        </I18nProvider>
+      </ThemeProvider>
+    );
+    await act(async () => {
+      utils.rerender(ui());
+    });
+    await waitFor(() => expect(probe.status).toBe('ready'));
+    await waitFor(() => expect(api.calls.list).toBeGreaterThan(0));
+    await flush();
+
+    // NOW A's retained response resolves. The dead generation must not
+    // even invalidate B's in-flight refresh: the generation increment
+    // itself is state attributable to the caller — the owner check
+    // after the await precedes it.
+    let zombieResult: CategoryMutationResult | undefined;
+    await act(async () => {
+      createGate.resolve({ category: customItem('srv-tardia-a', 'TardíaDeA') });
+      zombieResult = await zombie;
+    });
+    expect(zombieResult).toEqual({ kind: 'stale' });
+
+    // B's refresh completes NORMALLY: if the zombie had incremented the
+    // refresh generation, B's oracle would be dead — zero commit, zero
+    // persist. The persist landing in B's partition is the
+    // discriminating evidence.
+    const setsBBefore = mem.ops.filter((o) => o === `set:${partitionKey(OWNER_B)}`).length;
+    await act(async () => {
+      listGate.resolve({ items: [...api.serverItems, seedItem('mains')] });
+    });
+    await waitFor(() =>
+      expect(mem.ops.filter((o) => o === `set:${partitionKey(OWNER_B)}`).length).toBeGreaterThan(
+        setsBBefore,
+      ),
+    );
+    await flush();
+    expect(probe.customs.map((c) => c.name)).toEqual(['DeB']);
+    // And the zombie wrote nothing anywhere.
+    expect(mem.map.get(partitionKey(OWNER_A)) ?? '').not.toContain('TardíaDeA');
+    expect(mem.map.get(partitionKey(OWNER_B)) ?? '').not.toContain('TardíaDeA');
   });
 });

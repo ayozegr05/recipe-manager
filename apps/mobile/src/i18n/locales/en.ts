@@ -78,7 +78,7 @@ export const en = {
   'categories.manage.errorLimit':
     'Custom category limit reached — delete one before creating another',
   'categories.manage.errorUncertain':
-    'No connection — category changes need internet. If the change was already sent, check whether it appears when you are back online.',
+    'We could not confirm the change — it may already be applied. Check your categories before trying again.',
   'categories.manage.errorFailed': 'The change could not be completed — try again',
   'categories.manage.errorNotFound': 'This category no longer exists',
   'categories.manage.errorUpgrade': 'Update RecipMe on this device to manage categories',
@@ -90,7 +90,8 @@ export const en = {
     other:
       '%{count} recipes in “%{name}” will move to the category you choose. This cannot be undone.',
   },
-  'categories.manage.deleteEmptyBody': '“%{name}” has no recipes. It will be deleted permanently.',
+  'categories.manage.deleteEmptyBody':
+    '“%{name}” has no recipes on this device. You still need to choose a destination — any recipes that appear when syncing will move there. The category will be deleted permanently.',
   'categories.manage.reassignLabel': 'Move recipes to',
   'categories.manage.reassignPlaceholder': 'Choose a category',
   'categories.manage.errorReassignRequired': 'Choose where the recipes will go',

@@ -18,6 +18,12 @@ import type { MessageKey } from '@/i18n/locales/en';
  * own tally — the collection is a full local copy by architecture, so
  * the number is the truth as this device knows it.
  *
+ * The destination picker renders ALWAYS — even when the local tally is
+ * zero. The server contract requires `reassignTo` unconditionally, and
+ * the local zero can never PROVE the server empty (sync lag): recipes
+ * this device has not pulled yet may still reference the victim. The
+ * empty-state copy says exactly that instead of hiding the choice.
+ *
  * Success commits through the provider's write-through AND triggers
  * the recipes lane refresh — the reassignment fan-out propagates to
  * counts/chips/detail through the approved sync mechanism, never
@@ -145,27 +151,21 @@ export function CategoryDeleteFlow({
           <AppText variant="body" color="textSecondary">
             {body}
           </AppText>
-          {usageCount > 0 ? (
-            <Select
-              label={t('categories.manage.reassignLabel')}
-              placeholder={t('categories.manage.reassignPlaceholder')}
-              value={target}
-              options={options}
-              onChange={(v) => {
-                setTarget(v);
-                if (error) setError(null);
-              }}
-              error={error ?? undefined}
-              required
-              emphasizeLabel
-              disabled={categoryMutationBusy}
-              testID="category-reassign-select"
-            />
-          ) : error ? (
-            <AppText variant="body" color="error" accessibilityLiveRegion="polite">
-              {error}
-            </AppText>
-          ) : null}
+          <Select
+            label={t('categories.manage.reassignLabel')}
+            placeholder={t('categories.manage.reassignPlaceholder')}
+            value={target}
+            options={options}
+            onChange={(v) => {
+              setTarget(v);
+              if (error) setError(null);
+            }}
+            error={error ?? undefined}
+            required
+            emphasizeLabel
+            disabled={categoryMutationBusy}
+            testID="category-reassign-select"
+          />
           <View style={styles.actions}>
             <Button
               title={t('common.cancel')}

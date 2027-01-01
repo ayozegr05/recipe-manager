@@ -74,6 +74,12 @@ export function classifyMutationError(err: unknown): CategoryMutationErrorKind {
     if (err.status === 409 && err.code === 'CATEGORY_REASSIGN_TARGET_GONE') return 'target-gone';
     if (err.status === 409 && err.code === 'CATEGORY_CONCURRENT_MODIFICATION') return 'concurrent';
     if (err.status === 400 && err.code === 'CATEGORY_REASSIGN_INVALID') return 'reassign-invalid';
+    // 503 TRANSACTION_OUTCOME_UNCERTAIN — the server's own commit
+    // verdict was lost (the transaction runner could not prove either
+    // outcome). Definitively uncertain BY THE SERVER'S OWN ACCOUNT:
+    // the change may be fully applied, partially visible only after
+    // refresh, or absent — copy must never claim success or failure.
+    if (err.status === 503 && err.code === 'TRANSACTION_OUTCOME_UNCERTAIN') return 'uncertain';
     if (err.status === 404) return 'not-found';
     if (err.status === 422 && err.code === 'UPGRADE_REQUIRED') return 'upgrade-required';
     if (err.status === 422 && err.code === 'CATEGORY_VALIDATION_FAILED') return 'validation';

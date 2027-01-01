@@ -75,7 +75,7 @@ export const es: Messages = {
   'categories.manage.errorLimit':
     'Límite de categorías personalizadas alcanzado: elimina una antes de crear otra',
   'categories.manage.errorUncertain':
-    'Sin conexión: los cambios de categorías necesitan internet. Si el cambio ya se envió, comprueba si aparece cuando vuelvas a estar en línea.',
+    'No pudimos confirmar el cambio — puede que ya se haya aplicado. Revisa tus categorías antes de reintentarlo.',
   'categories.manage.errorFailed': 'No se pudo completar el cambio — inténtalo de nuevo',
   'categories.manage.errorNotFound': 'Esta categoría ya no existe',
   'categories.manage.errorUpgrade':
@@ -88,7 +88,8 @@ export const es: Messages = {
     other:
       '%{count} recetas de “%{name}” se moverán a la categoría que elijas. Esto no se puede deshacer.',
   },
-  'categories.manage.deleteEmptyBody': '“%{name}” no tiene recetas. Se eliminará permanentemente.',
+  'categories.manage.deleteEmptyBody':
+    '“%{name}” no tiene recetas en este dispositivo. Aun así debes elegir un destino — las recetas que aparezcan al sincronizar se moverán ahí. La categoría se eliminará permanentemente.',
   'categories.manage.reassignLabel': 'Mover las recetas a',
   'categories.manage.reassignPlaceholder': 'Elige una categoría',
   'categories.manage.errorReassignRequired': 'Elige a dónde irán las recetas',

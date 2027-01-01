@@ -297,6 +297,13 @@ export function CategoriesProvider({
       setMutationBusyKey(key);
       try {
         const delta = await auth.authedRequest(execute);
+        // Owner revalidation IMMEDIATELY after the await and BEFORE
+        // the generation claim: the increment itself is state
+        // attributable to the caller — it invalidates every in-flight
+        // refresh oracle, including the LIVE generation's. A stale
+        // response of a dead generation must never even invalidate
+        // the new owner's refresh, let alone write anything.
+        if (!isOwnerLive(key)) return { kind: 'stale' };
         // The write-through generation claim happens ONLY at commit
         // time — while the request is in flight, refreshes stay free
         // to run; the delta applies onto whatever they committed.
