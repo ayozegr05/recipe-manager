@@ -5,10 +5,11 @@ import {
   restoreRecipeRequestSchema,
   updateRecipeRequestSchema,
   recipeIdSchema,
-  RECIPE_CATEGORY_IDS,
+  SEED_CATEGORY_IDS,
 } from '@recipe-manager/shared';
 import type { ZodType } from 'zod';
 import { AppError, RequestExpiredError } from '../../core/errors';
+import { requireClientVersionForCustomCategory } from '../../core/middleware/clientVersion';
 import { noStore } from '../../core/middleware/noStore';
 import { requireAuth } from '../../core/middleware/requireAuth';
 import {
@@ -122,7 +123,10 @@ export function createRecipesRouter(
     const category =
       categoryRaw === undefined
         ? undefined
-        : (RECIPE_CATEGORY_IDS as readonly string[]).includes(String(categoryRaw))
+        : // Widened in Phase 5.1a — customs are valid filter values; the
+          // query is a read-only equality match, so format validation
+          // suffices (a nonexistent id simply matches nothing).
+          String(categoryRaw).trim().length >= 1 && String(categoryRaw).length <= 64
           ? String(categoryRaw)
           : (() => {
               throw new AppError(422, 'RECIPE_VALIDATION_FAILED', 'Invalid category filter');
@@ -140,17 +144,23 @@ export function createRecipesRouter(
     res.json(page);
   });
 
-  router.post('/', writeLimiter, validateRecipe(createRecipeRequestSchema), async (req, res) => {
-    // Liveness gate BEFORE the mutation — a dead request must not dispatch a write (3E hygiene).
-    if (!alive(req, res)) throw new RequestExpiredError();
-    const { recipe, replayed } = await createRecipe(req.auth!.userId, req.body);
-    if (!alive(req, res)) throw new RequestExpiredError();
-    if (replayed) {
-      res.status(200).json({ recipe: toPublicRecipe(recipe), meta: { replayed: true } });
-    } else {
-      res.status(201).json({ recipe: toPublicRecipe(recipe) });
-    }
-  });
+  router.post(
+    '/',
+    writeLimiter,
+    validateRecipe(createRecipeRequestSchema),
+    requireClientVersionForCustomCategory(SEED_CATEGORY_IDS),
+    async (req, res) => {
+      // Liveness gate BEFORE the mutation — a dead request must not dispatch a write (3E hygiene).
+      if (!alive(req, res)) throw new RequestExpiredError();
+      const { recipe, replayed } = await createRecipe(req.auth!.userId, req.body);
+      if (!alive(req, res)) throw new RequestExpiredError();
+      if (replayed) {
+        res.status(200).json({ recipe: toPublicRecipe(recipe), meta: { replayed: true } });
+      } else {
+        res.status(201).json({ recipe: toPublicRecipe(recipe) });
+      }
+    },
+  );
 
   router.get('/:id', async (req, res) => {
     const id = paramId(req);
@@ -163,6 +173,7 @@ export function createRecipesRouter(
     '/:id',
     writeLimiter,
     validateRecipe(updateRecipeRequestSchema),
+    requireClientVersionForCustomCategory(SEED_CATEGORY_IDS),
     async (req, res) => {
       const id = paramId(req);
       if (!alive(req, res)) throw new RequestExpiredError();

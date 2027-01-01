@@ -12,6 +12,7 @@ import { logger, serializeRequest } from './core/logger';
 import { toLogSafeError } from './core/logsafe';
 import { createAuthRouter } from './modules/auth/auth.routes';
 import { healthRouter } from './modules/health/health.routes';
+import { createCategoriesRouter } from './modules/categories/categories.routes';
 import { createRecipesRouter } from './modules/recipes/recipes.routes';
 import { getLocalPhotoProvider } from './modules/photos/photo-provider';
 import { localUploadReceiver } from './modules/photos/photos.routes';
@@ -130,6 +131,9 @@ export function createApp(options: AppOptions = {}): Express {
   apiV1.use('/auth', createAuthRouter(authLimiter, refreshLimiter, sessionsLimiter));
   apiV1.use('/users', usersRouter);
   apiV1.use('/recipes', createRecipesRouter(recipesWriteLimiter));
+  // Phase 5.1a — same per-user write limiter as the recipes lane
+  // (design §3.2: rate limits inherit the existing recipe-lane limits).
+  apiV1.use('/categories', createCategoriesRouter(recipesWriteLimiter));
   apiV1.use('/health', healthRouter);
   app.use('/api/v1', apiV1);
 

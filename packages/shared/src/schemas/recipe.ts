@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import {
   measurementUnitSchema,
-  recipeCategorySchema,
   recipeDifficultySchema,
   recipePhotoProviderSchema,
   recipeSourceTypeSchema,
@@ -123,7 +122,10 @@ const mutableFields = {
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.string().trim().max(2000).optional(),
   ),
-  categoryId: recipeCategorySchema,
+  // Widened in Phase 5.1a from the seed enum to a reference-validated
+  // string — seeds or owner-custom stableIds; semantic validity is
+  // enforced server-side inside the commit transaction (design §3.1).
+  categoryId: z.string().trim().min(1).max(64),
   prepMinutes: z.number().int().min(1).max(MAX_MINUTES),
   cookMinutes: z.number().int().min(1).max(MAX_MINUTES).optional(),
   minutes: z.number().int().min(1).max(MAX_TOTAL_MINUTES),
@@ -207,7 +209,8 @@ export const recipeSchema = z.object({
   clientId: z.string().min(1),
   title: z.string(),
   description: z.string().optional(),
-  categoryId: recipeCategorySchema,
+  // Widened in Phase 5.1a — may carry a custom stableId (see above).
+  categoryId: z.string().min(1).max(64),
   prepMinutes: z.number().int(),
   cookMinutes: z.number().int().optional(),
   minutes: z.number().int(),

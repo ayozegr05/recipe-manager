@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { connectDatabase, disconnectDatabase } from '../../src/core/db';
+import { ensureSeedCategories } from '../../src/modules/categories/seed';
 
 /**
  * Isolated MongoDB for integration tests — a disposable in-memory
@@ -21,6 +22,7 @@ export async function startTestDb(): Promise<string> {
   });
   const uri = replSet.getUri('recipme-test');
   await connectDatabase(uri);
+  await ensureSeedCategories();
   return uri;
 }
 
@@ -35,4 +37,8 @@ export async function stopTestDb(): Promise<void> {
 export async function clearTestDb(): Promise<void> {
   const collections = await mongoose.connection.db?.collections();
   await Promise.all((collections ?? []).map((c) => c.deleteMany({})));
+  // Phase 5.1a: seed categories are reference data every recipe write
+  // validates against — wiping the db must restore them, exactly like
+  // the production bootstrap does after connecting.
+  await ensureSeedCategories();
 }

@@ -20,6 +20,9 @@ function makeDeps(overrides: Partial<Parameters<typeof bootstrap>[0]> = {}) {
     createIndexes: async () => {
       calls.push('indexes');
     },
+    seedCategories: async () => {
+      calls.push('seed');
+    },
     listen: () => {
       calls.push('listen');
       return fakeServer;
@@ -36,13 +39,14 @@ describe('bootstrap ordering', () => {
   it('listens only after successful connect + index creation', async () => {
     const { deps, calls } = makeDeps();
     const server = await bootstrap(deps);
-    expect(calls).toEqual(['connect', 'indexes', 'listen', 'shutdown']);
+    expect(calls).toEqual(['connect', 'indexes', 'seed', 'listen', 'shutdown']);
     expect(server).toBe(fakeServer);
   });
 
   it.each([
     ['connect', async () => Promise.reject(new Error('ECONNREFUSED'))],
     ['createIndexes', async () => Promise.reject(new Error('index build failed'))],
+    ['seedCategories', async () => Promise.reject(new Error('seed upsert failed'))],
   ] as const)('never listens when %s fails', async (stage, fail) => {
     const { deps, calls } = makeDeps({ [stage]: fail });
     await expect(bootstrap(deps)).rejects.toThrow();

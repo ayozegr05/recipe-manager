@@ -44,6 +44,11 @@ export function filterRecipes(
 export function countByCategory(recipes: readonly Recipe[]): Record<CategoryId, number> {
   const counts = {} as Record<CategoryId, number>;
   for (const id of RECIPE_CATEGORIES) counts[id] = 0;
-  for (const recipe of recipes) counts[recipe.categoryId] += 1;
+  for (const recipe of recipes) {
+    // Widened in 5.1a: custom ids simply accumulate under their own
+    // key — the categories screen reads only the seed rows (dynamic
+    // rows are 5.1b), so nothing renders them yet.
+    counts[recipe.categoryId] = (counts[recipe.categoryId] ?? 0) + 1;
+  }
   return counts;
 }

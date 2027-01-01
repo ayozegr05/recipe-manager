@@ -2,7 +2,7 @@ import { StyleSheet, View, type ImageSourcePropType } from 'react-native';
 import { useI18n } from '@/i18n';
 import { Badge, AppText } from '@/design-system/components';
 import { radii, spacing } from '@/design-system/tokens';
-import { CATEGORY_LABEL_KEYS } from '../data/demo-recipes';
+import { seedCategoryLabelKey } from '../data/demo-recipes';
 import { recipePhotoSources, type Recipe } from '../data/local-recipe';
 import { RecipeMetadata } from './RecipeMetadata';
 import { ServingSelector } from './ServingSelector';
@@ -40,6 +40,7 @@ export function RecipeDetailView({
   const { t } = useI18n();
   const session = useCookingSession(sessionKey ?? recipe.id, recipe.servings);
   const sources = photoSources ?? recipePhotoSources(recipe);
+  const categoryLabelKey = seedCategoryLabelKey(recipe.categoryId);
 
   return (
     <>
@@ -55,10 +56,11 @@ export function RecipeDetailView({
       <View style={styles.body}>
         {/* Hidden while the draft has no category yet (preview) — an
             empty category has no honest label, same rule as the
-            conditional description below. */}
-        {CATEGORY_LABEL_KEYS[recipe.categoryId] != null ? (
-          <Badge label={t(CATEGORY_LABEL_KEYS[recipe.categoryId])} variant="accent" />
-        ) : null}
+            conditional description below. Seed-only lookup in the 5.1a
+            type-compat shape: customs render no badge until 5.1b ships
+            the dynamic catalog (the same fallthrough this JSX already
+            had, now type-honest). */}
+        {categoryLabelKey != null ? <Badge label={t(categoryLabelKey)} variant="accent" /> : null}
         <AppText variant="display" testID="detail-title" accessibilityRole="header">
           {recipe.title}
         </AppText>

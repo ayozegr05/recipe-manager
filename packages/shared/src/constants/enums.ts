@@ -22,9 +22,15 @@ export const SOCIAL_PLATFORMS = ['instagram', 'tiktok', 'facebook', 'text'] as c
 export const socialPlatformSchema = z.enum(SOCIAL_PLATFORMS);
 export type SocialPlatform = z.infer<typeof socialPlatformSchema>;
 
-/** Stable recipe category ids — never index by translated label. */
-export const RECIPE_CATEGORY_IDS = ['mains', 'tapas', 'soups-salads', 'desserts'] as const;
-export const recipeCategorySchema = z.enum(RECIPE_CATEGORY_IDS);
+/**
+ * Stable ids of the four global seed categories — never index by
+ * translated label. Recipes reference these verbatim; the values are
+ * immutable forever because they are wire data at rest (Phase 5.1a).
+ */
+export const SEED_CATEGORY_IDS = ['mains', 'tapas', 'soups-salads', 'desserts'] as const;
+/** Backwards-compatible alias — prefer SEED_CATEGORY_IDS in new code. */
+export const RECIPE_CATEGORY_IDS = SEED_CATEGORY_IDS;
+export const recipeCategorySchema = z.enum(SEED_CATEGORY_IDS);
 export type RecipeCategoryId = z.infer<typeof recipeCategorySchema>;
 
 /** Provenance of a stored recipe — 'migrated' marks opted-in local copies. */

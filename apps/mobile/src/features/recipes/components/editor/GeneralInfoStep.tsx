@@ -4,7 +4,12 @@ import { RECIPE_DIFFICULTIES, type RecipeDifficulty } from '@recipe-manager/shar
 import { useI18n } from '@/i18n';
 import { spacing } from '@/design-system/tokens';
 import { AppText, Chip, FieldLabel, Select, TextInput } from '@/design-system/components';
-import { CATEGORY_LABEL_KEYS, RECIPE_CATEGORIES, type CategoryId } from '../../data/demo-recipes';
+import {
+  CATEGORY_LABEL_KEYS,
+  RECIPE_CATEGORIES,
+  type CategoryId,
+  type SeedCategoryId,
+} from '../../data/demo-recipes';
 import { ServingSelector } from '../ServingSelector';
 import type { DraftErrors, RecipeDraft } from '../../lib/recipe-draft';
 import { clampServings, MIN_SERVINGS, MAX_SERVINGS } from '../../lib/quantity';
@@ -116,7 +121,7 @@ export function GeneralInfoStep({
         required
         emphasizeLabel
         value={draft.categoryId ?? undefined}
-        options={RECIPE_CATEGORIES.map((id: CategoryId) => ({
+        options={RECIPE_CATEGORIES.map((id: SeedCategoryId) => ({
           value: id,
           label: t(CATEGORY_LABEL_KEYS[id] as MessageKey),
         }))}

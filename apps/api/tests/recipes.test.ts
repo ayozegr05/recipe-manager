@@ -163,7 +163,6 @@ describe('E4A.3 request validation → 422', () => {
         ],
       },
     ],
-    ['bad category', { categoryId: 'drinks' }],
     ['empty steps', { steps: [] }],
   ])('%s → 422 RECIPE_VALIDATION_FAILED', async (_label, overrides) => {
     const { auth } = await makeUser();
@@ -173,6 +172,32 @@ describe('E4A.3 request validation → 422', () => {
       .send(payload(overrides));
     expect(res.status).toBe(422);
     expect(res.body.error.code).toBe('RECIPE_VALIDATION_FAILED');
+    expect(await Recipe.countDocuments()).toBe(0);
+  });
+
+  // Phase 5.1a — a non-seed categoryId is a valid-FORMAT custom
+  // reference; the client-version gate fires first without the header,
+  // reference validation second with it (design §3.3a/§3.1).
+  it('non-seed category without client-version header → 422 UPGRADE_REQUIRED', async () => {
+    const { auth } = await makeUser();
+    const res = await request(testApp())
+      .post('/api/v1/recipes')
+      .set('Authorization', auth)
+      .send(payload({ categoryId: 'drinks' }));
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe('UPGRADE_REQUIRED');
+    expect(await Recipe.countDocuments()).toBe(0);
+  });
+
+  it('nonexistent custom category with version header → 422 RECIPE_CATEGORY_UNKNOWN', async () => {
+    const { auth } = await makeUser();
+    const res = await request(testApp())
+      .post('/api/v1/recipes')
+      .set('Authorization', auth)
+      .set('X-RecipMe-Client', 'recipme/5.1.0')
+      .send(payload({ categoryId: 'drinks' }));
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe('RECIPE_CATEGORY_UNKNOWN');
     expect(await Recipe.countDocuments()).toBe(0);
   });
 });
