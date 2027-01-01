@@ -1395,8 +1395,16 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     }
   };
 
-  const loadCache = async (): Promise<RemoteCacheFile | null | 'corrupt' | 'timeout' | 'error'> =>
+  const loadCache = async (): Promise<
+    RemoteCacheFile | null | 'corrupt' | 'timeout' | 'error' | 'stale-owner'
+  > =>
     withPartitionLock(key, async () => {
+      // Owner revalidation AT LOCK ACQUISITION (audit round 4): the
+      // rotation can land while this generation WAITS for the lock —
+      // the entry-time check cannot cover that window. A dead owner
+      // must produce zero claims, zero reads, zero writes: the claim
+      // is conditional, and the storage read behind it never runs.
+      if (!isOwner()) return 'stale-owner';
       // Hydrate claims the partition inside the lock: a stale
       // generation's in-flight write can only queue BEFORE this claim
       // (and land, consistent) or AFTER it (and be skipped in persist).
@@ -2872,9 +2880,20 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
   };
 
   const hydrateImpl = async (): Promise<HydrationResult> => {
+    // Owner truth BEFORE anything (audit round 4): loadCache claims
+    // the partition unconditionally once inside the lock, so entering
+    // the read path at all would steal the partition from the live
+    // generation. A dead generation's hydrate is fully inert — zero
+    // claims, zero reads, zero writes, zero traffic.
+    if (!isOwner()) return { status: 'error', recipes: [] };
     const pull = ++pullSeq;
     const live = () => pull === pullSeq && isOwner();
     const file = await loadCache();
+    if (file === 'stale-owner') {
+      // Rotation landed while waiting for the lock — nothing was
+      // claimed or read; mutating dead-generation state is pointless.
+      return { status: 'error', recipes: [] };
+    }
     if (file === 'corrupt' || file === 'timeout' || file === 'error') {
       hydrated = true;
       writeAllowed = false;
@@ -2992,6 +3011,12 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
    * awaiting it from INSIDE the queue would self-deadlock.
    */
   const refreshImpl = async (): Promise<HydrationResult> => {
+    // Owner truth BEFORE ANY fallback (audit round 4): both fallbacks
+    // below enter hydrateImpl, whose read path has partition-claiming
+    // side effects — the generation check precedes even them. (The
+    // boot path self-guards identically; this is the required
+    // defense-in-depth ordering, not redundancy.)
+    if (!isOwner()) return { status: 'error', recipes: [] };
     // Cold store — the boot path applies; concurrent hydrates compose
     // safely by the pullSeq supersede discipline (3E generalized).
     if (!hydrated) return hydrateImpl();
@@ -3006,9 +3031,6 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     // writeAllowed was never granted ⟹ zero live ops can exist, so the
     // boot path's rebuild semantics are safe here.)
     if (intentsVerifiable !== 'ready') return hydrateImpl();
-    // Owner truth BEFORE any work: a dead generation's gesture must
-    // produce zero claims, zero storage reads, zero network traffic.
-    if (!isOwner()) return { status: 'error', recipes: [] };
     const pull = ++pullSeq;
     const live = () => pull === pullSeq && isOwner();
     try {

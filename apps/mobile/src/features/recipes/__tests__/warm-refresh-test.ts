@@ -25,6 +25,22 @@ jest.mock('expo-crypto', () => {
   };
 });
 
+// Round-4 instrumentation — transparent claimPartition counting.
+// Delegates unchanged; read/reset per test.
+const mockClaimProbe = { count: 0 };
+jest.mock('../../sync/storage-partitions', () => {
+  const real = jest.requireActual<typeof import('../../sync/storage-partitions')>(
+    '../../sync/storage-partitions',
+  );
+  return {
+    ...real,
+    claimPartition: (key: string, claim: symbol) => {
+      mockClaimProbe.count += 1;
+      return real.claimPartition(key, claim);
+    },
+  };
+});
+
 import {
   createRemoteRecipeStore,
   type RemoteRecipeStore,
@@ -37,6 +53,7 @@ import { draftToRecipe, emptyDraft } from '../lib/recipe-draft';
 import type { PhotoLegs } from '../lib/recipe-photo-legs';
 import type { RecipesApi } from '../lib/sync-client';
 import { ApiNetworkError } from '@/lib/api-client';
+import { withPartitionLock } from '../../sync/storage-partitions';
 
 jest.useFakeTimers({ legacyFakeTimers: false });
 
@@ -519,5 +536,111 @@ describe('P2 — offline boot recovery: a successful refresh rehabilitates write
     // Zero overwrites — the corrupt evidence is never clobbered.
     expect(storage.setKeys).toEqual([]);
     expect(storage.map.get(key)).toBe('{{{not-json');
+  });
+});
+
+describe('P-round4 — ownership: stale sessions never claim, read, write or fetch', () => {
+  const PART_KEY = `@recipe-manager/recipes/${OWNER.userId}/v1`;
+
+  it('A with failed initial read → rotation → B hydrated → stale A refresh: fully inert, B saves', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = gatedStorage();
+    const ms = memoryStaging();
+    const harness = makeLegs(backend, ms);
+
+    // Generation A boots into a storage read outage — its ledger stays
+    // UNVERIFIED, so its refresh would fall back to the hydrate path
+    // (the exact hole: the fallback enters the claiming read path).
+    storage.fail.armed = true;
+    const genA = makeStoreOver(backend, storage, ms, harness);
+    const bootA = await genA.store.hydrate();
+    expect(bootA.status).toBe('error');
+
+    // Rotation: A's session dies (same user, new generation elsewhere).
+    genA.seam.flip();
+    // Storage recovers and generation B hydrates cleanly — the live owner.
+    storage.fail.armed = false;
+    const genB = makeStoreOver(backend, storage, ms, harness);
+    const bootB = await genB.store.hydrate();
+    expect(bootB.status).not.toBe('error');
+
+    // Boundary — the stale gesture must produce NOTHING from here.
+    mockClaimProbe.count = 0;
+    storage.getKeys.length = 0;
+    storage.setKeys.length = 0;
+    const trafficBefore = { ...backend.calls };
+
+    await genA.store.refresh();
+
+    // Zero claims, zero reads, zero writes, zero network traffic.
+    expect(mockClaimProbe.count).toBe(0);
+    expect(storage.getKeys).toEqual([]);
+    expect(storage.setKeys).toEqual([]);
+    expect({ ...backend.calls }).toEqual(trafficBefore);
+
+    // B retains its claim and saves end-to-end — proof the partition
+    // ownership was never stolen by the dead generation.
+    const createsBefore = backend.calls.create;
+    const saved = await genB.store.save(makeDraft());
+    expect(saved).toBeTruthy();
+    expect(backend.calls.create).toBe(createsBefore + 1);
+  });
+
+  it('rotation while A waits for the partition lock — zero claims at acquisition', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = gatedStorage();
+    const ms = memoryStaging();
+    const harness = makeLegs(backend, ms);
+    const genA = makeStoreOver(backend, storage, ms, harness);
+
+    // The test holds the partition lock — A's hydrate queues behind it.
+    let releaseLock!: () => void;
+    const lockBody = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const held = withPartitionLock(PART_KEY, () => lockBody);
+
+    // A starts hydrating while the owner is STILL alive — it passes the
+    // entry check and parks inside the lock queue.
+    const hydratePromise = genA.store.hydrate();
+    await waitFor(() => false, 5).catch(() => undefined);
+
+    // Rotation lands while A waits — the window only the in-lock
+    // revalidation covers.
+    genA.seam.flip();
+    mockClaimProbe.count = 0;
+    storage.getKeys.length = 0;
+
+    releaseLock();
+    await held;
+    const result = await hydratePromise;
+    expect(result.status).toBe('error');
+
+    // At acquisition the dead generation claimed nothing and read nothing.
+    expect(mockClaimProbe.count).toBe(0);
+    expect(storage.getKeys).toEqual([]);
+  });
+
+  it('valid owner recovery through the refresh fallback still works (control)', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = gatedStorage();
+    const ms = memoryStaging();
+    const harness = makeLegs(backend, ms);
+
+    // Live owner, failed initial read — then recovery through refresh.
+    storage.fail.armed = true;
+    const gen = makeStoreOver(backend, storage, ms, harness);
+    const boot = await gen.store.hydrate();
+    expect(boot.status).toBe('error');
+    storage.fail.armed = false;
+
+    const result = await gen.store.refresh();
+    expect(result.status).not.toBe('error');
+    // The live generation DID claim and read — the guards never block
+    // the legitimate owner.
+    expect(mockClaimProbe.count).toBeGreaterThan(0);
+    // And write capability is operational end-to-end.
+    const saved = await gen.store.save(makeDraft());
+    expect(saved).toBeTruthy();
   });
 });
