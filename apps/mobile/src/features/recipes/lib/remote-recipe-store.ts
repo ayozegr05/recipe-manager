@@ -2995,6 +2995,17 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     // Cold store — the boot path applies; concurrent hydrates compose
     // safely by the pullSeq supersede discipline (3E generalized).
     if (!hydrated) return hydrateImpl();
+    // Unverified ledger (audit P1): a hydrate whose cache read failed
+    // leaves hydrated=true with absence-of-knowledge in memory — the
+    // intent arrays are EMPTY BY NON-OBSERVATION, not by truth, and any
+    // persist would publish that emptiness over real durable intents.
+    // Verified-storage is a HARD precondition of the warm path: an
+    // unverified store recovers through the safe boot read, which only
+    // proceeds to sync/persist AFTER the file parses — preserving every
+    // existing intent. (Unverified ⟹ no hydrate ever completed ⟹
+    // writeAllowed was never granted ⟹ zero live ops can exist, so the
+    // boot path's rebuild semantics are safe here.)
+    if (intentsVerifiable !== 'ready') return hydrateImpl();
     // Owner truth BEFORE any work: a dead generation's gesture must
     // produce zero claims, zero storage reads, zero network traffic.
     if (!isOwner()) return { status: 'error', recipes: [] };
@@ -3021,6 +3032,13 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     // replayed create turns out uncertain again. Ordering matters —
     // replays re-enter guardWrites(), so the block clears first.
     writesBlocked = false;
+    // Write-capability rehabilitation (audit P2): an offline boot with
+    // a valid cache leaves writeAllowed=false until a pull succeeds.
+    // The transition fires ONLY here — after BOTH guarantees hold:
+    // storage verified (the path precondition above) AND sync
+    // completed (we are past the pull). A failed or unverifiable
+    // storage never reaches this line.
+    writeAllowed = true;
     await replayOrdinaryCreates(live);
     if (!isOwner()) return { status: 'error', recipes: [] };
     return { status: cache.length > 0 ? 'ready' : 'empty', recipes: [...cache] };

@@ -352,3 +352,172 @@ describe('P1.1 — a failed warm refresh degrades nothing', () => {
     expect((saved as { title: string }).title).toBe('Post-failure write');
   });
 });
+
+// ── Storage seam with armable read outages (P1) ─────────────────────
+function gatedStorage() {
+  const base = memoryStorage();
+  const fail = { armed: false };
+  return {
+    fail,
+    map: base.map,
+    getKeys: base.getKeys,
+    setKeys: base.setKeys,
+    getItem: async (key: string) => {
+      if (fail.armed) throw new Error('storage-read-outage');
+      return base.getItem(key);
+    },
+    setItem: base.setItem,
+    getAllKeys: base.getAllKeys,
+  };
+}
+
+function makeStoreOver(
+  backend: FakeRecipesBackend,
+  storage: ReturnType<typeof gatedStorage>,
+  ms: MemoryStaging,
+  harness: LegsHarness,
+): { store: RemoteRecipeStore; seam: ReturnType<typeof ownerSeam> } {
+  const seam = ownerSeam(OWNER);
+  const deps: RemoteRecipeStoreDeps = {
+    api: backend.asApi(),
+    authedRequest: seam.authedRequest,
+    isOwner: seam.isOwner,
+    owner: OWNER,
+    storage,
+    client: {} as never,
+    photoLegs: harness.legs,
+    photoStaging: ms.staging,
+    uploadOrigins: ['https://provider.test'],
+    photoFileExists: async (fileName) => ms.originals.has(fileName),
+  };
+  return { store: createRemoteRecipeStore(deps), seam };
+}
+
+describe('P1 — failed initial read: refresh never persists before verifying the ledger', () => {
+  it('storage read outage at boot → refresh → zero overwrites, intents preserved verbatim', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = gatedStorage();
+    const ms = memoryStaging();
+    const harness = makeLegs(backend, ms);
+
+    // Phase 1 — healthy generation: durable cache + a durable photo
+    // intent (recovery-pending birth: zero traffic, intent persisted).
+    const gen1 = makeStoreOver(backend, storage, ms, harness);
+    await gen1.store.hydrate();
+    const created = await gen1.store.save(makeDraft());
+    seedOriginal(ms, 'p1.jpg', bytesOf('photo-bytes-1'));
+    await gen1.store
+      .addSyncedPhoto({
+        recipeId: created.id,
+        photoId: 'photo-1',
+        fileName: 'p1.jpg',
+        birthState: 'recovery-pending',
+      })
+      .catch(() => undefined); // writes-blocked by contract — the intent IS durable
+    expect(photoIntentsIn(storage)).toHaveLength(1);
+    const durableBefore = storage.map.get(`@recipe-manager/recipes/${OWNER.userId}/v1`)!;
+
+    // Phase 2 — a NEW generation (process restart) boots into a storage
+    // read outage: the ledger cannot be verified.
+    storage.fail.armed = true;
+    const gen2 = makeStoreOver(backend, storage, ms, harness);
+    const boot = await gen2.store.hydrate();
+    expect(boot.status).toBe('error');
+
+    // The refresh gesture with a HEALTHY network must still refuse to
+    // persist anything — the durable file is unread, so in-memory
+    // emptiness is absence-of-knowledge, never truth.
+    storage.setKeys.length = 0;
+    const refreshResult = await gen2.store.refresh();
+    expect(refreshResult.status).toBe('error');
+    // Zero overwrites before verification — the file is byte-identical.
+    expect(storage.setKeys).toEqual([]);
+    expect(storage.map.get(`@recipe-manager/recipes/${OWNER.userId}/v1`)).toBe(durableBefore);
+
+    // Reads recover — the next refresh goes through the safe boot read,
+    // verifies the ledger and only then syncs/persists.
+    storage.fail.armed = false;
+    const recovered = await gen2.store.refresh();
+    expect(recovered.status).toBe('ready');
+    // The intent SURVIVED — never destroyed by the unverified window.
+    const intents = photoIntentsIn(storage);
+    expect(intents).toHaveLength(1);
+    expect(intents[0]!.photoId).toBe('photo-1');
+  });
+});
+
+describe('P2 — offline boot recovery: a successful refresh rehabilitates write capability', () => {
+  it('offline boot → reconnect → refresh → save succeeds end-to-end', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = memoryStorage();
+    const ms = memoryStaging();
+    const harness = makeLegs(backend, ms);
+
+    // Phase 1 — healthy generation: valid cache + sync cursor durable.
+    const gen1deps = makeStoreOver(backend, storage as never, ms, harness);
+    await gen1deps.store.hydrate();
+    await gen1deps.store.save(makeDraft());
+
+    // Phase 2 — offline boot: the cache reads fine but the pull fails.
+    const realChanges = backend.changes.bind(backend);
+    let offline = true;
+    (backend as { changes: typeof realChanges }).changes = async (...args) => {
+      if (offline) throw new ApiNetworkError();
+      return realChanges(...args);
+    };
+    const gen2 = makeStoreOver(backend, storage as never, ms, harness);
+    const boot = await gen2.store.hydrate();
+    expect(boot.status).toBe('error');
+    expect(boot.recipes.length).toBeGreaterThan(0); // valid cache WAS served
+
+    // Writes are refused while writeAllowed=false.
+    const cached = boot.recipes[0]!;
+    await expect(gen2.store.save({ ...cached, title: 'blocked' } as never)).rejects.toMatchObject({
+      reason: 'write-failed',
+    });
+
+    // A refresh while STILL offline fails and rehabilitates nothing.
+    const stillOffline = await gen2.store.refresh();
+    expect(stillOffline.status).toBe('error');
+    await expect(gen2.store.save({ ...cached, title: 'blocked' } as never)).rejects.toMatchObject({
+      reason: 'write-failed',
+    });
+
+    // Reconnect — the successful refresh rehabilitates write capability:
+    // both guarantees now hold (storage verified + sync completed).
+    offline = false;
+    const reconnected = await gen2.store.refresh();
+    expect(reconnected.status).toBe('ready');
+    const target = reconnected.recipes.find((r) => r.id === cached.id)!;
+    const updatesBefore = backend.calls.update;
+    const saved = await gen2.store.save({ ...target, title: 'post-reconnect' } as never);
+    expect((saved as { title: string }).title).toBe('post-reconnect');
+    expect(backend.calls.update).toBe(updatesBefore + 1);
+  });
+
+  it('negative control: corrupt storage never rehabilitates writes and is never overwritten', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = memoryStorage();
+    const ms = memoryStaging();
+    const harness = makeLegs(backend, ms);
+
+    // Seed the partition with garbage — unparseable, never verifiable.
+    const key = `@recipe-manager/recipes/${OWNER.userId}/v1`;
+    storage.map.set(key, '{{{not-json');
+    const gen = makeStoreOver(backend, storage as never, ms, harness);
+    const boot = await gen.store.hydrate();
+    expect(boot.status).toBe('corrupt');
+
+    // Healthy network — the refresh must NOT rehabilitate anything: it
+    // recovers through the safe read path, which keeps failing honestly.
+    storage.setKeys.length = 0;
+    const result = await gen.store.refresh();
+    expect(result.status).toBe('corrupt');
+    await expect(gen.store.save(makeDraft() as never)).rejects.toMatchObject({
+      reason: 'write-failed',
+    });
+    // Zero overwrites — the corrupt evidence is never clobbered.
+    expect(storage.setKeys).toEqual([]);
+    expect(storage.map.get(key)).toBe('{{{not-json');
+  });
+});
