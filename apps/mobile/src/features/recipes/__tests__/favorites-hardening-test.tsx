@@ -40,6 +40,9 @@ import {
 } from '../lib/remote-recipe-store';
 import type { RecipesApi } from '../lib/sync-client';
 import { FavoritesProvider, useFavorites } from '../lib/FavoritesProvider';
+import { RecipesProvider, useRecipes } from '../lib/RecipesProvider';
+import { I18nProvider } from '@/i18n';
+import { ThemeProvider } from '@/design-system/theme/ThemeProvider';
 import { FakeRecipesBackend, memoryStorage, ownerSeam } from '@/test-utils/fake-recipes-backend';
 import { withPartitionLock } from '../../sync/storage-partitions';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -1650,5 +1653,161 @@ describe('P2 isolation — a dead session never publishes a rejection into the n
       </FavoritesProvider>,
     );
     await waitFor(() => expect(screen.getByTestId('rejection').props.children).toBe('none'));
+  });
+});
+
+describe('P2 oracle — the live oracle consults the auth controller, not the render-ref', () => {
+  /**
+   * Audit P2 (PR#58, oracle): the production isOwnerSessionLive compared
+   * ownerKeyRef.current — a ref updated only DURING RENDER. If the auth
+   * controller has already rotated but RecipesProvider has not
+   * re-rendered yet, the stale ref answers true for a dead session and
+   * a late rejection publishes into the new session. The corrected
+   * oracle reads the auth controller at invocation time.
+   *
+   * Composition: REAL RecipesProvider (its own store factory, real
+   * createRemoteRecipeStore) + REAL FavoritesProvider consuming the real
+   * context — zero seam simulation of the oracle itself.
+   */
+
+  const OWNER_B: RemoteOwner = { gen: 1, sid: 'sidB', userId: 'bbbbbbbbbbbbbbbbbbbbbbbb' };
+
+  function mutableAuth(cell: { owner: RemoteOwner | null }) {
+    return {
+      status: 'authenticated' as const,
+      user: { id: cell.owner?.userId ?? 'none' },
+      ownerContext: () =>
+        cell.owner != null
+          ? { gen: cell.owner.gen, sid: cell.owner.sid, userId: cell.owner.userId, opSeq: 1 }
+          : null,
+      authedRequest: <T,>(run: (bearer: string) => Promise<T>): Promise<T> => run('test-bearer'),
+    };
+  }
+
+  let captured: {
+    recipes: ReturnType<typeof useRecipes> | null;
+    favs: ReturnType<typeof useFavorites> | null;
+  };
+  let rejectionHistory: string[];
+  function OracleProbe() {
+    captured.recipes = useRecipes();
+    captured.favs = useFavorites();
+    // Render-time record: a TRANSIENT publication counts — a rejection
+    // cleared by an incidental later render must still fail the test.
+    rejectionHistory.push(captured.favs?.rejection?.kind ?? 'none');
+    return (
+      <View>
+        <Text testID="status">{captured.recipes?.status ?? 'unset'}</Text>
+        <Text testID="rejection">{captured.favs?.rejection?.kind ?? 'none'}</Text>
+        <Text testID="toggle-target" onPress={() => captured.favs!.toggleFavorite(liveDocId.id)}>
+          toggle
+        </Text>
+      </View>
+    );
+  }
+
+  let liveDocId: { id: string } = { id: 'unset' };
+
+  async function oracleRig() {
+    const backend = new FakeRecipesBackend();
+    const doc = backend.serverCreate(wireOf(makeLocalRecipe('Oracle target')));
+    const base = memoryStorage();
+    const gate = deferred();
+    const hold = { armed: false, entered: false };
+    // Intercept ONLY the remote cache partition — migration journal and
+    // other lanes write different keys and must not consume the gate.
+    const cacheKey = remoteCacheKey(OWNER_A.userId);
+    const storage = {
+      ...base,
+      setKeys: base.setKeys,
+      getKeys: base.getKeys,
+      map: base.map,
+      setItem: async (key: string, value: string) => {
+        if (hold.armed && key === cacheKey) {
+          hold.entered = true;
+          await gate.promise;
+          throw new Error('ENOSPC: no space left on device');
+        }
+        return base.setItem(key, value);
+      },
+    } as typeof base;
+    const cell: { owner: RemoteOwner | null } = { owner: OWNER_A };
+    const auth = mutableAuth(cell);
+    captured = { recipes: null, favs: null };
+    rejectionHistory = [];
+    await render(
+      <ThemeProvider>
+        <I18nProvider>
+          <RecipesProvider auth={auth as never} api={backend.asApi()} storage={storage}>
+            <FavoritesProvider>
+              <OracleProbe />
+            </FavoritesProvider>
+          </RecipesProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    await waitFor(() => expect(captured.recipes?.status).toBe('ready'), { timeout: 3000 });
+    liveDocId = { id: doc.id };
+    return { backend, doc, gate, hold, cell, storage };
+  }
+
+  /**
+   * Shared post-rejection drain — IDENTICAL in both tests. The positive
+   * control proves this exact drain is sufficient for a legitimate
+   * rejection to reach the surface, making the rotation negative
+   * non-vacuous: same rig, same gesture path, same drain.
+   */
+  async function drainOracleReact() {
+    for (let round = 0; round < 15; round += 1) {
+      await act(async () => {
+        await flush(30);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+  }
+
+  it('rotation WITHOUT re-render — the late rejection publishes zero notice, zero PATCH, zero new intent', async () => {
+    const { backend, gate, hold, cell, storage } = await oracleRig();
+    const bytesBefore = durableBytes(storage);
+    const updatesBefore = backend.calls.update;
+
+    // A toggles — the intent persist is genuinely HELD inside setItem.
+    hold.armed = true;
+    await fireEvent.press(screen.getByTestId('toggle-target'));
+    await waitFor(() => expect(hold.entered).toBe(true));
+
+    // The auth controller rotates to B — NO re-render of the provider
+    // happens (nothing notifies React): the render-ref still holds A's
+    // key, but the controller truth is already B.
+    cell.owner = OWNER_B;
+
+    // A's retained setItem rejects — the catch chain fires now.
+    gate.resolve();
+    await drainOracleReact();
+
+    // ZERO notice — the oracle must have consulted the LIVE controller:
+    // the session that minted the gesture is dead regardless of what
+    // the render-ref still says. (Non-vacuous: the positive control
+    // below proves this same drain is sufficient for publication.)
+    // ZERO notice — the oracle must have consulted the LIVE controller.
+    // History-based: even a TRANSIENT publication into the dead
+    // session's surface fails the test (an incidental later render
+    // clearing it cannot mask the violation).
+    expect(screen.getByTestId('rejection').props.children).toBe('none');
+    expect(rejectionHistory.filter((k) => k !== 'none')).toEqual([]);
+    expect(backend.calls.update).toBe(updatesBefore);
+    expect(durableBytes(storage)).toBe(bytesBefore);
+  });
+
+  it('positive control — same rig without rotation: the honest notice publishes within the same drain', async () => {
+    const { backend, gate, hold } = await oracleRig();
+    hold.armed = true;
+    await fireEvent.press(screen.getByTestId('toggle-target'));
+    await waitFor(() => expect(hold.entered).toBe(true));
+    // NO rotation — the session stays live.
+    gate.resolve();
+    await drainOracleReact();
+    expect(screen.getByTestId('rejection').props.children).toBe('device-save-failed');
+    expect(backend.calls.update).toBe(0);
   });
 });

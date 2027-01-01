@@ -289,12 +289,23 @@ export function RecipesProvider({
   storeRef.current = store;
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
+  const authRef = useRef(auth);
+  authRef.current = auth;
   // Stable identity + call-time read: closures captured by async
-  // gestures outlive their component and must consult the LIVE binding.
-  const isOwnerSessionLive = useCallback(
-    (sessionKey: string) => ownerKeyRef.current === sessionKey,
-    [],
-  );
+  // gestures outlive their render and must consult the LIVE binding.
+  // The oracle reads the AUTH CONTROLLER at invocation time (P2 oracle,
+  // PR#58): the render-ref alone answers true for a dead session when
+  // the controller has already rotated but the provider has not
+  // re-rendered yet. Both rails must agree — the render-ref still
+  // fences the case where the controller is live but this provider
+  // instance is itself superseded.
+  const isOwnerSessionLive = useCallback((sessionKey: string) => {
+    if (ownerKeyRef.current !== sessionKey) return false;
+    const seam = authRef.current;
+    const cur = seam?.ownerContext() ?? null;
+    const liveKey = cur != null ? `${cur.gen}|${cur.sid}|${cur.userId}` : 'guest';
+    return liveKey === sessionKey;
+  }, []);
   // The confirmed collection — tagged with the ownerKey it belongs to.
   // State is mutated ONLY at points where the store confirmed a write
   // (hydration, save, remove, store-applied error state), never during
