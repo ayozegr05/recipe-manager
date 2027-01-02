@@ -1,6 +1,6 @@
 import { sortRecipes, compareByTitle, RECIPE_SORT_ORDERS } from '../lib/sort';
 import type { LocalRecipe, Recipe } from '../data/local-recipe';
-import type { DemoRecipe } from '../data/demo-recipes';
+import { DEMO_RECIPES, type DemoRecipe } from '../data/demo-recipes';
 
 /**
  * E5S.6 / E5S.7 — deterministic total ordering for the three sanctioned
@@ -104,14 +104,17 @@ describe('sortRecipes — title (E5S.6/7)', () => {
 });
 
 describe('sortRecipes — recent (E5S.6)', () => {
-  it('keeps demo recipes first in authored order, owned newest-first after', () => {
+  it('keeps demo recipes first as a group, owned newest-first after', () => {
     const demo1 = mkDemo({ id: 'demo-one' });
     const demo2 = mkDemo({ id: 'demo-two' });
     const older = mkOwned({ id: 'local-old', updatedAt: '2024-01-01T00:00:00.000Z' });
     const newer = mkOwned({ id: 'local-new', updatedAt: '2024-06-01T00:00:00.000Z' });
     // Input interleaves demo/owned — output must regroup deterministically.
+    // These demo shapes are not in the bundle, so they order by the id
+    // tie-break (demo-one < demo-two); the authored-rank ordering of real
+    // bundled demos is pinned in the canonical-rank regression below.
     const sorted = ids(sortRecipes([older, demo2, newer, demo1], 'recent', 'es'));
-    expect(sorted).toEqual(['demo-two', 'demo-one', 'local-new', 'local-old']);
+    expect(sorted).toEqual(['demo-one', 'demo-two', 'local-new', 'local-old']);
   });
 
   it('resolves identical updatedAt by id — permutation invariant', () => {
@@ -119,6 +122,46 @@ describe('sortRecipes — recent (E5S.6)', () => {
     const b = mkOwned({ id: 'local-a', updatedAt: '2024-03-01T00:00:00.000Z' });
     const c = mkOwned({ id: 'local-c', updatedAt: '2024-02-01T00:00:00.000Z' });
     expectPermutationInvariant([a, b, c], 'recent', ['local-a', 'local-b', 'local-c']);
+  });
+
+  /**
+   * Audit regression (PR#59 P2): demo-vs-demo must be ordered by a
+   * canonical rank — the recipe's position in the authored DEMO_RECIPES
+   * collection — never by input order. Two permutations of the SAME
+   * real demos must produce the SAME output.
+   */
+  it('orders real demos by canonical authored rank regardless of input order', () => {
+    const first = DEMO_RECIPES[0]; // paella-valenciana
+    const second = DEMO_RECIPES[1]; // pad-thai
+    const third = DEMO_RECIPES[2]; // ratatouille
+    const forward = ids(sortRecipes([first, second, third], 'recent', 'es'));
+    const reversed = ids(sortRecipes([third, second, first], 'recent', 'es'));
+    const rotated = ids(sortRecipes([second, third, first], 'recent', 'es'));
+    const expected = [first.id, second.id, third.id];
+    expect(forward).toEqual(expected);
+    expect(reversed).toEqual(expected);
+    expect(rotated).toEqual(expected);
+  });
+
+  it('demo/owned interleaving is permutation-invariant end to end', () => {
+    const demoA = DEMO_RECIPES[0];
+    const demoB = DEMO_RECIPES[1];
+    const owned = mkOwned({ id: 'local-x', updatedAt: '2024-06-01T00:00:00.000Z' });
+    const forward = ids(sortRecipes([demoA, owned, demoB], 'recent', 'es'));
+    const reversed = ids(sortRecipes([demoB, owned, demoA], 'recent', 'es'));
+    expect(forward).toEqual(reversed);
+    expect(forward).toEqual([demoA.id, demoB.id, 'local-x']);
+  });
+
+  it('unregistered demo-shaped recipes fall to the id tie-break — still total', () => {
+    // Non-bundled demo shapes cannot carry a canonical rank; the final
+    // id tie-break keeps the ordering total and deterministic.
+    const x = mkDemo({ id: 'demo-zzz' });
+    const y = mkDemo({ id: 'demo-aaa' });
+    const forward = ids(sortRecipes([x, y], 'recent', 'es'));
+    const reversed = ids(sortRecipes([y, x], 'recent', 'es'));
+    expect(forward).toEqual(['demo-aaa', 'demo-zzz']);
+    expect(reversed).toEqual(forward);
   });
 });
 

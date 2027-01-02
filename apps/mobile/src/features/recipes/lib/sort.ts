@@ -1,5 +1,20 @@
 import type { OwnedRecipe, Recipe } from '../data/local-recipe';
 import { isLocalRecipe, isSyncedRecipe } from '../data/local-recipe';
+import { DEMO_RECIPES } from '../data/demo-recipes';
+
+/**
+ * Canonical demo rank: the recipe's position in the authored
+ * DEMO_RECIPES collection. This is the input-independent ordering key
+ * for demo-vs-demo comparisons (PR#59 audit P2) — the authored order
+ * is preserved exactly, but as a TOTAL ordering: two permutations of
+ * the same collection always produce the same output, because the
+ * rank lives in the data, never in the input array order.
+ * Demo-shaped recipes outside the bundle (unreachable in production)
+ * carry no rank and fall through to the id tie-break.
+ */
+const DEMO_RANK: ReadonlyMap<string, number> = new Map(
+  DEMO_RECIPES.map((recipe, index) => [recipe.id, index]),
+);
 
 /**
  * The three sanctioned collection orderings (Phase 5.3, design §3.5):
@@ -35,10 +50,18 @@ function compareRecent(a: Recipe, b: Recipe): number {
   const bOwned = isOwned(b);
   if (aOwned && !bOwned) return 1;
   if (!aOwned && bOwned) return -1;
-  // Demo-vs-demo: return 0 and let Array.prototype.sort's guaranteed
-  // stability preserve the authored collection order verbatim — the
-  // input order is fixed by the provider, so this is fully deterministic.
-  if (!aOwned && !bOwned) return 0;
+  if (!aOwned && !bOwned) {
+    // Demo-vs-demo: canonical authored rank — input-independent, so the
+    // ordering is total (PR#59 audit P2). Unranked demo shapes (never
+    // produced in production) order after ranked ones and fall to the
+    // id tie-break, keeping the ordering total even then.
+    const aRank = DEMO_RANK.get(a.id);
+    const bRank = DEMO_RANK.get(b.id);
+    if (aRank != null && bRank != null && aRank !== bRank) return aRank - bRank;
+    if (aRank != null && bRank == null) return -1;
+    if (aRank == null && bRank != null) return 1;
+    return byId(a, b);
+  }
   const aTime = Date.parse((a as OwnedRecipe).updatedAt);
   const bTime = Date.parse((b as OwnedRecipe).updatedAt);
   if (aTime !== bTime) return bTime - aTime;
