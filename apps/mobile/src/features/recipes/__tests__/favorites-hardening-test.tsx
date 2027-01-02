@@ -31,7 +31,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-
 import { Text, View } from 'react-native';
 import { ApiNetworkError, ApiError } from '@/lib/api-client';
 import { draftToRecipe, emptyDraft } from '../lib/recipe-draft';
-import type { LocalRecipe, SyncedRecipe } from '../data/local-recipe';
+import { isSyncedRecipe, type LocalRecipe, type SyncedRecipe } from '../data/local-recipe';
 import {
   createRemoteRecipeStore,
   remoteCacheKey,
@@ -47,6 +47,18 @@ import { FakeRecipesBackend, memoryStorage, ownerSeam } from '@/test-utils/fake-
 import { withPartitionLock } from '../../sync/storage-partitions';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { en as enCatalog } from '@/i18n/locales/en';
+import {
+  mkStack,
+  entryOf,
+  refreshBody,
+  apiFail,
+  ENTRY_KEY,
+  PERMIT_KEY,
+  SID_A,
+  type Stack as AuthStack,
+} from '@/test-utils/auth-harness';
+import { AuthController } from '@/features/auth/auth-controller';
+import { ApiTimeoutError } from '@/lib/api-client';
 import { es as esCatalog } from '@/i18n/locales/es';
 import * as syncClient from '../lib/sync-client';
 
@@ -1809,5 +1821,240 @@ describe('P2 oracle — the live oracle consults the auth controller, not the re
     await drainOracleReact();
     expect(screen.getByTestId('rejection').props.children).toBe('device-save-failed');
     expect(backend.calls.update).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * E5F.2i — DEFECT-1 (PR#58 physical F5.C): the REAL cold-boot chain — *
+ * vault-restored session with a memory-only access token absent, an   *
+ * offline refresh, and the recipe pull never even dispatched. The     *
+ * failure is a session-VERIFICATION failure genuinely attributable    *
+ * to remote unreachability — it must classify sync-remote-failed,     *
+ * never the generic unknown. Anti-overreach controls: server-error    *
+ * and local/unknown refresh failures must NOT wear a connectivity     *
+ * cause they do not own.                                              *
+ * ------------------------------------------------------------------ */
+describe('E5F.2i — DEFECT-1: real cold-boot chain, refresh-first failure classification', () => {
+  const seedValidAuth = (m: AuthStack, uid: string) => {
+    m.secM.set(ENTRY_KEY, JSON.stringify(entryOf('r0', null, SID_A, 'secA', uid)));
+    m.asM.set(PERMIT_KEY, JSON.stringify({ v: 1, rev: 'r0' }));
+  };
+
+  /** Production-exact wiring (RecipesProvider): the store consumes the REAL AuthController. */
+  function realChainStore(
+    controller: AuthController,
+    api: RecipesApi,
+    storage: ReturnType<typeof memoryStorage>,
+  ) {
+    const origin = controller.ownerContext();
+    expect(origin).not.toBeNull();
+    const o = origin!;
+    return createRemoteRecipeStore({
+      api,
+      authedRequest: (run) => controller.authedRequest(run),
+      isOwner: () => {
+        const cur = controller.ownerContext();
+        return cur != null && cur.gen === o.gen && cur.sid === o.sid && cur.userId === o.userId;
+      },
+      owner: { gen: o.gen, sid: o.sid, userId: o.userId },
+      storage,
+    });
+  }
+
+  /**
+   * Real cold boot: valid vault entry, fresh controller — the access
+   * token is memory-only and therefore ABSENT after restoration, so the
+   * first protected call MUST refresh. The recipes API stays REACHABLE
+   * here on purpose: the refresh is the ONLY failure in the chain, so
+   * the classification is attributable to it and nothing else (the pull
+   * never dispatches — proven by zero backend traffic).
+   */
+  async function coldBootRig(refreshHandler?: () => Promise<never> | never) {
+    const backend = new FakeRecipesBackend();
+    const storage = memoryStorage();
+    const gen1 = await seededStore(backend, storage);
+    const m = mkStack();
+    seedValidAuth(m, OWNER_A.userId);
+    if (refreshHandler) m.api.on('refresh', refreshHandler);
+    await m.controller.hydrate();
+    expect(m.controller.getSnapshot().status).toBe('degraded');
+    const store = realChainStore(m.controller, backend.asApi(), storage);
+    return { backend, storage, gen1, m, store };
+  }
+
+  it('offline refresh (network) at cold boot → sync-remote-failed — never the generic unknown', async () => {
+    const { backend, storage, gen1, m, store } = await coldBootRig(); // absent handler → network failure
+    const pullsBefore = backend.calls.syncHead + backend.calls.changes + backend.calls.list;
+    const boot = await store.hydrate();
+    expect(boot.status).toBe('error');
+    expect(boot.status === 'error' && boot.cause).toBe('sync-remote-failed');
+    // Attribution proof: the refresh WAS attempted and the recipe pull
+    // NEVER dispatched — the failure is the session verification, not
+    // the pull. Valid cache was still served.
+    expect(m.api.count('refresh')).toBeGreaterThan(0);
+    expect(backend.calls.syncHead + backend.calls.changes + backend.calls.list).toBe(pullsBefore);
+    expect(boot.recipes.length).toBeGreaterThan(0);
+
+    // The toggle is refused BEFORE any persistence — zero intent, zero
+    // PATCH — and the durable bytes are exactly what they were.
+    const bytesBefore = durableBytes(storage);
+    const cached = boot.recipes.find((r) => r.id === gen1.doc.id) as SyncedRecipe;
+    await expect(store.save({ ...cached, favorite: true })).rejects.toMatchObject({
+      reason: 'write-failed',
+    });
+    expect(durableBytes(storage)).toBe(bytesBefore);
+    expect(backend.calls.update).toBe(0);
+    expect(store.hasPendingWrite(gen1.doc.id)).toBe(false);
+  });
+
+  it('offline refresh (timeout) at cold boot → sync-remote-failed — timeouts are connectivity', async () => {
+    const { m, store } = await coldBootRig(() => {
+      throw new ApiTimeoutError(30_000);
+    });
+    const boot = await store.hydrate();
+    expect(boot.status).toBe('error');
+    expect(boot.status === 'error' && boot.cause).toBe('sync-remote-failed');
+    expect(m.api.count('refresh')).toBeGreaterThan(0);
+  });
+
+  it('positive control — successful refresh at cold boot: hydration is ready and the toggle dispatches', async () => {
+    const backend = new FakeRecipesBackend();
+    const storage = memoryStorage();
+    const gen1 = await seededStore(backend, storage);
+    const m = mkStack();
+    seedValidAuth(m, OWNER_A.userId);
+    m.api.on('refresh', () => refreshBody(SID_A, 'secA2', 'atA2'));
+    await m.controller.hydrate();
+    expect(m.controller.getSnapshot().status).toBe('authenticated');
+    const store = realChainStore(m.controller, backend.asApi(), storage);
+    const boot = await store.hydrate();
+    expect(boot.status).toBe('ready');
+    const target = boot.recipes.find((r) => r.id === gen1.doc.id) as SyncedRecipe;
+    const saved = (await store.save({ ...target, favorite: true })) as SyncedRecipe;
+    expect(saved.favorite).toBe(true);
+    expect(backend.calls.update).toBe(1);
+  });
+
+  it('anti-overreach — a 5xx refresh failure never wears the connectivity cause', async () => {
+    const { store } = await coldBootRig(() => {
+      throw apiFail(500, 'SERVER_ERROR');
+    });
+    const boot = await store.hydrate();
+    expect(boot.status).toBe('error');
+    expect(boot.status === 'error' && boot.cause).toBe('unknown');
+    expect(boot.status === 'error' && boot.cause).not.toBe('sync-remote-failed');
+  });
+
+  it('anti-overreach — a 429 refresh failure never wears the connectivity cause', async () => {
+    const { store } = await coldBootRig(() => {
+      throw apiFail(429, 'RATE_LIMITED');
+    });
+    const boot = await store.hydrate();
+    expect(boot.status).toBe('error');
+    expect(boot.status === 'error' && boot.cause).toBe('unknown');
+  });
+
+  it('anti-overreach — an unexpected local exception inside the refresh never wears the connectivity cause', async () => {
+    const { store } = await coldBootRig(() => {
+      throw new Error('vault driver exploded');
+    });
+    const boot = await store.hydrate();
+    expect(boot.status).toBe('error');
+    expect(boot.status === 'error' && boot.cause).toBe('unknown');
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * E5F.2j — OBS-1 (PR#58 physical F5.B): the pending surface must      *
+ * propagate LIVE — an offline toggle whose write settles uncertain    *
+ * flags the record pendingSync in memory, and the provider must fold  *
+ * it into the visible collection WITHOUT any restart. Mirrors the     *
+ * detail screen logic exactly: pending = synced record carrying       *
+ * pendingSync; retryable = pending && hasPendingWrite.                *
+ * ------------------------------------------------------------------ */
+describe('E5F.2j — OBS-1: live propagation of the pending surface, zero restart', () => {
+  let liveCell: { id: string | null };
+  function PendingProbe() {
+    const recipes = useRecipes();
+    const favs = useFavorites();
+    const r = liveCell.id != null ? recipes.getRecipe(liveCell.id) : undefined;
+    const pending = r != null && isSyncedRecipe(r) && (r as SyncedRecipe).pendingSync === true;
+    return (
+      <View>
+        <Text testID="p-status">{recipes.status}</Text>
+        <Text testID="p-pending">{pending ? 'pending' : 'clear'}</Text>
+        <Text testID="p-retryable">
+          {pending && r != null && recipes.hasPendingWrite(r.id) ? 'retryable' : 'no'}
+        </Text>
+        <Text testID="p-fav">{r != null && favs.isFavorite(r.id) ? 'fav' : 'not-fav'}</Text>
+        {liveCell.id != null ? (
+          <Text testID="toggle-target" onPress={() => favs.toggleFavorite(liveCell.id!)}>
+            toggle
+          </Text>
+        ) : null}
+      </View>
+    );
+  }
+
+  async function liveRig() {
+    const backend = new FakeRecipesBackend();
+    const doc = backend.serverCreate(wireOf(makeLocalRecipe('Pending target')));
+    const storage = memoryStorage();
+    const gate: NetGate = { offline: false };
+    const api = gatedApi(backend, gate);
+    const cell: { owner: RemoteOwner | null } = { owner: OWNER_A };
+    const auth = {
+      status: 'authenticated' as const,
+      user: { id: OWNER_A.userId },
+      ownerContext: () =>
+        cell.owner != null
+          ? { gen: cell.owner.gen, sid: cell.owner.sid, userId: cell.owner.userId, opSeq: 1 }
+          : null,
+      authedRequest: <T,>(run: (bearer: string) => Promise<T>): Promise<T> => run('test-bearer'),
+    };
+    liveCell = { id: doc.id };
+    await render(
+      <ThemeProvider>
+        <I18nProvider>
+          <RecipesProvider auth={auth as never} api={api} storage={storage}>
+            <FavoritesProvider>
+              <PendingProbe />
+            </FavoritesProvider>
+          </RecipesProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('p-status').props.children).toBe('ready'), {
+      timeout: 3000,
+    });
+    return { backend, doc, gate, storage };
+  }
+
+  async function drainLive() {
+    for (let round = 0; round < 15; round += 1) {
+      await act(async () => {
+        await flush(30);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+  }
+
+  it('offline toggle settles uncertain → the pending surface is visible in the SAME live session', async () => {
+    const { backend, gate } = await liveRig();
+    // Connectivity drops AFTER a healthy hydration — the F5.B sequence.
+    gate.offline = true;
+    await fireEvent.press(screen.getByTestId('toggle-target'));
+    await drainLive();
+    // The gesture must have been observed: write-uncertain is not a
+    // user-facing rejection — the durable evidence surfaces through the
+    // pending surface instead. In the SAME session, zero restart:
+    // record flagged, intent retryable, heart honestly unfilled.
+    expect(screen.getByTestId('p-pending').props.children).toBe('pending');
+    expect(screen.getByTestId('p-retryable').props.children).toBe('retryable');
+    expect(screen.getByTestId('p-fav').props.children).toBe('not-fav');
+    // The PATCH never reached the server (the gate intercepted it) —
+    // zero landing, zero confirmation, server state untouched.
+    expect(backend.calls.update).toBe(0);
+    expect(backend.docs.get(liveCell.id as string)!.favorite).toBe(false);
   });
 });

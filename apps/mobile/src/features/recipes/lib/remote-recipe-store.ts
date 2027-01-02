@@ -952,6 +952,25 @@ function isUncertain(err: unknown): boolean {
   return false;
 }
 
+/**
+ * Genuine remote-unreachability session-verification failure (PR#58
+ * DEFECT-1): a cold boot never persists the access token, so EVERY
+ * offline start must refresh before the first pull — and that refresh
+ * failing for network/timeout means the server could not be reached,
+ * exactly the `sync-remote-failed` reality. The transient outcome also
+ * covers 429/5xx server errors, malformed answers, local vault failures
+ * and unknown exceptions — NONE of those may wear a connectivity cause,
+ * so only an explicitly carried network/timeout detail qualifies; an
+ * absent detail classifies unknown, never inferred.
+ */
+function isRemoteUnreachableSessionFailure(err: unknown): boolean {
+  if ((err as Error)?.name !== 'AuthSessionError') return false;
+  const e = err as { outcome?: string; failure?: { status?: unknown; untyped?: boolean } };
+  if (e.outcome !== 'transient') return false;
+  if (e.failure?.untyped === true) return false; // never evidence — local/unexpected
+  return e.failure?.status === 'network' || e.failure?.status === 'timeout';
+}
+
 function isStaleSession(err: unknown): boolean {
   const name = (err as Error).name;
   return (
@@ -3027,7 +3046,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           ? 'local-persist-error'
           : e instanceof ApiError || e instanceof ApiNetworkError || e instanceof ApiTimeoutError
             ? 'sync-remote-failed'
-            : 'unknown';
+            : isRemoteUnreachableSessionFailure(e)
+              ? 'sync-remote-failed'
+              : 'unknown';
       return { status: 'error', recipes: [...cache], cause };
     };
     const file = await loadCache();
@@ -3216,7 +3237,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
           ? 'local-persist-error'
           : e instanceof ApiError || e instanceof ApiNetworkError || e instanceof ApiTimeoutError
             ? 'sync-remote-failed'
-            : 'unknown';
+            : isRemoteUnreachableSessionFailure(e)
+              ? 'sync-remote-failed'
+              : 'unknown';
       return { status: 'error', recipes: [...cache], cause };
     }
     if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };

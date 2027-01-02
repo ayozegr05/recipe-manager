@@ -69,10 +69,20 @@ export class NotAuthenticatedError extends Error {
     super('not authenticated');
   }
 }
-/** Terminal, typed session outcome for an authenticated request. */
+/**
+ * Terminal, typed session outcome for an authenticated request. A
+ * `transient` outcome may carry the underlying `RemoteFailure` when the
+ * refresh chain knew it (network/timeout/HTTP status) — information
+ * preservation only, never a policy change: consumers that classify
+ * user-facing causes can then tell genuine remote unreachability apart
+ * from server errors or local failures instead of guessing.
+ */
 export class AuthSessionError extends Error {
   override name = 'AuthSessionError';
-  constructor(readonly outcome: 'expired' | 'lost' | 'transient') {
+  constructor(
+    readonly outcome: 'expired' | 'lost' | 'transient',
+    readonly failure?: RemoteFailure,
+  ) {
     super(`session ${outcome}`);
   }
 }
@@ -116,6 +126,14 @@ export type RemoteFailure = {
   status: number | 'network' | 'timeout' | 'config';
   code?: string;
   retryAfterSec?: number;
+  /**
+   * The rejection was NOT a positively typed transport/HTTP error — the
+   * transport layer types every genuine connectivity failure as
+   * `ApiNetworkError`/`ApiTimeoutError`, so an untyped escape is a local
+   * or unexpected failure whose `status` is a conservative fallback and
+   * must NEVER be read as evidence of unreachability.
+   */
+  untyped?: boolean;
 };
 export type CommitResult =
   | { kind: 'ok' }
@@ -133,7 +151,7 @@ export type RefreshOutcome =
   | { kind: 'rotated-elsewhere'; bearer: string }
   | { kind: 'expired' }
   | { kind: 'lost' }
-  | { kind: 'transient' }
+  | { kind: 'transient'; failure?: RemoteFailure }
   | { kind: 'stale' };
 export type RetryVerdict = 'confirmed' | 'superseded' | 'uncertain' | 'failed';
 export type RetryResult =
@@ -193,7 +211,17 @@ function failureOf(err: unknown): RemoteFailure {
     return { status: err.status, code: err.code, retryAfterSec: err.retryAfterSec };
   if (err instanceof ApiTimeoutError) return { status: 'timeout' };
   if (err instanceof ApiConfigError) return { status: 'config' };
-  return { status: 'network' };
+  if (err instanceof ApiNetworkError) return { status: 'network' };
+  return { status: 'network', untyped: true };
+}
+
+/** Failure detail for a transient refresh outcome — the untyped marker rides verbatim. */
+function detailOf(res: RemoteFailure): RemoteFailure {
+  const f: RemoteFailure = { status: res.status };
+  if (res.code !== undefined) f.code = res.code;
+  if (res.retryAfterSec !== undefined) f.retryAfterSec = res.retryAfterSec;
+  if (res.untyped === true) f.untyped = true;
+  return f;
 }
 async function settle<T>(
   p: Promise<T>,
@@ -1080,11 +1108,20 @@ export class AuthController {
       if (c.kind === 'superseded' || c.kind === 'superseded-uncertain') return { kind: 'stale' };
       return { kind: 'expired' }; // vault write failure after a rotation → the rotated secret is unrecoverable
     }
+    // The settled failure rides with the transient outcome (PR#58
+    // DEFECT-1): network/timeout are genuine remote unreachability —
+    // distinguishable downstream from 429/5xx server errors, which
+    // must never wear a connectivity cause. Information only: the
+    // outcome itself is unchanged.
+    const failure: RemoteFailure = detailOf(res);
     if (res.status === 401)
-      return { kind: res.code === 'INVALID_CREDENTIALS' ? 'expired' : 'transient' };
+      return {
+        kind: res.code === 'INVALID_CREDENTIALS' ? 'expired' : 'transient',
+        ...(res.code === 'INVALID_CREDENTIALS' ? {} : { failure }),
+      };
     if (res.status === 409)
-      return res.code === 'TOKEN_ROTATED' ? this.recover409(cap) : { kind: 'transient' };
-    return { kind: 'transient' }; // 429/5xx/network/timeout/malformed
+      return res.code === 'TOKEN_ROTATED' ? this.recover409(cap) : { kind: 'transient', failure };
+    return { kind: 'transient', failure }; // 429/5xx/network/timeout/malformed
   }
 
   /**
@@ -1122,7 +1159,7 @@ export class AuthController {
     }
     if (res.status === 401 && res.code === 'INVALID_CREDENTIALS') return { kind: 'lost' };
     if (res.status === 409 && res.code === 'TOKEN_ROTATED') return { kind: 'lost' };
-    return { kind: 'transient' };
+    return { kind: 'transient', failure: detailOf(res) };
   }
 
   /**
@@ -1238,7 +1275,7 @@ export class AuthController {
       throw new AuthSessionError(out.kind);
     }
     this.markDegraded(cap);
-    throw new AuthSessionError('transient');
+    throw new AuthSessionError('transient', out.failure);
   }
 
   private async authedCore<T>(
