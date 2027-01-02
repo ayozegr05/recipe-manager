@@ -10,8 +10,13 @@ import { type CategoryId } from '@/features/recipes/data/demo-recipes';
 import { isValidCategoryIdFormat } from '@/features/recipes/data/local-recipe';
 import { useCategories } from '@/features/categories/lib/CategoriesProvider';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
+import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { filterRecipes } from '@/features/recipes/lib/filter';
+import { sortRecipes, type RecipeSortOrder } from '@/features/recipes/lib/sort';
+import { getCatalogIngredient, isIngredientId } from '@/features/recipes/data/ingredients';
+import type { RecipeDifficulty } from '@recipe-manager/shared';
 import { CategoryChips } from '@/features/recipes/components/CategoryChips';
+import { FilterBar } from '@/features/recipes/components/FilterBar';
 import { MigrationPromptCard } from '@/features/sync/components/MigrationPromptCard';
 import { MigrationProgressCard } from '@/features/sync/components/MigrationProgressCard';
 import { PendingCreatesBanner } from '@/features/sync/components/PendingCreatesBanner';
@@ -36,13 +41,18 @@ function isCategoryId(value: unknown): value is CategoryId {
  * category filters and the two-column grid.
  */
 export default function RecipesScreen() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { colors } = useTheme();
   const { recipes, migration, refresh: refreshRecipes } = useRecipes();
   const { refresh: refreshCategories } = useCategories();
+  const { isFavorite } = useFavorites();
   const params = useLocalSearchParams<{ category?: string }>();
   const [query, setQuery] = useState('');
   const [categoryId, setCategoryId] = useState<CategoryId | undefined>();
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [sortOrder, setSortOrder] = useState<RecipeSortOrder>('recent');
+  const [difficulty, setDifficulty] = useState<readonly RecipeDifficulty[]>([]);
+  const [maxMinutes, setMaxMinutes] = useState<number | undefined>(undefined);
   const [refreshing, setRefreshing] = useState(false);
 
   /**
@@ -77,11 +87,64 @@ export default function RecipesScreen() {
     router.setParams({ category: id });
   };
 
-  const results = useMemo(
-    () => filterRecipes(recipes, { query, categoryId }),
-    [recipes, query, categoryId],
+  /**
+   * Search/filter pipeline (Phase 5.3, D6/D7): fully client-side over
+   * the local replica — zero network per keystroke. The catalog-name
+   * resolver renders ingredient display names in the ACTIVE locale, so
+   * the corpus always matches what the user sees on screen; its identity
+   * tracks `t`, which invalidates the memoized corpus on locale switch.
+   */
+  const resolveCatalogName = useCallback(
+    (ingredientId: string) => {
+      if (!isIngredientId(ingredientId)) return undefined;
+      const entry = getCatalogIngredient(ingredientId);
+      return entry ? t(entry.labelKey) : undefined;
+    },
+    [t],
   );
-  const hasActiveFilter = query.trim() !== '' || categoryId !== undefined;
+  const favoriteIds = useMemo(
+    () => new Set(recipes.filter((r) => isFavorite(r.id)).map((r) => r.id)),
+    [recipes, isFavorite],
+  );
+  const results = useMemo(() => {
+    const filtered = filterRecipes(
+      recipes,
+      { query, categoryId, favoritesOnly, difficulty, maxMinutes },
+      { favoriteIds, resolveCatalogName },
+    );
+    return sortRecipes(filtered, sortOrder, locale);
+  }, [
+    recipes,
+    query,
+    categoryId,
+    favoritesOnly,
+    difficulty,
+    maxMinutes,
+    sortOrder,
+    favoriteIds,
+    resolveCatalogName,
+    locale,
+  ]);
+  const hasActiveFilter =
+    query.trim() !== '' ||
+    categoryId !== undefined ||
+    favoritesOnly ||
+    difficulty.length > 0 ||
+    maxMinutes !== undefined;
+
+  /**
+   * Reset every filter dimension to the full collection — single
+   * predictable semantics: text, category, favorites, difficulty and
+   * max-time all clear; the sort order is NOT a filter and is kept.
+   */
+  const handleClearFilters = useCallback(() => {
+    setQuery('');
+    setDifficulty([]);
+    setMaxMinutes(undefined);
+    setFavoritesOnly(false);
+    setCategoryId(undefined);
+    router.setParams({ category: undefined });
+  }, []);
 
   return (
     <Screen>
@@ -128,6 +191,19 @@ export default function RecipesScreen() {
 
       <CategoryChips selected={categoryId} onSelect={handleCategorySelect} />
 
+      <FilterBar
+        favoritesOnly={favoritesOnly}
+        onToggleFavorites={() => setFavoritesOnly((current) => !current)}
+        sortOrder={sortOrder}
+        onSortChange={setSortOrder}
+        difficulty={difficulty}
+        onDifficultyChange={setDifficulty}
+        maxMinutes={maxMinutes}
+        onMaxMinutesChange={setMaxMinutes}
+        hasActiveFilters={hasActiveFilter}
+        onClearAll={handleClearFilters}
+      />
+
       <View style={styles.sectionHeader}>
         <AppText
           variant="heading"
@@ -146,7 +222,7 @@ export default function RecipesScreen() {
         recipes={results}
         emptyTitle={hasActiveFilter ? t('recipes.noResults.title') : t('recipes.empty.title')}
         emptyMessage={hasActiveFilter ? t('recipes.noResults.body') : t('recipes.empty.body')}
-        listResetKey={`${categoryId ?? 'all'}|${query}`}
+        listResetKey={`${categoryId ?? 'all'}|${query}|${sortOrder}|${favoritesOnly ? 'fav' : ''}|${difficulty.join(',')}|${maxMinutes ?? ''}`}
         refreshControl={
           <RefreshControl
             testID="recipes-refresh-control"
