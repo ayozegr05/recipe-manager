@@ -102,6 +102,25 @@ export const es: Messages = {
   'favorites.empty.body': 'Toca el corazón de una receta para guardarla aquí.',
   'favorites.add': 'Guardar en favoritos',
   'favorites.remove': 'Quitar de favoritos',
+  // Phase 5.2 — rechazos tipados del toggle: cada copia nombra su causa
+  // real y nunca afirma la de otra (§3.6 — nunca inferida).
+  'favorites.rejected.sync-remote-failed':
+    'No se pueden cambiar los favoritos ahora — tus recetas no se pudieron verificar contra el servidor al arrancar la app. Reconecta y actualiza, luego inténtalo de nuevo. No se cambió nada.',
+  'favorites.rejected.local-storage-error':
+    'No se pueden cambiar los favoritos ahora — este dispositivo no pudo leer sus datos almacenados. No se cambió nada.',
+  'favorites.rejected.local-persist-error':
+    'No se pueden cambiar los favoritos ahora — se alcanzó el servidor, pero los datos no se pudieron guardar en este dispositivo. No se cambió nada.',
+  'favorites.rejected.corrupt':
+    'No se pueden cambiar los favoritos ahora — los datos almacenados en este dispositivo son ilegibles. No se cambió nada.',
+  'favorites.rejected.timeout':
+    'No se pueden cambiar los favoritos ahora — este dispositivo tardó demasiado en leer sus datos almacenados. No se cambió nada.',
+  'favorites.rejected.stale-owner':
+    'No se pueden cambiar los favoritos ahora — la sesión cambió durante la sincronización. Inténtalo de nuevo. No se cambió nada.',
+  'favorites.rejected.unknown':
+    'No se pueden cambiar los favoritos ahora — no se cambió nada. Inténtalo más tarde.',
+  'favorites.rejected.device-save-failed':
+    'No se pudo guardar el favorito en este dispositivo — no se cambió nada.',
+  'favorites.rejected.dismiss': 'Descartar',
 
   'add.title': 'Añadir receta',
   'add.body':

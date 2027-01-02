@@ -6,7 +6,12 @@ import { useTheme } from '@/design-system/theme/ThemeProvider';
 import { iconSizes, iconStrokeWidth, spacing } from '@/design-system/tokens';
 import { AppText, Badge, Card, IconButton } from '@/design-system/components';
 import { useI18n } from '@/i18n';
-import { isLocalRecipe, recipeCoverSource, type Recipe } from '../data/local-recipe';
+import {
+  isLocalRecipe,
+  isSyncedRecipe,
+  recipeCoverSource,
+  type Recipe,
+} from '../data/local-recipe';
 import { useFavorites } from '../lib/FavoritesProvider';
 import { RecipeImage } from './RecipeImage';
 
@@ -31,6 +36,13 @@ export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
   const { t } = useI18n();
   const { isFavorite, toggleFavorite } = useFavorites();
   const favorite = isFavorite(recipe.id);
+  // Honest pending (5.2 §3.6): the heart reflects the record's REAL
+  // durable state — `pendingSync` means an unresolved write intent
+  // exists on disk, so the toggle is write-blocked and the heart
+  // dims/disables. Never driven by the gesture promise: a pending
+  // heart without a durable intent would be a lie, and the inverse
+  // (an enabled heart on a write-blocked record) would too.
+  const favoritePending = isSyncedRecipe(recipe) && recipe.pendingSync === true;
 
   // Filled vs outline heart — the shape change itself signals state;
   // the tone switch is secondary (not the sole cue).
@@ -66,9 +78,11 @@ export function RecipeCard({ recipe, onPress, style }: RecipeCardProps) {
             size="sm"
             tone={favorite ? 'primary' : 'textSecondary'}
             accessibilityLabel={`${t(favorite ? 'favorites.remove' : 'favorites.add')}: ${recipe.title}`}
-            accessibilityState={{ selected: favorite }}
+            accessibilityState={{ selected: favorite, busy: favoritePending }}
+            disabled={favoritePending}
             onPress={() => toggleFavorite(recipe.id)}
             style={styles.favorite}
+            testID="card-favorite"
           />
         </View>
       </View>

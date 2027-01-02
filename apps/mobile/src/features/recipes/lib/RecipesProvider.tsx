@@ -19,6 +19,7 @@ import {
 } from '../data/local-recipe';
 import {
   createLocalRecipeStore,
+  type HydrationCause,
   type HydrationResult,
   type RecipeStore,
   type StoredRecipe,
@@ -111,6 +112,14 @@ interface RecipesContextValue {
    */
   refresh(): Promise<void>;
   status: RecipesStatus;
+  /**
+   * Typed cause of the CURRENT hydration failure (Phase 5.2 §3.6) —
+   * forwarded verbatim from the store result, never inferred. Present
+   * only while the committed status is a failure; the rejection copy
+   * of every write-refusal surface (favorites §3.6) is driven
+   * exclusively by this discriminator together with `status`.
+   */
+  hydrationCause: HydrationCause | null;
   /** Demo first, then owned — stable merge order. */
   recipes: Recipe[];
   /** Owned records (local drafts or synced records) in confirmed order. */
@@ -190,6 +199,8 @@ interface BoundCollection {
   key: string;
   status: RecipesStatus;
   recipes: OwnedRecipe[];
+  /** Typed hydration-failure cause — null on any non-error commit. */
+  cause: HydrationCause | null;
 }
 
 export interface RecipesProviderProps extends PropsWithChildren {
@@ -278,12 +289,23 @@ export function RecipesProvider({
   storeRef.current = store;
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
+  const authRef = useRef(auth);
+  authRef.current = auth;
   // Stable identity + call-time read: closures captured by async
-  // gestures outlive their component and must consult the LIVE binding.
-  const isOwnerSessionLive = useCallback(
-    (sessionKey: string) => ownerKeyRef.current === sessionKey,
-    [],
-  );
+  // gestures outlive their render and must consult the LIVE binding.
+  // The oracle reads the AUTH CONTROLLER at invocation time (P2 oracle,
+  // PR#58): the render-ref alone answers true for a dead session when
+  // the controller has already rotated but the provider has not
+  // re-rendered yet. Both rails must agree — the render-ref still
+  // fences the case where the controller is live but this provider
+  // instance is itself superseded.
+  const isOwnerSessionLive = useCallback((sessionKey: string) => {
+    if (ownerKeyRef.current !== sessionKey) return false;
+    const seam = authRef.current;
+    const cur = seam?.ownerContext() ?? null;
+    const liveKey = cur != null ? `${cur.gen}|${cur.sid}|${cur.userId}` : 'guest';
+    return liveKey === sessionKey;
+  }, []);
   // The confirmed collection — tagged with the ownerKey it belongs to.
   // State is mutated ONLY at points where the store confirmed a write
   // (hydration, save, remove, store-applied error state), never during
@@ -292,19 +314,31 @@ export function RecipesProvider({
     key: ownerKey,
     status: 'loading',
     recipes: [],
+    cause: null,
   });
   const boundRef = useRef<BoundCollection>(bound);
-  const commitBound = useCallback((key: string, status: RecipesStatus, recipes: OwnedRecipe[]) => {
-    const next: BoundCollection = { key, status, recipes };
-    boundRef.current = next;
-    setBound(next);
-  }, []);
+  const commitBound = useCallback(
+    (
+      key: string,
+      status: RecipesStatus,
+      recipes: OwnedRecipe[],
+      cause: HydrationCause | null = null,
+    ) => {
+      const next: BoundCollection = { key, status, recipes, cause };
+      boundRef.current = next;
+      setBound(next);
+    },
+    [],
+  );
 
   // What the CURRENT owner may see — the previous owner's collection is
   // never exposed, even for the render(s) before the hydrate effect
   // commits (P1: a key mismatch renders loading + demo-only).
   const status: RecipesStatus = bound.key === ownerKey ? bound.status : 'loading';
   const localRecipes: OwnedRecipe[] = bound.key === ownerKey ? bound.recipes : [];
+  // Same key fencing as the collection — a previous owner's failure
+  // cause is never exposed under the new binding.
+  const hydrationCause: HydrationCause | null = bound.key === ownerKey ? bound.cause : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -313,7 +347,16 @@ export function RecipesProvider({
     commitBound(ownerKey, 'loading', []);
     store.hydrate().then((result) => {
       if (cancelled) return;
-      commitBound(ownerKey, result.status, result.recipes);
+      // A superseded hydration is a typed NON-error outcome (5.2 §3.6):
+      // the newer hydration owns the committed state — ignored entirely,
+      // never committed, never a notice.
+      if (result.status === 'superseded') return;
+      commitBound(
+        ownerKey,
+        result.status,
+        result.recipes,
+        result.status === 'error' ? (result.cause ?? null) : null,
+      );
       // Retention-first (Rev 4D.5): the hydrate-time orphan sweep is
       // RETIRED — no automatic physical deletion exists anywhere. The
       // only deleter is the user-initiated "Manage local photos" flow
@@ -340,7 +383,15 @@ export function RecipesProvider({
     // identity ledger exists to orphan.
     const result = await (store.refresh ? store.refresh() : store.hydrate());
     if (ownerKeyRef.current !== key) return;
-    commitBound(key, result.status, result.recipes);
+    // Superseded is never committed (5.2 §3.6) — the surviving
+    // hydration's result owns the state.
+    if (result.status === 'superseded') return;
+    commitBound(
+      key,
+      result.status,
+      result.recipes,
+      result.status === 'error' ? (result.cause ?? null) : null,
+    );
   }, [store, ownerKey, commitBound]);
 
   const pendingCount = useMemo(
@@ -676,6 +727,7 @@ export function RecipesProvider({
       isOwnerSessionLive,
       refresh,
       status,
+      hydrationCause,
       recipes: [...DEMO_RECIPES, ...localRecipes],
       localRecipes,
       syncState,
@@ -702,6 +754,7 @@ export function RecipesProvider({
       isOwnerSessionLive,
       refresh,
       status,
+      hydrationCause,
       localRecipes,
       syncState,
       pendingCount,
@@ -738,7 +791,7 @@ export function useRecipes(): RecipesContextValue {
  */
 export function useRecipesOptional(): Pick<
   RecipesContextValue,
-  'getRecipe' | 'saveLocalRecipe'
+  'getRecipe' | 'saveLocalRecipe' | 'status' | 'hydrationCause' | 'ownerKey' | 'isOwnerSessionLive'
 > | null {
   const ctx = useContext(RecipesContext);
   return ctx;

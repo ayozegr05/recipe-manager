@@ -1268,7 +1268,13 @@ describe('R5 — durable intents, stale generations, retry revalidation', () => 
     };
     await s2.store.hydrate(); // succeeds — storage healthy so far
     failWrites = true; // now durability breaks BEFORE the next dispatch
-    await expect(s2.store.save({ ...saved, title: 'x' })).rejects.toThrow('disk full');
+    // Typed at the store boundary (PR#58 audit P2): the raw adapter
+    // failure never escapes untyped — callers can surface the honest
+    // local-persistence cause instead of losing the gesture silently.
+    await expect(s2.store.save({ ...saved, title: 'x' })).rejects.toMatchObject({
+      name: 'RemoteRecipeStoreError',
+      reason: 'persist-failed',
+    });
     // ZERO traffic — durable persistence precedes dispatch (F1 §1).
     expect(backend.calls.update).toBe(updatesBefore);
     expect(s2.store.hasPendingWrite(saved.id)).toBe(false);

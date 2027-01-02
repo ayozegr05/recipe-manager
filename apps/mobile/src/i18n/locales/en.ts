@@ -105,6 +105,25 @@ export const en = {
   'favorites.empty.body': 'Tap the heart on any recipe to keep it here.',
   'favorites.add': 'Save to favorites',
   'favorites.remove': 'Remove from favorites',
+  // Phase 5.2 — typed toggle rejections: each copy names its real
+  // cause and never claims another's (§3.6 — never inferred).
+  'favorites.rejected.sync-remote-failed':
+    "Can't change favorites right now — your recipes couldn't be verified against the server when the app started. Reconnect and refresh, then try again. Nothing was changed.",
+  'favorites.rejected.local-storage-error':
+    "Can't change favorites right now — this device couldn't read its stored data. Nothing was changed.",
+  'favorites.rejected.local-persist-error':
+    "Can't change favorites right now — the server was reached, but the data couldn't be stored on this device. Nothing was changed.",
+  'favorites.rejected.corrupt':
+    "Can't change favorites right now — the data stored on this device is unreadable. Nothing was changed.",
+  'favorites.rejected.timeout':
+    "Can't change favorites right now — this device took too long to read its stored data. Nothing was changed.",
+  'favorites.rejected.stale-owner':
+    "Can't change favorites right now — the session changed while syncing. Try again. Nothing was changed.",
+  'favorites.rejected.unknown':
+    "Can't change favorites right now — nothing was changed. Try again later.",
+  'favorites.rejected.device-save-failed':
+    "The favorite couldn't be saved on this device — nothing was changed.",
+  'favorites.rejected.dismiss': 'Dismiss',
 
   'add.title': 'Add recipe',
   'add.body':

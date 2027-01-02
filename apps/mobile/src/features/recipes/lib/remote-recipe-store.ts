@@ -42,6 +42,7 @@ import { Directory, File, Paths } from 'expo-file-system';
 import { RECIPE_PHOTOS_DIR } from '../data/local-recipe';
 import { GUEST_PARTITION_KEY } from './local-recipe-store';
 import type {
+  HydrationCause,
   HydrationResult,
   MigrationDispatchBinding,
   RecipeStore,
@@ -94,6 +95,7 @@ export class RemoteRecipeStoreError extends Error {
       | 'writes-blocked'
       | 'write-failed'
       | 'write-uncertain'
+      | 'persist-failed'
       | 'stale-owner'
       | 'conflict'
       | 'gone'
@@ -901,6 +903,34 @@ function staleOwnerError(): RemoteRecipeStoreError {
   return new RemoteRecipeStoreError('stale-owner', 'operation superseded by an owner change');
 }
 
+/**
+ * Phase 5.2 (design §3.6) — a NEWER hydration of the same store
+ * instance displaced this one (`pull !== pullSeq` with the owner
+ * binding intact). NOT a user-facing failure: the newer hydration owns
+ * the outcome. Module-private — it never escapes the store: the
+ * terminal classification converts it into `{status:'superseded'}`.
+ */
+class SupersededHydrationError extends Error {
+  constructor() {
+    super('hydration superseded by a newer pull');
+    this.name = 'SupersededHydrationError';
+  }
+}
+
+/**
+ * Phase 5.2 (design §3.6) — cause-preserving wrapper for a storage
+ * exception escaping `persist()` inside the pull: the server WAS
+ * reachable, but the pulled state could not be durably recorded on
+ * this device. Typed store errors (stale-owner, superseded, dangling
+ * photo references) are NEVER wrapped — they keep their own cause.
+ */
+class LocalPersistError extends Error {
+  constructor() {
+    super('pulled state could not be persisted locally');
+    this.name = 'LocalPersistError';
+  }
+}
+
 function isUncertain(err: unknown): boolean {
   if (err instanceof ApiNetworkError || err instanceof ApiTimeoutError) return true;
   const name = (err as Error).name;
@@ -920,6 +950,25 @@ function isUncertain(err: unknown): boolean {
   // A transient session outcome means the request may still land.
   if (name === 'AuthSessionError') return (err as { outcome?: string }).outcome === 'transient';
   return false;
+}
+
+/**
+ * Genuine remote-unreachability session-verification failure (PR#58
+ * DEFECT-1): a cold boot never persists the access token, so EVERY
+ * offline start must refresh before the first pull — and that refresh
+ * failing for network/timeout means the server could not be reached,
+ * exactly the `sync-remote-failed` reality. The transient outcome also
+ * covers 429/5xx server errors, malformed answers, local vault failures
+ * and unknown exceptions — NONE of those may wear a connectivity cause,
+ * so only an explicitly carried network/timeout detail qualifies; an
+ * absent detail classifies unknown, never inferred.
+ */
+function isRemoteUnreachableSessionFailure(err: unknown): boolean {
+  if ((err as Error)?.name !== 'AuthSessionError') return false;
+  const e = err as { outcome?: string; failure?: { status?: unknown; untyped?: boolean } };
+  if (e.outcome !== 'transient') return false;
+  if (e.failure?.untyped === true) return false; // never evidence — local/unexpected
+  return e.failure?.status === 'network' || e.failure?.status === 'timeout';
 }
 
 function isStaleSession(err: unknown): boolean {
@@ -1023,6 +1072,36 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     if (!isOwner()) throw staleOwnerError();
   };
 
+  /**
+   * Typed pull-death error (5.2 §3.6) — owner evaluated FIRST: if the
+   * session rotated, the whole generation is dead regardless of
+   * pullSeq (`stale-owner`); `pull !== pullSeq` with the owner intact
+   * means a NEWER hydration of this same store instance displaced this
+   * one (`superseded`) — a typed non-error outcome, never a notice.
+   * Only invoked at sites already guarded by `!live()`, so an alive
+   * owner implies displacement by construction.
+   */
+  const deadPullError = (): Error =>
+    isOwner() ? new SupersededHydrationError() : staleOwnerError();
+
+  /**
+   * Cause-preserving persist inside the pull (5.2 §3.6): a storage
+   * exception escaping `persist()` here means the server WAS reachable
+   * but the pulled state could not be durably recorded — wrapped as
+   * `LocalPersistError` so the terminal classification types it
+   * `local-persist-error`, distinct from any sync failure. Typed store
+   * errors keep their own cause. The pull generation is threaded into
+   * the write itself (in-lock re-evaluation before setItem).
+   */
+  const persistPull = async (live: () => boolean): Promise<void> => {
+    try {
+      await persist(live);
+    } catch (e) {
+      if (e instanceof RemoteRecipeStoreError || e instanceof SupersededHydrationError) throw e;
+      throw new LocalPersistError();
+    }
+  };
+
   /** Owner re-verified at dispatch AND before any result is applied. */
   const call = async <T>(run: (bearer: string) => Promise<T>): Promise<T> => {
     assertOwner();
@@ -1037,8 +1116,16 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
    * a same-user re-login claimed the partition, but it is skipped here,
    * preserving the freshest persisted intents. `persistIntent` relies
    * on the result: a skipped persist must never count as durable.
+   *
+   * `live` (Phase 5.2, design §3.6) — the pull generation's predicate,
+   * re-evaluated INSIDE the partition lock in the same critical section
+   * as the write: a pre-check outside the lock can be overtaken while
+   * this persist queues behind another writer, and the stale bytes of
+   * a displaced hydration would land on top of the living one's state.
+   * A false evaluation aborts the write — zero bytes committed; the
+   * pull's own generation checks classify the abandonment.
    */
-  const persist = async (): Promise<boolean> =>
+  const persist = async (live?: () => boolean): Promise<boolean> =>
     withPartitionLock(key, async () =>
       // Reference coordination (design 4F §3.8.2): photo intents are
       // file references, and this write publishes them. The guest
@@ -1078,6 +1165,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
         // committed for a session that no longer exists.
         if (!holdsPartitionClaim(key, writerToken)) return false;
         if (!isOwner()) throw staleOwnerError();
+        // Pull-generation revalidation (5.2 §3.6) — the LAST evaluation
+        // before the bytes commit, inside the same critical section.
+        if (live != null && !live()) return false;
         await storage.setItem(
           key,
           JSON.stringify({
@@ -1153,7 +1243,21 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       written = await persist();
     } catch (e) {
       pendingIntents = pendingIntents.filter((p) => p !== entry);
-      throw e;
+      // Honestly typed at the store boundary (PR#58 audit P2): a raw
+      // storage-adapter exception escaping here means the intent never
+      // became durable and the dispatch never ran — a LOCAL device
+      // failure, never connectivity. Typed store errors (stale-owner,
+      // dangling photo references) keep their own cause; only the raw
+      // adapter failure is wrapped, so callers can surface the honest
+      // local-persistence rejection instead of losing the gesture
+      // silently. Rollback is already complete above: zero durable
+      // intent, zero traffic, zero pending state.
+      if (e instanceof RemoteRecipeStoreError) throw e;
+      throw new RemoteRecipeStoreError(
+        'persist-failed',
+        'the write intent could not be persisted on this device — nothing was dispatched',
+        [...cache],
+      );
     }
     if (!written) {
       // A newer generation claimed the partition — a skipped persist
@@ -1264,22 +1368,41 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
    * observation is never `operation-confirmed`. Runs BEFORE `applyItem`
    * clears the intent; only docs `applyItem` would actually apply count.
    */
-  const notePulledResolution = async (items: Recipe[], deleted: string[]): Promise<void> => {
+  /**
+   * Generation discipline (5.2 §3.6): `live` is re-evaluated after
+   * EVERY `recipeContentHash()` await and before EVERY settlements
+   * write — a superseded hydration abandons the loop immediately and
+   * never resolves/consumes intents of the LIVING hydration. Mutations
+   * performed while genuinely live stand; what never happens is a
+   * POST-displacement write.
+   */
+  const notePulledResolution = async (
+    items: Recipe[],
+    deleted: string[],
+    live?: () => boolean,
+  ): Promise<void> => {
+    const assertLive = (): void => {
+      if (live != null && !live()) throw deadPullError();
+    };
     for (const doc of items) {
       const p = pendingIntents.find((x) => x.serverId === doc.id);
       if (!p) continue;
       const cur = cache.find((r) => r.id === doc.id);
       if (cur && cur.rev >= doc.rev) continue; // not applied → not resolved
       if (p.kind === 'update' && p.contentHash != null) {
-        const same = p.contentHash === (await recipeContentHash(mutableWireFields(doc)));
+        const hash = await recipeContentHash(mutableWireFields(doc));
+        assertLive();
+        const same = p.contentHash === hash;
         settlements.set(doc.id, same ? 'desired-state-satisfied' : 'conflicted');
       } else {
         // A delete intent whose record is alive past baseRev — conflicted.
+        assertLive();
         settlements.set(doc.id, 'conflicted');
       }
     }
     for (const id of deleted) {
       const p = pendingIntents.find((x) => x.serverId === id);
+      assertLive();
       if (p) settlements.set(id, p.kind === 'delete' ? 'desired-state-satisfied' : 'conflicted');
     }
   };
@@ -1322,9 +1445,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     let s = since;
     for (let page = 0; page < MAX_FEED_PAGES; page += 1) {
       const res = await call((b) => api.changes(b, s, { limit: FEED_PAGE_LIMIT }));
-      if (!live()) throw staleOwnerError();
-      await notePulledResolution(res.items, res.deleted);
-      if (!live()) throw staleOwnerError();
+      if (!live()) throw deadPullError();
+      await notePulledResolution(res.items, res.deleted, live);
+      if (!live()) throw deadPullError();
       res.items.forEach(applyItem);
       applyDeleted(res.deleted);
       if (res.nextSince <= s) return Math.max(s, res.nextSince);
@@ -1336,17 +1459,17 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
   /** Initial protocol: watermark → persist anchor → scan → replay. */
   const fullSync = async (live: () => boolean): Promise<void> => {
     const { seq: watermark } = await call((b) => api.syncHead(b));
-    if (!live()) throw staleOwnerError();
+    if (!live()) throw deadPullError();
     // The watermark is persisted BEFORE the scan: a mid-scan crash
     // resumes the protocol (scan + same-anchor or fresh watermark).
     pendingWatermark = watermark;
-    await persist();
+    await persistPull(live);
     const scanned: SyncedRecipe[] = [];
     const scannedDocs: Recipe[] = [];
     let cursor: string | undefined;
     do {
       const page = await call((b) => api.list(b, { cursor, limit: SCAN_PAGE_LIMIT }));
-      if (!live()) throw staleOwnerError();
+      if (!live()) throw deadPullError();
       page.items.forEach((d) => {
         scannedDocs.push(d);
         scanned.push(toSyncedRecipe(d));
@@ -1359,8 +1482,9 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     await notePulledResolution(
       scannedDocs,
       pendingIntents.map((p) => p.serverId).filter((id) => !scannedIds.has(id)),
+      live,
     );
-    if (!live()) throw staleOwnerError();
+    if (!live()) throw deadPullError();
     // The scan is authoritative — but a local pendingSync flag survives
     // at equal rev (the uncertain write may still be landing).
     const prior = new Map(cache.map((r) => [r.id, r]));
@@ -1374,17 +1498,34 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     // a moved rev dropped the flag (and resolved the intent) above.
     const stillPending = new Set(cache.filter((r) => r.pendingSync).map((r) => r.id));
     pendingIntents = pendingIntents.filter((p) => stillPending.has(p.serverId));
-    sinceSeq = await replay(watermark, live);
+    // Post-replay caller continuation (5.2 §3.6 inventory item 4): the
+    // await itself is the suspension point — a check INSIDE replay can
+    // never protect this continuation. The result is captured in a
+    // temporary, the generation re-evaluated after the await, and only
+    // then assigned; a false evaluation abandons every mutation below.
+    const replayed = await replay(watermark, live);
+    if (!live()) throw deadPullError();
+    sinceSeq = replayed;
     pendingWatermark = null;
-    await persist();
+    await persistPull(live);
   };
 
   /** Delta hydrate: replay from the persisted cursor; window expiry → full restart. */
   const deltaSync = async (live: () => boolean): Promise<void> => {
     try {
-      sinceSeq = await replay(sinceSeq!, live);
-      await persist();
+      // Same post-await continuation discipline as fullSync — the
+      // cursor is assigned only after re-evaluating the generation.
+      const replayed = await replay(sinceSeq!, live);
+      if (!live()) throw deadPullError();
+      sinceSeq = replayed;
+      await persistPull(live);
     } catch (e) {
+      // Generation re-evaluation FIRST (5.2 §3.6 item 4b): a
+      // late-arriving error in a SUPERSEDED hydration must exit here —
+      // zero cursor mutation, zero fullSync restart, zero syncHead
+      // traffic, zero notices. The living hydration's SYNC_WINDOW_EXPIRED
+      // recovers exactly as before; every other error rethrows.
+      if (!live()) throw deadPullError();
       if (e instanceof ApiError && e.status === 409 && e.code === 'SYNC_WINDOW_EXPIRED') {
         // Never repair a partial feed — restart the whole protocol.
         sinceSeq = null;
@@ -2885,16 +3026,43 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     // the read path at all would steal the partition from the live
     // generation. A dead generation's hydrate is fully inert — zero
     // claims, zero reads, zero writes, zero traffic.
-    if (!isOwner()) return { status: 'error', recipes: [] };
+    if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
     const pull = ++pullSeq;
     const live = () => pull === pullSeq && isOwner();
+    /**
+     * Terminal classification (5.2 §3.6) — owner FIRST, then pullSeq:
+     * a rotated generation is `stale-owner`; a displaced one is
+     * `superseded` and classifies NOTHING further — zero writeAllowed
+     * mutation, zero notices, the newer hydration owns the outcome.
+     * Only a genuinely LIVE failure assigns `writeAllowed=false` and
+     * surfaces its typed cause (positive-control doctrine).
+     */
+    const classifyFailure = (e: unknown): HydrationResult => {
+      if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
+      if (pull !== pullSeq) return { status: 'superseded', recipes: [] };
+      writeAllowed = false;
+      const cause: HydrationCause =
+        e instanceof LocalPersistError
+          ? 'local-persist-error'
+          : e instanceof ApiError || e instanceof ApiNetworkError || e instanceof ApiTimeoutError
+            ? 'sync-remote-failed'
+            : isRemoteUnreachableSessionFailure(e)
+              ? 'sync-remote-failed'
+              : 'unknown';
+      return { status: 'error', recipes: [...cache], cause };
+    };
     const file = await loadCache();
     if (file === 'stale-owner') {
       // Rotation landed while waiting for the lock — nothing was
       // claimed or read; mutating dead-generation state is pointless.
-      return { status: 'error', recipes: [] };
+      return { status: 'error', recipes: [], cause: 'stale-owner' };
     }
     if (file === 'corrupt' || file === 'timeout' || file === 'error') {
+      // Generation-guarded terminal assignments (5.2 §3.6): a hydration
+      // displaced while it waited for the cache read assigns nothing —
+      // the living generation's write state stands.
+      if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
+      if (pull !== pullSeq) return { status: 'superseded', recipes: [] };
       hydrated = true;
       writeAllowed = false;
       // The ledger is NOT verifiable from this read — unless a
@@ -2902,7 +3070,12 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       // state is still the verified one: a failed re-read does not
       // erase verified knowledge, it proves nothing new either way).
       if (intentsVerifiable === 'loading') intentsVerifiable = 'unknown';
-      return { status: file, recipes: [] };
+      // A storage adapter failure on the READ is typed distinctly from
+      // corruption/timeout — the rejection copy never claims a
+      // connectivity problem for a local-storage cause.
+      return file === 'error'
+        ? { status: 'error', recipes: [], cause: 'local-storage-error' }
+        : { status: file, recipes: [] };
     }
     hydrated = true;
     intentsVerifiable = 'ready';
@@ -2951,8 +3124,15 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       }
       // Persist the recovery-pending flip BEFORE any traffic — the
       // durable record must never show resumable-active after a restart.
+      // Same generation discipline as the pull (5.2 §3.6): the write
+      // re-evaluates the generation inside the lock, and a storage
+      // failure classifies through the same typed boundary.
       if (budgetMigrated || photoIntents.some((x) => x.state === 'recovery-pending')) {
-        await persist();
+        try {
+          await persistPull(live);
+        } catch (e) {
+          return classifyFailure(e);
+        }
       }
       // Conservative recovery: a persisted intent means a write may
       // have dispatched before the process died — re-flag the record
@@ -2969,17 +3149,21 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
       if (sinceSeq == null) await fullSync(live);
       else await deltaSync(live);
     } catch (e) {
-      if (e instanceof RemoteRecipeStoreError && e.reason === 'stale-owner') {
-        return { status: 'error', recipes: [] };
-      }
-      writeAllowed = false;
-      return { status: 'error', recipes: [...cache] };
+      return classifyFailure(e);
     }
+    // Generation-guarded terminal assignments (5.2 §3.6): the pull may
+    // have been displaced during its own in-flight writes — a
+    // superseded hydration assigns nothing and the newer hydration's
+    // write state stands. Positive control: the LIVING hydration's
+    // success does assign.
+    if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
+    if (pull !== pullSeq) return { status: 'superseded', recipes: [] };
     writeAllowed = true;
     writesBlocked = false;
     // After the pull completes — ordinary creates only (E4D.38/58).
     await replayOrdinaryCreates(live);
-    if (!isOwner()) return { status: 'error', recipes: [] };
+    if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
+    if (pull !== pullSeq) return { status: 'superseded', recipes: [] };
     return { status: cache.length > 0 ? 'ready' : 'empty', recipes: [...cache] };
   };
 
@@ -3016,7 +3200,7 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     // side effects — the generation check precedes even them. (The
     // boot path self-guards identically; this is the required
     // defense-in-depth ordering, not redundancy.)
-    if (!isOwner()) return { status: 'error', recipes: [] };
+    if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
     // Cold store — the boot path applies; concurrent hydrates compose
     // safely by the pullSeq supersede discipline (3E generalized).
     if (!hydrated) return hydrateImpl();
@@ -3035,19 +3219,31 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     const live = () => pull === pullSeq && isOwner();
     try {
       await enqueue(async () => {
-        if (!live()) throw staleOwnerError();
+        if (!live()) throw deadPullError();
         if (sinceSeq == null) await fullSync(live);
         else await deltaSync(live);
       });
     } catch (e) {
-      if (e instanceof RemoteRecipeStoreError && e.reason === 'stale-owner') {
-        return { status: 'error', recipes: [] };
-      }
+      // Same terminal classification as the boot path (5.2 §3.6) —
+      // except the warm failure doctrine holds: a LIVE failure degrades
+      // NOTHING (writeAllowed/writesBlocked untouched) because a failed
+      // revalidation proves nothing about the already-verified state.
+      if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
+      if (pull !== pullSeq) return { status: 'superseded', recipes: [] };
       // Pull failure mutates nothing — the warm state stays exactly as
       // verified; recovery is exclusively the next explicit gesture.
-      return { status: 'error', recipes: [...cache] };
+      const cause: HydrationCause =
+        e instanceof LocalPersistError
+          ? 'local-persist-error'
+          : e instanceof ApiError || e instanceof ApiNetworkError || e instanceof ApiTimeoutError
+            ? 'sync-remote-failed'
+            : isRemoteUnreachableSessionFailure(e)
+              ? 'sync-remote-failed'
+              : 'unknown';
+      return { status: 'error', recipes: [...cache], cause };
     }
-    if (!live()) return { status: 'error', recipes: [] };
+    if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
+    if (pull !== pullSeq) return { status: 'superseded', recipes: [] };
     // The pull is the sanctioned unblock path (same post-pull contract
     // as hydrate): uncertain intents reconciled by observation during
     // the sync; replays below re-establish the block honestly if a
@@ -3062,7 +3258,8 @@ export function createRemoteRecipeStore(deps: RemoteRecipeStoreDeps): RemoteReci
     // storage never reaches this line.
     writeAllowed = true;
     await replayOrdinaryCreates(live);
-    if (!isOwner()) return { status: 'error', recipes: [] };
+    if (!isOwner()) return { status: 'error', recipes: [], cause: 'stale-owner' };
+    if (pull !== pullSeq) return { status: 'superseded', recipes: [] };
     return { status: cache.length > 0 ? 'ready' : 'empty', recipes: [...cache] };
   };
 

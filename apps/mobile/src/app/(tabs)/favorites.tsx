@@ -5,6 +5,7 @@ import { AppText, Screen } from '@/design-system/components';
 import { useRecipes } from '@/features/recipes/lib/RecipesProvider';
 import { useFavorites } from '@/features/recipes/lib/FavoritesProvider';
 import { RecipeGrid } from '@/features/recipes/components/RecipeGrid';
+import { FavoriteRejectionNotice } from '@/features/recipes/components/FavoriteRejectionNotice';
 
 /**
  * Favorite recipes — reads the shared FavoritesProvider, so toggles made
@@ -21,6 +22,7 @@ export default function FavoritesScreen() {
       <AppText variant="display" style={styles.title} accessibilityRole="header">
         {t('favorites.title')}
       </AppText>
+      <FavoriteRejectionNotice />
       <RecipeGrid
         recipes={favorites}
         emptyTitle={t('favorites.empty.title')}
